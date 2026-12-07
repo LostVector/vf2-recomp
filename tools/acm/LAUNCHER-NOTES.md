@@ -202,3 +202,26 @@ game binary, with a reversible `title.dat`/asset overlay.
   in place).
 - Exact `astro`-side pause/exit byte encoding, if the stock pause overlay is
   implemented.
+
+## Implementation note (December 7, 2026)
+
+Phase 1 is implemented on the stick; no NAND or nandc change. The details,
+build recipe, expected `vf2-boot.log`, and on-device test are in
+`tools/acm/STOCK-MENU-OVERLAY.md`.
+
+- `tools/acm/usb-boot/init` now selects a stock-overlay branch by default and
+  keeps the old standalone branch behind `boot/vf2-standalone`.
+- `tools/acm/usb-boot/switchroot.c` is a static helper because busybox
+  `switch_root` rejects an overlayfs current root; it does `MS_MOVE`, then
+  `chroot`, then execs `/sbin/init`.
+- `tools/acm/usb-boot/stock/astro` is the dispatcher; it matches `-b VF2`,
+  logs launches to `/run`, writes the first launch to the stick once, and
+  execs the bundled loader with `VF2_STOCK_HOST=1`.
+- The stock `/dev/root` fstab line is kept but marked `noauto`, and `/fastboot`
+  is created so `checkroot.sh` does not fsck the overlay or drop to sulogin.
+- The dispatcher is bound over the 75 MB stock `astro` instead of copied, so
+  the tmpfs upper does not copy the whole binary on write.
+- Art is 20 placeholder PNGs (including the per-language title banner and
+  control panel that the menu formats with `%02d`/`%03d`).
+- The frontend keeps the stock `-d` fd open, skips the mixer under
+  `VF2_STOCK_HOST`, logs fb0 read-only, and exits 0 on a 2 s F1+F2 hold.

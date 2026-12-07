@@ -1,411 +1,721 @@
 #!/bin/sh
-# Standalone VF2 USB boot init (PID 1).
+# VF2 USB bridge init (PID 1 of the stick's squashfs).
 #
-# The ACM-CFW initramfs has already mounted the USB stick's first FAT
-# partition read-only at /boot and moved /proc /sys /dev into this root.
-# This script loads the console's own Mali module, switches the panel to the
-# LCD mode the stock firmware uses, then runs the known-good frontend against
-# the ROM supplied on the stick.
+# Two modes:
 #
-# Evidence is appended to /boot/vf2-boot.log in small bursts (the FAT partition
-# is remounted read-write for each burst and returned to read-only) so that a
-# hard power-off still leaves the display state, the USB timeline and the first
-# frontend lines behind.
-
-BB=/bin/busybox
-home=/opt/vf2
-log=/run/vf2.log
-early=/run/early.log
-seen=/run/log.lines
-evlog=/run/evlog.log
-evseen=/run/evlog.lines
+#   stock     (default when the stick carries vf2/stock/astro, the vf2/runtime
+#              frontend and loader, and /dev/nandd exists) builds a read-only
+#              overlay over the pristine NAND root, adds the VF2 entry to the
+#              stock launcher and hands control to the stock /sbin/init.
+#              /dev/nandd is only ever mounted with -o ro,noload.
+#
+#   standalone  the older payload: the frontend runs directly, no stock menu.
+#              Used when the stick has no stock payload, when boot/vf2-standalone
+#              exists, or when there is no NAND root to overlay.
+#
+# In stock mode every mount step and its status is written to
+# /boot/vf2-boot.log in one short read-write burst, together with the display
+# and input capture taken before the stock init runs. If any stock-overlay
+# step fails the script logs the reason, boots the unmodified NAND root and
+# never starts a shell.
 
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export HOME=/tmp
+
+BB=/bin/busybox
+home=/opt/vf2
 
 uptime_s() {
     read up _ 2>/dev/null </proc/uptime
     echo "${up:-?}"
 }
 
-mkdir -p /tmp /run /var/log /stock /boot /overlay /proc /sys /dev "$home" 2>/dev/null
-# Keep scratch space writable even when overlayfs is unavailable and the
-# squashfs was mounted directly, read-only.
-$BB mount -t tmpfs -o size=64m tmpfs /tmp 2>/dev/null
-$BB mount -t tmpfs -o size=16m tmpfs /run 2>/dev/null
-mkdir -p /var/log 2>/dev/null
+# Only /bin/busybox and /bin/sh exist in this squashfs, so every external
+# command below is invoked through $BB. Shell builtins (echo, read, cd, [,
+# exec, wait) are the only bare commands.
+$BB mkdir -p /proc /sys /dev /tmp /run /var/log 2>/dev/null
 $BB mount -t proc proc /proc 2>/dev/null
 $BB mount -t sysfs sysfs /sys 2>/dev/null
 $BB mount -t devtmpfs devtmpfs /dev 2>/dev/null
 
-# Diagnostic only: log every input event from every event device for the whole
-# session. evlog opens each /dev/input/event* read-only and never grabs it, so
-# the frontend still receives the same events. The watcher below reads this
-# log instead of guessing at dd/od field positions.
-/opt/vf2/evlog >"$evlog" 2>&1 &
-echo "evlog: started pid $!"
-
 exec >/dev/console 2>&1
-echo "==== VF2 USB boot uptime $(uptime_s) ===="
-$BB date 2>/dev/null
+echo "==== VF2 bridge init uptime $(uptime_s) ===="
 
-# Append stdin to the stick's boot log. The stick is read-only during normal
-# boot, so each burst remounts it read-write, syncs and restores read-only.
-bootlog_append() {
-    # The power watcher and the periodic evlog copier write concurrently.
-    # Serialise the remount/write/sync/remount with a directory lock; a lost
-    # write could also leave the stick writable. /run is a fresh tmpfs on
-    # every boot, so a lock left by a power cut cannot linger.
-    while ! $BB mkdir /run/bootlog.lock 2>/dev/null; do
-        $BB usleep 100000
-    done
-    if $BB mount -o remount,rw /boot 2>/dev/null; then
-        $BB cat >>/boot/vf2-boot.log 2>/dev/null
-        $BB sync
-        $BB mount -o remount,ro /boot 2>/dev/null
+# Put the prepared directory in charge. The helper is static; it moves the
+# mount over "/" and execs /sbin/init. busybox switch_root is only a last
+# resort because it rejects a non-ramfs current root.
+do_switch() {
+    sw_root=$1
+    if [ -x "$home/switchroot" ]; then
+        exec "$home/switchroot" "$sw_root" /sbin/init
     fi
-    $BB rmdir /run/bootlog.lock 2>/dev/null
+    echo "vf2: $home/switchroot missing; using busybox switch_root"
+    exec "$BB" switch_root "$sw_root" /sbin/init
 }
 
-mark() {
-    echo "[$(uptime_s)] $*" | bootlog_append
-}
+# ---------------------------------------------------------------------------
+# Stock overlay mode
+# ---------------------------------------------------------------------------
+stock_mode() {
+    echo "vf2: stock overlay mode"
 
-mark "init reached date=$($BB date -u 2>/dev/null)"
+    # The nandc root is an overlayfs with a tmpfs upper, so it is normally
+    # writable. Still give the pre-stock log its own tmpfs: the stock overlay
+    # can be built even if the outer overlayfs failed and the squashfs was
+    # mounted read-only. The stock init mounts its own /run over this one.
+    $BB mount -t tmpfs -o size=16m tmpfs /run 2>/dev/null
 
-# Diagnostic only: copy new evlog lines to the stick every 10 s for the first
-# two minutes, then stop. The release payload will drop this loop and evlog.
-(
-    i=0
-    while [ $i -lt 12 ]; do
-        $BB sleep 10
-        i=$((i + 1))
-        [ -f "$evlog" ] || continue
-        n=$($BB wc -l <"$evlog" 2>/dev/null)
-        n=${n:-0}
-        d=$($BB cat "$evseen" 2>/dev/null)
-        d=${d:-0}
-        if [ "$n" -gt "$d" ]; then
+    lines=/run/vf2-lines.log
+    early=/run/vf2-early.log
+    boot_mnt=/boot
+    : >"$lines" 2>/dev/null
+    : >"$early" 2>/dev/null
+
+    log() {
+        echo "[$(uptime_s)] $*" >>"$lines" 2>/dev/null
+    }
+
+    capture_early() {
+        {
+            echo "uptime=$(uptime_s)"
+            echo "date=$($BB date -u 2>/dev/null)"
+            echo "cmdline=$($BB cat /proc/cmdline 2>/dev/null)"
+            echo "--- mounts ---"
+            $BB cat /proc/mounts 2>/dev/null
+            echo "--- fb0 ---"
+            for f in /sys/class/graphics/fb0/virtual_size \
+                     /sys/class/graphics/fb0/stride \
+                     /sys/class/graphics/fb0/bits_per_pixel \
+                     /sys/class/graphics/fb0/mode \
+                     /sys/class/graphics/fb0/modes; do
+                [ -e "$f" ] && echo "$f: $($BB cat "$f" 2>/dev/null)"
+            done
+            echo "--- disp ---"
+            for f in /sys/class/disp/disp/attr/*; do
+                [ -f "$f" ] || continue
+                echo "$f = $($BB cat "$f" 2>/dev/null)"
+            done
+            echo "--- lcd ---"
+            $BB ls /sys/class/lcd 2>/dev/null | $BB tr '\n' ' '
+            echo
+            echo "--- input ---"
+            for e in /sys/class/input/event*; do
+                [ -d "$e" ] || continue
+                echo "$($BB basename "$e") name=$($BB cat "$e/device/name" 2>/dev/null)"
+            done
+        } >"$early" 2>/dev/null
+    }
+
+    # One short read-write burst on the stick: the collected step lines plus
+    # the pre-stock display capture, then back to read-only.
+    flush_log() {
+        bm=$boot_mnt
+        [ -d "$bm" ] || bm=/boot
+        log "flush boot log to $bm"
+        if $BB mount -o remount,rw "$bm" 2>/dev/null; then
             {
-                echo "==== evlog uptime=$(uptime_s) lines $((d + 1))-$n"
-                $BB tail -n +$((d + 1)) "$evlog"
-            } | bootlog_append
-            echo "$n" >"$evseen"
+                echo "==== vf2 stock overlay boot uptime=$(uptime_s) ===="
+                $BB cat "$lines" 2>/dev/null
+                echo "--- early capture ---"
+                $BB cat "$early" 2>/dev/null
+                echo "--- mounts at flush ---"
+                $BB cat /proc/mounts 2>/dev/null || $BB cat /newroot/proc/mounts 2>/dev/null
+            } >>"$bm/vf2-boot.log" 2>/dev/null
+            flush_rc=$?
+            $BB sync
+            $BB mount -o remount,ro "$bm" 2>/dev/null
+            echo "vf2: boot log flush rc=$flush_rc"
+        else
+            echo "vf2: boot log remount rw failed"
         fi
-    done
-) &
+    }
 
-# Use the console's own proprietary Mali and ALSA libraries and its matching
-# kernel module instead of redistributing them.
-$BB mount -t ext4 -o ro,noload /dev/nandd /stock 2>/dev/null
-if [ -d /stock/lib ]; then
-    echo "stock: /dev/nandd mounted read-only at /stock"
-    mark "stock mounted"
-else
-    echo "stock: WARNING /dev/nandd did not mount; libMali/libasound will be missing"
-    mark "stock mount FAILED"
-fi
+    # A stock-overlay step failed: log it, then hand the unit to the
+    # unmodified NAND root. Never leave PID 1 without an init.
+    fail() {
+        reason=$1
+        log "FATAL: $reason"
+        echo "vf2: $reason"
+        flush_log
 
-if [ -d /sys/module/mali ]; then
-    echo "mali: already loaded"
-else
-    mod=
-    for m in /stock/lib/modules/3.4.113/kernel/drivers/sunxi-mali400-km/mali.ko \
-             /stock/lib/modules/*/kernel/drivers/sunxi-mali400-km/mali.ko; do
-        if [ -f "$m" ]; then mod=$m; break; fi
-    done
-    if [ -n "$mod" ] && $BB insmod "$mod"; then
-        echo "mali: loaded $mod"
-        mark "mali loaded"
-    else
-        echo "mali: ERROR could not load ${mod:-mali.ko (not found)}"
-        mark "mali load FAILED"
-    fi
-fi
-
-# Match the archived run: performance governor at the 1.344 GHz cap.
-for c in 0 1 2 3; do
-    [ -e /sys/devices/system/cpu/cpu$c/cpufreq/scaling_max_freq ] || continue
-    echo 1344000 >/sys/devices/system/cpu/cpu$c/cpufreq/scaling_max_freq 2>/dev/null
-    echo performance >/sys/devices/system/cpu/cpu$c/cpufreq/scaling_governor 2>/dev/null
-done
-echo "cpu: $($BB cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null) kHz"
-
-echo "devices: $($BB ls /dev/fb* /dev/input/event* 2>/dev/null | $BB tr '\n' ' ')"
-
-# Log what the display pipeline looks like before and after our switch. The
-# stock firmware's LCD sequence (change_output.sh 0 and astro-shutdown) uses
-# lcd_para=0, reload_lcd_panel_func=1, lcd 0->1, then a 480x800 framebuffer.
-capture_display() {
-    phase=$1
-    echo "==== display capture: $phase uptime=$(uptime_s)" >>"$early"
-    echo "--- /proc/uptime: $($BB cat /proc/uptime 2>/dev/null)" >>"$early"
-    for f in /sys/class/graphics/fb0/virtual_size \
-             /sys/class/graphics/fb0/stride \
-             /sys/class/graphics/fb0/bits_per_pixel \
-             /sys/class/graphics/fb0/mode \
-             /sys/class/graphics/fb0/modes; do
-        [ -e "$f" ] && echo "$f: $($BB cat "$f" 2>/dev/null)" >>"$early"
-    done
-    echo "--- /sys/class/disp/disp/attr" >>"$early"
-    $BB ls /sys/class/disp/disp/attr 2>/dev/null | $BB tr '\n' ' ' >>"$early"
-    echo >>"$early"
-    for f in /sys/class/disp/disp/attr/*; do
-        [ -f "$f" ] || continue
-        echo "$f = $($BB cat "$f" 2>/dev/null)" >>"$early"
-    done
-    echo "--- /sys/class/lcd" >>"$early"
-    $BB ls /sys/class/lcd 2>/dev/null | $BB tr '\n' ' ' >>"$early"
-    echo >>"$early"
-}
-
-capture_devices() {
-    echo "==== device capture uptime=$(uptime_s)" >>"$early"
-    echo "--- input devices" >>"$early"
-    for e in /sys/class/input/event*; do
-        [ -d "$e" ] || continue
-        echo "$($BB basename "$e") name=$($BB cat "$e/device/name" 2>/dev/null) key=$($BB cat "$e/device/capabilities/key" 2>/dev/null)" >>"$early"
-    done
-    echo "--- usb devices" >>"$early"
-    for d in /sys/bus/usb/devices/*; do
-        [ -e "$d/idVendor" ] || continue
-        echo "$($BB basename "$d") id=$($BB cat "$d/idVendor" 2>/dev/null):$($BB cat "$d/idProduct" 2>/dev/null) class=$($BB cat "$d/bDeviceClass" 2>/dev/null)" >>"$early"
-    done
-    for i in /sys/bus/usb/devices/*:*; do
-        [ -e "$i/bInterfaceClass" ] || continue
-        echo "  interface $($BB basename "$i") class=$($BB cat "$i/bInterfaceClass" 2>/dev/null)" >>"$early"
-    done
-    echo "--- dmesg display" >>"$early"
-    $BB dmesg 2>/dev/null | $BB grep -iE 'disp|lcd|fb|hdmi' | $BB tail -n 40 >>"$early"
-    echo "--- dmesg usb" >>"$early"
-    $BB dmesg 2>/dev/null | $BB grep -iE 'usb|hub|storage|scsi|sd[a-z]|sda' | $BB tail -n 80 >>"$early"
-}
-
-capture_display before
-capture_devices
-$BB cat "$early" | bootlog_append
-: >"$early"
-
-# Switch the panel to LCD the way the stock firmware does. The NAND u-boot
-# leaves the display in its HDMI-style default, so the raw framebuffer does
-# not match the 480x800 panel and VF2 renders cropped and offset. disptrans
-# itself uses fb_set(480,800) plus hdmi_lcd_switch(0); this is the same path
-# through the stock CLI, whose libraries come from /stock.
-run_stock() {
-    /stock/lib/ld-linux-armhf.so.3 --library-path /stock/lib:/stock/usr/lib "$@"
-}
-
-lcd_mode() {
-    echo "display: switching panel to LCD 480x800"
-    echo 0 >/sys/class/disp/disp/attr/lcd_para 2>/dev/null \
-        || echo "display: lcd_para write failed"
-    echo 1 >/sys/class/lcd/reload_lcd_panel_func 2>/dev/null \
-        || echo "display: reload_lcd_panel_func write failed"
-    echo 0 >/sys/class/disp/disp/attr/lcd 2>/dev/null
-    echo 1 >/sys/class/disp/disp/attr/lcd 2>/dev/null
-    $BB sleep 1
-    if [ -x /stock/usr/bin/disptrans-cli ]; then
-        run_stock /stock/usr/bin/disptrans-cli -mfb -w480 -h800 \
-            || echo "display: disptrans-cli -mfb failed"
-        run_stock /stock/usr/bin/disptrans-cli -mscale -w480 -h800 \
-            || echo "display: disptrans-cli -mscale failed"
-    else
-        echo "display: /stock/usr/bin/disptrans-cli missing"
-    fi
-}
-
-lcd_mode
-mark "display lcd 480x800 applied"
-capture_display after
-$BB cat "$early" | bootlog_append
-: >"$early"
-
-# The user's ROM lives on the FAT partition, which is mounted here at /boot.
-rom=
-for c in /boot/roms/vf2.zip /boot/vf2.zip /boot/roms/*.zip /boot/*.zip; do
-    if [ -f "$c" ]; then rom=$c; break; fi
-done
-if [ -z "$rom" ]; then
-    echo "rom: ERROR no vf2.zip found at /boot/roms/vf2.zip"
-    mark "ROM missing"
-    $BB sleep 20
-    $BB poweroff -f
-    exec /bin/sh
-fi
-echo "rom: $rom"
-
-# The stock firmware handles the switch like this:
-#   /etc/init.d/first-startup  -> button-detection -t 6
-#   /usr/local/conf/button-detection.ini:
-#     [gpio-keys]
-#     dev=/dev/input/by-path/platform-gpio-keys-polled.0-event
-#     stage1=0x1-0x74-0x0     # EV_KEY, KEY_POWER(116), value 0
-#     ret=2                   # -> astro-shutdown -> show-error-msg -> poweroff
-# So the toggle switch sends a *release* (value 0); the frontend only stopped
-# on value 1, which is why it never exited. Our watcher acts on code 116 with
-# ANY value, driven by evlog's unfiltered log so there is no dd/od field
-# assumption. event0 (axp22-supplyer) advertises no keys on this kernel, but
-# the watcher does not depend on a device name.
-#
-# /sys/.../capabilities/key prints the most-significant 32-bit word first.
-# KEY_POWER=116 is word 3 counting from the right (bits 96..127), bit 20, so
-# for a 4-word bitmap it is the FIRST word (0x101680 & 0x100000 = 0x100000).
-has_power_key() {
-    hp_dev=$1
-    hp_cap=$($BB cat "$hp_dev/device/capabilities/key" 2>/dev/null)
-    [ -n "$hp_cap" ] || return 1
-    hp_n=0
-    for hp_w in $hp_cap; do hp_n=$((hp_n + 1)); done
-    [ "$hp_n" -ge 4 ] || return 1
-    hp_want=$((hp_n - 3))
-    hp_i=1
-    for hp_w in $hp_cap; do
-        if [ "$hp_i" -eq "$hp_want" ]; then
-            [ $((0x$hp_w & 0x100000)) -ne 0 ] && return 0
-            return 1
-        fi
-        hp_i=$((hp_i + 1))
-    done
-    return 1
-}
-
-# Append the tail of evlog to the stick as soon as the switch fires, before
-# signalling the frontend, so the evidence survives even a hard power cut.
-dump_evlog_tail() {
-    {
-        echo "==== evlog on KEY_POWER uptime=$(uptime_s)"
-        $BB tail -n 300 "$evlog" 2>/dev/null
-    } | bootlog_append
-}
-
-act_power() {
-    line=$1
-    pid=$($BB cat /run/vf2.pid 2>/dev/null)
-    echo "power: KEY_POWER: $line"
-    echo "[$(uptime_s)] power KEY_POWER: $line" >/run/power.note
-    dump_evlog_tail
-    echo "power: stopping frontend ${pid:-?}"
-    [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null
-    $BB sleep 2
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-        echo "power: frontend still alive; SIGKILL $pid"
-        kill -KILL "$pid" 2>/dev/null
-    fi
-}
-
-# Read new evlog lines and act on the first EV_KEY/KEY_POWER line, whatever
-# its value.
-watch_power_evlog() {
-    # Ignore history: a key event from before the frontend started must not
-    # power the console off. Everything is still copied to the stick, so a
-    # boot-time event remains visible in the log.
-    seen_power=0
-    [ -f "$evlog" ] && seen_power=$($BB wc -l <"$evlog" 2>/dev/null)
-    seen_power=${seen_power:-0}
-    while :; do
-        if [ ! -f "$evlog" ]; then
-            $BB sleep 1
-            continue
-        fi
-        n=$($BB wc -l <"$evlog" 2>/dev/null)
-        n=${n:-0}
-        if [ "$n" -gt "$seen_power" ]; then
-            chunk=$($BB tail -n +$((seen_power + 1)) "$evlog" 2>/dev/null)
-            seen_power=$n
-            hit=$(printf '%s\n' "$chunk" | $BB grep -m1 ' type=1 code=116 value=' 2>/dev/null)
-            if [ -n "$hit" ]; then
-                act_power "$hit"
-                return 0
-            fi
-        fi
-        $BB usleep 200000
-    done
-}
-
-watch_power() {
-    i=0
-    found=
-    logged=
-    while [ $i -lt 30 ]; do
-        for e in /sys/class/input/event*; do
-            [ -d "$e" ] || continue
-            dev=/dev/input/$($BB basename "$e")
-            case " $logged " in
-                *" $dev "*) continue ;;
-            esac
-            logged="$logged $dev"
-            key=$($BB cat "$e/device/capabilities/key" 2>/dev/null)
-            if has_power_key "$e"; then
-                found=1
-                mark "power: $dev advertises KEY_POWER (key=$key)"
-                mark "power: watching $dev"
-            else
-                mark "power: $dev no KEY_POWER (key=$key)"
-            fi
+        fb=
+        for c in /nandd /newroot/stock; do
+            if [ -f "$c/etc/inittab" ]; then fb=$c; break; fi
         done
-        [ -n "$found" ] && break
+        if [ -z "$fb" ]; then
+            i=0
+            while [ $i -lt 5 ]; do
+                if $BB mount -t ext4 -o ro,noload /dev/nandd /nandd 2>/dev/null; then
+                    fb=/nandd
+                    break
+                fi
+                # Never retry read-write: journal replay would write NAND.
+                $BB sleep 1
+                i=$((i + 1))
+            done
+        fi
+        if [ -z "$fb" ]; then
+            echo "vf2: cannot mount /dev/nandd; powering off instead of a shell"
+            $BB sync
+            $BB sleep 15
+            $BB poweroff -f
+            while :; do $BB sleep 60; done
+        fi
+
+        for m in sys proc dev; do
+            $BB mkdir -p "$fb/$m" 2>/dev/null
+            $BB mount --move "/newroot/$m" "$fb/$m" 2>/dev/null \
+                || $BB mount --move "/$m" "$fb/$m" 2>/dev/null
+        done
+        echo "vf2: falling back to unmodified stock root $fb"
+        do_switch "$fb"
+        echo "vf2: fallback switch_root returned"
+        $BB sync
+        $BB sleep 15
+        $BB poweroff -f
+        while :; do $BB sleep 60; done
+    }
+
+    capture_early
+    log "mode=stock boot_mnt=$boot_mnt"
+
+    $BB mkdir -p /nandd /newroot /overlay/stockupper 2>/dev/null
+    log "mkdir /nandd /newroot /overlay/stockupper rc=$?"
+
+    i=1
+    rc=1
+    while [ $i -le 5 ]; do
+        $BB mount -t ext4 -o ro,noload /dev/nandd /nandd
+        rc=$?
+        log "mount /dev/nandd ro,noload attempt $i rc=$rc"
+        [ $rc -eq 0 ] && break
         $BB sleep 1
         i=$((i + 1))
     done
-    [ -n "$found" ] || mark "power: no event device advertising KEY_POWER found"
-    mark "power: evlog watcher started ($evlog)"
-    watch_power_evlog
-}
+    [ $rc -eq 0 ] || fail "nandd mount failed rc=$rc"
 
-watch_power &
+    # Stage the dispatcher on the tmpfs outside the overlay upper, so it does
+    # not appear as a stray file in the stock root. It is bound over
+    # /usr/astro/astro later: writing through /newroot would copy the 75 MB
+    # stock astro into the 256 MB tmpfs first.
+    $BB cp -f /boot/vf2/stock/astro /overlay/vf2-dispatch
+    rc=$?
+    $BB chmod 0755 /overlay/vf2-dispatch 2>/dev/null
+    log "stage dispatcher on tmpfs rc=$rc"
+    [ $rc -eq 0 ] || fail "dispatcher staging failed"
 
-# Copy any new frontend lines to the stick. Only the first three bursts
-# (5/10/15 s) run during a session; the remainder is written once when the
-# frontend exits, so the stick is not cycled read-write for the whole run.
-sync_run_log() {
-    [ -f "$log" ] || return 0
-    lines=$($BB wc -l <"$log" 2>/dev/null)
-    [ -n "$lines" ] || return 0
-    done_lines=$($BB cat "$seen" 2>/dev/null)
-    done_lines=${done_lines:-0}
-    if [ "$lines" -gt "$done_lines" ]; then
+    # Old overlayfs spelling on this 3.4 kernel; same call as the ACM-CFW init.
+    $BB mount -t overlayfs overlayfs -o rw,lowerdir=/nandd,upperdir=/overlay/stockupper /newroot
+    rc=$?
+    log "mount overlayfs lower=/nandd upper=/overlay/stockupper rc=$rc"
+    [ $rc -eq 0 ] || fail "stock overlay mount failed rc=$rc"
+
+    $BB mkdir -p /newroot/overlay /newroot/stock /newroot/boot /newroot/mnt/vf2 2>/dev/null
+    log "mkdir new-root mountpoints rc=$?"
+
+    # Dispatcher, replacing the stock emulator entry point.
+    $BB mount --bind /overlay/vf2-dispatch /newroot/usr/astro/astro
+    rc=$?
+    log "bind dispatcher at /usr/astro/astro rc=$rc"
+    [ $rc -eq 0 ] || fail "dispatcher bind failed rc=$rc"
+    [ -x /newroot/usr/astro/astro ] || fail "/usr/astro/astro is not executable"
+
+    # Title list: stock file at boot plus the VF2 line. No copy is shipped.
+    {
+        $BB cat /nandd/usr/astro/datas/title.dat
+        echo "38,50,VF2"
+    } >/newroot/usr/astro/datas/title.dat
+    rc=$?
+    log "generate title.dat rc=$rc"
+    [ $rc -eq 0 ] || fail "title.dat generate failed"
+    $BB tail -n 1 /newroot/usr/astro/datas/title.dat 2>/dev/null \
+        | $BB grep -qx '38,50,VF2'
+    rc=$?
+    log "verify title.dat tail rc=$rc"
+    [ $rc -eq 0 ] || fail "title.dat tail is not 38,50,VF2"
+
+    # ID 50 placeholder art, copied into the overlay upper only.
+    art_count=0
+    (
+        cd /boot/vf2/stock/images || exit 1
+        $BB find . -type f | while read -r f; do
+            d=/newroot/usr/astro/images/${f#./}
+            $BB mkdir -p "$($BB dirname "$d")" || exit 1
+            $BB cp -f "$f" "$d" || exit 1
+            echo x >>/run/vf2-art.tmp
+        done
+    )
+    rc=$?
+    art_count=$($BB wc -l </run/vf2-art.tmp 2>/dev/null)
+    art_count=${art_count:-0}
+    $BB rm -f /run/vf2-art.tmp
+    log "install ID 50 art rc=$rc files=$art_count"
+    [ $rc -eq 0 ] && [ "$art_count" -ge 20 ] || fail "art install failed rc=$rc files=$art_count"
+
+    # Keep the /dev/root line (checkroot.sh reads it to learn the root mount
+    # options) but add noauto so `mount -a` cannot stack the NAND root over the
+    # overlay. /fastboot skips the root fsck; without it, checkroot.sh would
+    # try to fsck the overlay because this fstab lacks a plain root entry for
+    # the mountpoint. Neither change writes NAND.
+    $BB awk '
+        /^[[:space:]]*#/ { print; next }
+        NF == 0 { print; next }
         {
-            echo "==== frontend log uptime=$(uptime_s) lines $((done_lines + 1))-$lines"
-            $BB tail -n +$((done_lines + 1)) "$log"
-        } | bootlog_append
-        echo "$lines" >"$seen"
-    fi
+            if ($1 == "/dev/root" && $4 !~ /(^|,)noauto(,|$)/) $4 = $4 ",noauto"
+            print $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6
+        }' /nandd/etc/fstab >/newroot/etc/fstab
+    rc=$?
+    log "generate fstab with /dev/root,noauto rc=$rc"
+    [ $rc -eq 0 ] || fail "fstab generate failed"
+
+    $BB grep -q '^/dev/root[[:space:]].*noauto' /newroot/etc/fstab
+    rc=$?
+    log "verify fstab /dev/root noauto rc=$rc"
+    [ $rc -eq 0 ] || fail "fstab /dev/root line missing noauto"
+
+    : >/newroot/fastboot
+    rc=$?
+    log "create /fastboot to skip root fsck rc=$rc"
+    [ $rc -eq 0 ] || fail "/fastboot create failed"
+
+    # Keep the stock emulator for the other ROM names.
+    : >/newroot/usr/astro/astro.real
+    rc=$?
+    log "create astro.real rc=$rc"
+    $BB mount --bind /nandd/usr/astro/astro /newroot/usr/astro/astro.real
+    rc=$?
+    log "bind stock astro at astro.real rc=$rc"
+    [ $rc -eq 0 ] || fail "astro.real bind failed rc=$rc"
+
+    # The frontend runtime is copied out of the FAT into the tmpfs upper so
+    # execution never depends on the stick's vfat exec/mmap flags.
+    $BB mkdir -p /newroot/usr/astro/vf2 2>/dev/null
+    $BB cp -f /boot/vf2/runtime/* /newroot/usr/astro/vf2/
+    rc=$?
+    $BB chmod 0755 /newroot/usr/astro/vf2/ld-linux-armhf.so.3 \
+               /newroot/usr/astro/vf2/vf2-acm 2>/dev/null
+    log "install runtime /usr/astro/vf2 rc=$rc"
+    [ $rc -eq 0 ] || fail "runtime install failed rc=$rc"
+
+    # Expose the stick (ROM and logs) at /mnt/vf2 in the stock root.
+    $BB mount --bind /boot /newroot/mnt/vf2
+    rc=$?
+    log "bind stick at /mnt/vf2 rc=$rc"
+    [ $rc -eq 0 ] || fail "stick bind failed rc=$rc"
+
+    # Keep every mount the new root needs, then hand over. /overlay holds the
+    # overlay's upper; /stock keeps the lower and the astro.real bind alive.
+    $BB mount --move /boot /newroot/boot
+    rc=$?
+    log "move /boot -> /newroot/boot rc=$rc"
+    [ $rc -eq 0 ] && boot_mnt=/newroot/boot
+
+    $BB mount --move /overlay /newroot/overlay
+    rc=$?
+    log "move /overlay -> /newroot/overlay rc=$rc"
+    [ $rc -eq 0 ] || fail "move /overlay failed rc=$rc"
+
+    $BB mount --move /nandd /newroot/stock
+    rc=$?
+    log "move /nandd -> /newroot/stock rc=$rc"
+    [ $rc -eq 0 ] || fail "move /nandd failed rc=$rc"
+
+    # /proc and /sys can be mounted again by the stock inittab. /dev is
+    # different: the stock root has no static device nodes, so /dev/console
+    # and /dev/null must be present before the stock init starts.
+    for m in sys proc; do
+        $BB mount --move "/$m" "/newroot/$m"
+        log "move /$m -> /newroot/$m rc=$?"
+    done
+    $BB mount --move /dev /newroot/dev
+    rc=$?
+    log "move /dev -> /newroot/dev rc=$rc"
+    [ $rc -eq 0 ] || fail "move /dev failed rc=$rc"
+
+    flush_log
+
+    [ -f /newroot/sbin/init ] || fail "stock /sbin/init missing"
+    echo "vf2: switching to the stock root"
+    do_switch /newroot
+    fail "switch_root /newroot returned"
 }
 
-(
-    i=0
-    while [ $i -lt 3 ]; do
-        $BB sleep 5
-        i=$((i + 1))
-        sync_run_log
-    done
-) &
+# ---------------------------------------------------------------------------
+# Standalone mode (the original payload)
+# ---------------------------------------------------------------------------
+standalone_mode() {
+    log=/run/vf2.log
+    early=/run/early.log
+    seen=/run/log.lines
+    evlog=/run/evlog.log
+    evseen=/run/evlog.lines
 
-echo "launch: starting frontend"
-ROM="$rom" "$home/run-vf2.sh" >"$log" 2>&1 &
-frontend=$!
-echo "$frontend" >/run/vf2.pid
-wait "$frontend"
-status=$?
-echo "launch: frontend exited with status $status"
-$BB cat "$log" 2>/dev/null
-if [ -f /run/power.note ]; then
-    $BB cat /run/power.note | bootlog_append
-    rm -f /run/power.note
-fi
-sync_run_log
-mark "frontend exited status $status"
-$BB sync
+    $BB mkdir -p /tmp /run /var/log /stock /boot /overlay /proc /sys /dev "$home" 2>/dev/null
+    # Keep scratch space writable even when overlayfs is unavailable and the
+    # squashfs was mounted directly, read-only.
+    $BB mount -t tmpfs -o size=64m tmpfs /tmp 2>/dev/null
+    $BB mount -t tmpfs -o size=16m tmpfs /run 2>/dev/null
+    $BB mkdir -p /var/log 2>/dev/null
+    $BB mount -t proc proc /proc 2>/dev/null
+    $BB mount -t sysfs sysfs /sys 2>/dev/null
+    $BB mount -t devtmpfs devtmpfs /dev 2>/dev/null
 
-if [ -f /run/vf2-capture.png ]; then
-    if $BB mount -o remount,rw /boot 2>/dev/null; then
-        $BB cp /run/vf2-capture.png /boot/vf2-capture.png 2>/dev/null
-        $BB sync
-        $BB mount -o remount,ro /boot 2>/dev/null
+    # Diagnostic only: log every input event from every event device for the
+    # whole session. evlog opens each /dev/input/event* read-only and never
+    # grabs it, so the frontend still receives the same events.
+    /opt/vf2/evlog >"$evlog" 2>&1 &
+    echo "evlog: started pid $!"
+
+    echo "==== VF2 USB boot uptime $(uptime_s) ===="
+    $BB date 2>/dev/null
+
+    # Append stdin to the stick's boot log. The stick is read-only during
+    # normal boot, so each burst remounts it read-write, syncs and restores
+    # read-only.
+    bootlog_append() {
+        # The power watcher and the periodic evlog copier write concurrently.
+        # Serialise the remount/write/sync/remount with a directory lock; a
+        # lost write could also leave the stick writable.
+        while ! $BB mkdir /run/bootlog.lock 2>/dev/null; do
+            $BB usleep 100000
+        done
+        if $BB mount -o remount,rw /boot 2>/dev/null; then
+            $BB cat >>/boot/vf2-boot.log 2>/dev/null
+            $BB sync
+            $BB mount -o remount,ro /boot 2>/dev/null
+        fi
+        $BB rmdir /run/bootlog.lock 2>/dev/null
+    }
+
+    mark() {
+        echo "[$(uptime_s)] $*" | bootlog_append
+    }
+
+    mark "init reached date=$($BB date -u 2>/dev/null)"
+
+    # Diagnostic only: copy new evlog lines to the stick every 10 s for the
+    # first two minutes, then stop.
+    (
+        i=0
+        while [ $i -lt 12 ]; do
+            $BB sleep 10
+            i=$((i + 1))
+            [ -f "$evlog" ] || continue
+            n=$($BB wc -l <"$evlog" 2>/dev/null)
+            n=${n:-0}
+            d=$($BB cat "$evseen" 2>/dev/null)
+            d=${d:-0}
+            if [ "$n" -gt "$d" ]; then
+                {
+                    echo "==== evlog uptime=$(uptime_s) lines $((d + 1))-$n"
+                    $BB tail -n +$((d + 1)) "$evlog"
+                } | bootlog_append
+                echo "$n" >"$evseen"
+            fi
+        done
+    ) &
+
+    # Use the console's own proprietary Mali and ALSA libraries and its
+    # matching kernel module instead of redistributing them.
+    $BB mount -t ext4 -o ro,noload /dev/nandd /stock 2>/dev/null
+    if [ -d /stock/lib ]; then
+        echo "stock: /dev/nandd mounted read-only at /stock"
+        mark "stock mounted"
+    else
+        echo "stock: WARNING /dev/nandd did not mount; libMali/libasound will be missing"
+        mark "stock mount FAILED"
     fi
-fi
 
-echo "launch: powering off"
-$BB poweroff -f
-$BB sleep 5
-exec /bin/sh
+    if [ -d /sys/module/mali ]; then
+        echo "mali: already loaded"
+    else
+        mod=
+        for m in /stock/lib/modules/3.4.113/kernel/drivers/sunxi-mali400-km/mali.ko \
+                 /stock/lib/modules/*/kernel/drivers/sunxi-mali400-km/mali.ko; do
+            if [ -f "$m" ]; then mod=$m; break; fi
+        done
+        if [ -n "$mod" ] && $BB insmod "$mod"; then
+            echo "mali: loaded $mod"
+            mark "mali loaded"
+        else
+            echo "mali: ERROR could not load ${mod:-mali.ko (not found)}"
+            mark "mali load FAILED"
+        fi
+    fi
+
+    # Match the archived run: performance governor at the 1.344 GHz cap.
+    for c in 0 1 2 3; do
+        [ -e /sys/devices/system/cpu/cpu$c/cpufreq/scaling_max_freq ] || continue
+        echo 1344000 >/sys/devices/system/cpu/cpu$c/cpufreq/scaling_max_freq 2>/dev/null
+        echo performance >/sys/devices/system/cpu/cpu$c/cpufreq/scaling_governor 2>/dev/null
+    done
+    echo "cpu: $($BB cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null) kHz"
+
+    echo "devices: $($BB ls /dev/fb* /dev/input/event* 2>/dev/null | $BB tr '\n' ' ')"
+
+    # Log what the display pipeline looks like before and after our switch.
+    capture_display() {
+        phase=$1
+        echo "==== display capture: $phase uptime=$(uptime_s)" >>"$early"
+        echo "--- /proc/uptime: $($BB cat /proc/uptime 2>/dev/null)" >>"$early"
+        for f in /sys/class/graphics/fb0/virtual_size \
+                 /sys/class/graphics/fb0/stride \
+                 /sys/class/graphics/fb0/bits_per_pixel \
+                 /sys/class/graphics/fb0/mode \
+                 /sys/class/graphics/fb0/modes; do
+            [ -e "$f" ] && echo "$f: $($BB cat "$f" 2>/dev/null)" >>"$early"
+        done
+        echo "--- /sys/class/disp/disp/attr" >>"$early"
+        $BB ls /sys/class/disp/disp/attr 2>/dev/null | $BB tr '\n' ' ' >>"$early"
+        echo >>"$early"
+        for f in /sys/class/disp/disp/attr/*; do
+            [ -f "$f" ] || continue
+            echo "$f = $($BB cat "$f" 2>/dev/null)" >>"$early"
+        done
+        echo "--- /sys/class/lcd" >>"$early"
+        $BB ls /sys/class/lcd 2>/dev/null | $BB tr '\n' ' ' >>"$early"
+        echo >>"$early"
+    }
+
+    capture_devices() {
+        echo "==== device capture uptime=$(uptime_s)" >>"$early"
+        echo "--- input devices" >>"$early"
+        for e in /sys/class/input/event*; do
+            [ -d "$e" ] || continue
+            echo "$($BB basename "$e") name=$($BB cat "$e/device/name" 2>/dev/null) key=$($BB cat "$e/device/capabilities/key" 2>/dev/null)" >>"$early"
+        done
+        echo "--- usb devices" >>"$early"
+        for d in /sys/bus/usb/devices/*; do
+            [ -e "$d/idVendor" ] || continue
+            echo "$($BB basename "$d") id=$($BB cat "$d/idVendor" 2>/dev/null):$($BB cat "$d/idProduct" 2>/dev/null) class=$($BB cat "$d/bDeviceClass" 2>/dev/null)" >>"$early"
+        done
+        for i in /sys/bus/usb/devices/*:*; do
+            [ -e "$i/bInterfaceClass" ] || continue
+            echo "  interface $($BB basename "$i") class=$($BB cat "$i/bInterfaceClass" 2>/dev/null)" >>"$early"
+        done
+        echo "--- dmesg display" >>"$early"
+        $BB dmesg 2>/dev/null | $BB grep -iE 'disp|lcd|fb|hdmi' | $BB tail -n 40 >>"$early"
+        echo "--- dmesg usb" >>"$early"
+        $BB dmesg 2>/dev/null | $BB grep -iE 'usb|hub|storage|scsi|sd[a-z]|sda' | $BB tail -n 80 >>"$early"
+    }
+
+    capture_display before
+    capture_devices
+    $BB cat "$early" | bootlog_append
+    : >"$early"
+
+    # Switch the panel to LCD the way the stock firmware does. The NAND u-boot
+    # leaves the display in its HDMI-style default, so the raw framebuffer does
+    # not match the 480x800 panel and VF2 renders cropped and offset.
+    run_stock() {
+        /stock/lib/ld-linux-armhf.so.3 --library-path /stock/lib:/stock/usr/lib "$@"
+    }
+
+    lcd_mode() {
+        echo "display: switching panel to LCD 480x800"
+        echo 0 >/sys/class/disp/disp/attr/lcd_para 2>/dev/null \
+            || echo "display: lcd_para write failed"
+        echo 1 >/sys/class/lcd/reload_lcd_panel_func 2>/dev/null \
+            || echo "display: reload_lcd_panel_func write failed"
+        echo 0 >/sys/class/disp/disp/attr/lcd 2>/dev/null
+        echo 1 >/sys/class/disp/disp/attr/lcd 2>/dev/null
+        $BB sleep 1
+        if [ -x /stock/usr/bin/disptrans-cli ]; then
+            run_stock /stock/usr/bin/disptrans-cli -mfb -w480 -h800 \
+                || echo "display: disptrans-cli -mfb failed"
+            run_stock /stock/usr/bin/disptrans-cli -mscale -w480 -h800 \
+                || echo "display: disptrans-cli -mscale failed"
+        else
+            echo "display: /stock/usr/bin/disptrans-cli missing"
+        fi
+    }
+
+    lcd_mode
+    mark "display lcd 480x800 applied"
+    capture_display after
+    $BB cat "$early" | bootlog_append
+    : >"$early"
+
+    # The user's ROM lives on the FAT partition, which is mounted here at /boot.
+    rom=
+    for c in /boot/roms/vf2.zip /boot/vf2.zip /boot/roms/*.zip /boot/*.zip; do
+        if [ -f "$c" ]; then rom=$c; break; fi
+    done
+    if [ -z "$rom" ]; then
+        echo "rom: ERROR no vf2.zip found at /boot/roms/vf2.zip"
+        mark "ROM missing"
+        $BB sleep 20
+        $BB poweroff -f
+        while :; do $BB sleep 60; done
+    fi
+    echo "rom: $rom"
+
+    # The stock firmware treats the switch as a release (value 0). The watcher
+    # acts on code 116 with ANY value, driven by evlog's unfiltered log.
+    has_power_key() {
+        hp_dev=$1
+        hp_cap=$($BB cat "$hp_dev/device/capabilities/key" 2>/dev/null)
+        [ -n "$hp_cap" ] || return 1
+        hp_n=0
+        for hp_w in $hp_cap; do hp_n=$((hp_n + 1)); done
+        [ "$hp_n" -ge 4 ] || return 1
+        hp_want=$((hp_n - 3))
+        hp_i=1
+        for hp_w in $hp_cap; do
+            if [ "$hp_i" -eq "$hp_want" ]; then
+                [ $((0x$hp_w & 0x100000)) -ne 0 ] && return 0
+                return 1
+            fi
+            hp_i=$((hp_i + 1))
+        done
+        return 1
+    }
+
+    dump_evlog_tail() {
+        {
+            echo "==== evlog on KEY_POWER uptime=$(uptime_s)"
+            $BB tail -n 300 "$evlog" 2>/dev/null
+        } | bootlog_append
+    }
+
+    act_power() {
+        line=$1
+        pid=$($BB cat /run/vf2.pid 2>/dev/null)
+        echo "power: KEY_POWER: $line"
+        echo "[$(uptime_s)] power KEY_POWER: $line" >/run/power.note
+        dump_evlog_tail
+        echo "power: stopping frontend ${pid:-?}"
+        [ -n "$pid" ] && $BB kill -TERM "$pid" 2>/dev/null
+        $BB sleep 2
+        if [ -n "$pid" ] && $BB kill -0 "$pid" 2>/dev/null; then
+            echo "power: frontend still alive; SIGKILL $pid"
+            $BB kill -KILL "$pid" 2>/dev/null
+        fi
+    }
+
+    watch_power_evlog() {
+        seen_power=0
+        [ -f "$evlog" ] && seen_power=$($BB wc -l <"$evlog" 2>/dev/null)
+        seen_power=${seen_power:-0}
+        while :; do
+            if [ ! -f "$evlog" ]; then
+                $BB sleep 1
+                continue
+            fi
+            n=$($BB wc -l <"$evlog" 2>/dev/null)
+            n=${n:-0}
+            if [ "$n" -gt "$seen_power" ]; then
+                chunk=$($BB tail -n +$((seen_power + 1)) "$evlog" 2>/dev/null)
+                seen_power=$n
+                hit=$(printf '%s\n' "$chunk" | $BB grep -m1 ' type=1 code=116 value=' 2>/dev/null)
+                if [ -n "$hit" ]; then
+                    act_power "$hit"
+                    return 0
+                fi
+            fi
+            $BB usleep 200000
+        done
+    }
+
+    watch_power() {
+        i=0
+        found=
+        logged=
+        while [ $i -lt 30 ]; do
+            for e in /sys/class/input/event*; do
+                [ -d "$e" ] || continue
+                dev=/dev/input/$($BB basename "$e")
+                case " $logged " in
+                    *" $dev "*) continue ;;
+                esac
+                logged="$logged $dev"
+                key=$($BB cat "$e/device/capabilities/key" 2>/dev/null)
+                if has_power_key "$e"; then
+                    found=1
+                    mark "power: $dev advertises KEY_POWER (key=$key)"
+                    mark "power: watching $dev"
+                else
+                    mark "power: $dev no KEY_POWER (key=$key)"
+                fi
+            done
+            [ -n "$found" ] && break
+            $BB sleep 1
+            i=$((i + 1))
+        done
+        [ -n "$found" ] || mark "power: no event device advertising KEY_POWER found"
+        mark "power: evlog watcher started ($evlog)"
+        watch_power_evlog
+    }
+
+    watch_power &
+
+    # Copy any new frontend lines to the stick. Only the first three bursts
+    # (5/10/15 s) run during a session; the remainder is written once when the
+    # frontend exits, so the stick is not cycled read-write for the whole run.
+    sync_run_log() {
+        [ -f "$log" ] || return 0
+        lines=$($BB wc -l <"$log" 2>/dev/null)
+        [ -n "$lines" ] || return 0
+        done_lines=$($BB cat "$seen" 2>/dev/null)
+        done_lines=${done_lines:-0}
+        if [ "$lines" -gt "$done_lines" ]; then
+            {
+                echo "==== frontend log uptime=$(uptime_s) lines $((done_lines + 1))-$lines"
+                $BB tail -n +$((done_lines + 1)) "$log"
+            } | bootlog_append
+            echo "$lines" >"$seen"
+        fi
+    }
+
+    (
+        i=0
+        while [ $i -lt 3 ]; do
+            $BB sleep 5
+            i=$((i + 1))
+            sync_run_log
+        done
+    ) &
+
+    echo "launch: starting frontend"
+    ROM="$rom" "$home/run-vf2.sh" >"$log" 2>&1 &
+    frontend=$!
+    echo "$frontend" >/run/vf2.pid
+    wait "$frontend"
+    status=$?
+    echo "launch: frontend exited with status $status"
+    $BB cat "$log" 2>/dev/null
+    if [ -f /run/power.note ]; then
+        $BB cat /run/power.note | bootlog_append
+        $BB rm -f /run/power.note
+    fi
+    sync_run_log
+    mark "frontend exited status $status"
+    $BB sync
+
+    if [ -f /run/vf2-capture.png ]; then
+        if $BB mount -o remount,rw /boot 2>/dev/null; then
+            $BB cp /run/vf2-capture.png /boot/vf2-capture.png 2>/dev/null
+            $BB sync
+            $BB mount -o remount,ro /boot 2>/dev/null
+        fi
+    fi
+
+    echo "launch: powering off"
+    $BB poweroff -f
+    while :; do $BB sleep 60; done
+}
+
+# ---------------------------------------------------------------------------
+# Choose the mode. Presence of the stock payload on the stick is the switch;
+# a boot/vf2-standalone marker forces the old direct boot for development.
+# ---------------------------------------------------------------------------
+if [ -f /boot/vf2-standalone ]; then
+    echo "vf2: boot/vf2-standalone present"
+    standalone_mode
+elif [ -f /boot/vf2/stock/astro ] && [ -f /boot/vf2/runtime/vf2-acm ] &&
+     [ -f /boot/vf2/runtime/ld-linux-armhf.so.3 ] && [ -e /dev/nandd ]; then
+    stock_mode
+else
+    echo "vf2: no stock payload on the stick; standalone mode"
+    standalone_mode
+fi

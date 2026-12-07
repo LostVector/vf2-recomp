@@ -1,5 +1,9 @@
 # VF2 standalone USB boot
 
+> The Phase 1 stock-menu overlay (VF2 as No. 38 in the factory launcher) is
+> documented in [STOCK-MENU-OVERLAY.md](STOCK-MENU-OVERLAY.md). This file
+> remains the standalone-payload and boot-chain record.
+
 Updated December 6, 2026. The RAM-only diagnostic test passed: `/dev/sda1`
 appeared on attempt 6 at 7.6 s, VF2 ran from the xz squashfs, and our init
 handled input, audio, and volume. The stock 5-attempt window was the only

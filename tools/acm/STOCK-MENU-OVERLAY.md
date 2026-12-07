@@ -1,0 +1,317 @@
+# VF2 in the stock Aster City Mini menu (stick overlay)
+
+Status: **implemented, offline-verified; on-device verification pending.**
+This is the Phase 1 launcher integration. It changes **only the USB stick**.
+No NAND partition, FEL upload, or Mini setting is written, and the installed
+`nandc` boot image is used unchanged.
+
+The research that this implements is in
+[LAUNCHER-INTEGRATION.md](LAUNCHER-INTEGRATION.md), and the earlier standalone
+payload record is in [USB-BOOT.md](USB-BOOT.md).
+
+## What the user gets
+
+With the stick inserted, the console boots the normal ACM-CFW stick path and
+then the stock firmware, except that the stock game list has one extra line at
+the end:
+
+```
+38,50,VF2
+```
+
+`VIRTUA FIGHTER 2` is entry **No. 38**. Selecting it runs VF2. Holding Start
+and Coin together (the panel's **F1+F2**, the same pair the stock emulator uses
+for its in-game menu) for two seconds exits VF2 with status 0 and the stock menu
+returns to the list. Every other entry is handed to the untouched stock
+`astro` binary.
+
+The stock menu still owns the power switch. Flipping it off during VF2 powers
+the console off exactly as it does during a stock game. The frontend does not
+read the power key, does not call `poweroff`, and does not touch the mixer,
+brightness, framebuffer, or disp sysfs.
+
+Boot without the stick for the untouched factory menu.
+
+## Boot flow
+
+The installed `nandc` URAMDISK mounts the stick read-only, builds its 256 MiB
+tmpfs, mounts `boot/batocera` (our squashfs) as the lower layer, and
+`switch_root`s to our `/sbin/init`. That init now has two modes:
+
+- **stock** (default): when `vf2/stock/astro`, `vf2/runtime/vf2-acm`, and
+  `vf2/runtime/ld-linux-armhf.so.3` exist on the stick and `/dev/nandd` is
+  present.
+- **standalone** (the old direct-VF2 payload): forced by
+  `boot/vf2-standalone`, or used when the stock payload or `/dev/nandd` is
+  missing.
+
+The stock branch:
+
+1. mounts `/dev/nandd` read-only with `-o ro,noload` (no journal replay, no
+   write);
+2. stages the dispatcher on the nandc tmpfs, then mounts an overlayfs with
+   `lowerdir=/nandd`, `upperdir=/overlay/stockupper` at `/newroot`;
+3. binds the dispatcher over `/usr/astro/astro` (binding avoids copying the
+   75 MB stock emulator into the 256 MB tmpfs) and binds the pristine stock
+   binary at `/usr/astro/astro.real`;
+4. generates `title.dat` from the stock file plus `38,50,VF2`;
+5. copies the 20 ID-50 placeholder PNGs into `/usr/astro/images`;
+6. copies the glibc-2.36 runtime into `/usr/astro/vf2`;
+7. writes `/etc/fstab` from the stock file with `/dev/root` kept but marked
+   `noauto` (so `mount -a` cannot stack NAND over the overlay), and creates
+   `/fastboot` so `checkroot.sh` skips the root fsck;
+8. binds the stick at `/mnt/vf2` for the ROM and logs;
+9. moves `/boot`, `/overlay`, `/nandd`, `/sys`, `/proc`, and `/dev` into the
+   new root;
+10. writes every step and its `rc` to `vf2-boot.log` in one short read-write
+    burst, then execs the static `switchroot` helper with `/newroot /sbin/init`.
+
+The helper does `MS_MOVE` of `/newroot` over `/`, falls back to `chroot` if the
+kernel refuses the move, and then execs the stock init. busybox `switch_root`
+is not used here because it rejects an overlayfs current root.
+
+If any stock-overlay step fails, the init writes a `FATAL:` line, remounts the
+stick read-only, moves the live `/sys`, `/proc`, and `/dev` into the pristine
+`/dev/nandd` root, and switches to that root. It never starts a shell.
+
+## Stick layout
+
+One FAT32 partition:
+
+```
+/README.txt
+/boot/batocera                     bridge squashfs (our /sbin/init + busybox)
+/roms/vf2.zip                      user-supplied ROM (not in git)
+/vf2/stock/astro                   dispatcher (installed over the stock astro)
+/vf2/stock/images/                 ID 50 placeholder art (20 files)
+/vf2/runtime/vf2-acm               frontend
+/vf2/runtime/ld-linux-armhf.so.3   glibc 2.36 loader
+/vf2/runtime/lib*.so*              glibc runtime (8 libraries)
+/vf2/runtime/env.sh                106 archived performance variables
+/vf2/runtime/asound.conf           card-1 ALSA default
+```
+
+Everything except `/roms/vf2.zip` is produced by
+`tools/acm/build-usb-boot.sh`. The ROM stays on the stick; the frontend opens
+it read-only and never rewrites it.
+
+## Dispatcher
+
+`tools/acm/usb-boot/stock/astro` replaces `/usr/astro/astro` in the overlay.
+
+- It logs every launch (`rom=`, full argv) to `/run/vf2-launch.log`.
+- For the first VF2 launch of each boot it remounts the stick read-write for
+  one line in `/mnt/vf2/vf2-boot.log`, syncs, and remounts read-only. The
+  `/run` marker is fresh every boot.
+- For `-b VF2` it runs the bundled loader with
+  `--library-path /usr/astro/vf2:/usr/lib:/lib` (so the console's own
+  `libMali`/`libasound` are used), passes the stock argv through, sets
+  `VF2_STOCK_HOST=1` (no mixer writes), and execs the frontend with the same
+  PID, so the menu's `waitpid` path works.
+- For anything else it execs `/usr/astro/astro.real` unchanged.
+
+## Frontend changes
+
+The shipped binary is the known-good `acm-detached-sound2` interactive build
+(28 performance commits newer than the old `usb-release` source) with these
+changes, also applied to `src/host/acm_main.cpp` in this branch:
+
+1. Hold **F1+F2 for 2 s** to set `stopping`; `main` returns 0. The pair is the
+   stock Start+Coin in-game-menu combo, so it is reachable from the cabinet and
+   a normal tap cannot quit by accident.
+2. The old `KEY_POWER` stop condition is removed. Power belongs to the stock
+   menu.
+3. When `VF2_STOCK_HOST` is set, the ALSA mixer block is skipped entirely:
+   no `amixer`, no lineout/speaker control writes, no routing changes.
+4. Stock argv is accepted (`-b/-o/-d/-e/-w/-a/-s/-z/-v`); `-o lcd` maps to
+   rotate 270 and `-o hdmi` to 0. The inherited `-d` fd is kept open for the
+   Phase 2 pause protocol.
+5. `log_fb_mode()` prints the fb0 virtual size, stride, mode, and modes at
+   startup. It is read-only.
+6. No `fb0`, `/sys/class/disp`, `/sys/class/lcd`, brightness, `poweroff`, or
+   `reboot` access anywhere in the frontend.
+
+## Placeholder art
+
+No cabinet or box art is redistributed. `tools/acm/usb-boot/stock/make-art.py`
+generates 20 RGBA PNGs with the plain text `Virtua Fighter 2`, at the stock
+sizes:
+
+| Files | Size |
+| --- | --- |
+| `game_details_hi_050_1..3.png` | 414x306 |
+| `new_game_050.png` | 362x282 |
+| `lang/0..3/game_details_low_050.png` | 558x196 |
+| `lang/0..3/game_overview_050.png` | 499x272 |
+| `lang/0..3/title_50.png` | 528x44 |
+| `lang/0..3/control_panel_050.png` | 647x272 |
+
+The menu formats the title banner with `%02d` (`title_50.png`) and the detail
+art with `%03d`; the 2-digit title and control-panel files are part of the
+stock per-game set, so they are included. Stock display plate `no_38.png`
+already exists and is not replaced. Per-game BGM is optional in the stock set
+(only 10 of 37 games have one), so `sounds/gamebgm_050.wav` is not supplied.
+
+Regenerate with:
+
+```
+python tools/acm/usb-boot/stock/make-art.py
+```
+
+## Build
+
+Run inside the ARM build container. The container path
+`/work/vf2-recomp/build/acm/runtime` is the bundled glibc 2.36 runtime; the
+frontend is the archived stock-menu build.
+
+```
+docker cp tools/acm/build-usb-boot.sh acm-vf2-armv7:/tmp/build-usb-boot.sh
+docker cp tools/acm/usb-boot/. acm-vf2-armv7:/tmp/usb-src/
+docker cp tools/acm/usb-boot.env acm-vf2-armv7:/tmp/usb-src/env.sh
+docker cp tools/acm/asound.conf acm-vf2-armv7:/tmp/usb-src/asound.conf
+docker cp <archive>/vf2-acm-stock-menu acm-vf2-armv7:/tmp/vf2-stock
+
+docker exec acm-vf2-armv7 sh /tmp/build-usb-boot.sh \
+  --binary /tmp/vf2-stock \
+  --busybox /tmp/root/bin/busybox.nosuid \
+  --runtime /work/vf2-recomp/build/acm/runtime \
+  --stocklibs /work/vf2-recomp/build/acm/stock \
+  --src /tmp/usb-src \
+  --out /work/usb-boot-stock \
+  --kernel-config /work/usb-boot/diag/acm_config.txt
+```
+
+The build refuses a kernel config without squashfs-xz, devtmpfs, tmpfs, ext4,
+vfat, loop, overlayfs, the FAT codepages, modules without modversions, the
+sunxi NAND block driver, framebuffer, evdev, or the sunxi audio codec. It also
+checks the 20 art files for exact size and RGBA, checks the init and dispatcher
+with `sh -n` (and `shellcheck` when installed), resolves every frontend
+library, and round-trips the FAT image.
+
+Final offline build (December 7, 2026):
+
+| Artifact | Size | SHA256 |
+| --- | --- | --- |
+| `boot/batocera` | 3,059,712 | `ec37ed887e8cede14d47ac8e5d1b69e0c5baf70303a0bcc944b290aee2560250` |
+| `vf2-usb-boot.img` | 67,108,864 | `2e580e30c4a5d09352207d575b686268bd0d784ec04ddb892e38378d4161865b` |
+| `vf2/runtime/vf2-acm` | 5,504,116 | `97cdff23367f72301ee18ec5d6c106fed1879d60a397d62854c156098f7973f8` |
+| `vf2/stock/astro` (dispatcher) | 2,488 | `4b1cc018e69c0ab31addaabddbdab6d23d1a0883cdfd95c93cc26b4d2c9f3e05` |
+| `sbin/init` inside the squashfs | 27,169 | `15b7b01035047eb20fd45fa617586122a1703f101873d17a0403e541edb6e38d` |
+
+`mkfs.vfat --invariant` plus `mcopy -m` make both the squashfs and the FAT
+image byte-reproducible; two consecutive builds produced the same two hashes.
+The squashfs contains only `/bin/busybox` and the `/bin/sh` symlink, so the
+init invokes every external command through `$BB`. The build now extracts the
+`$BB <applet>` names from the init and fails if the payload busybox does not
+provide one. The artifacts are archived outside git at:
+
+```
+<archive>/usb-stock-menu-20261207/
+```
+
+### Frontend rebuild recipe
+
+The shipped frontend was relinked from the
+`acm-detached-sound2-20261126` PGO object set with
+`/tmp/vf2-interactive-current/build-stock.sh`. It compiles
+`acm_main-stock.cpp` (that tree plus the stock-mode patch), swaps in the one
+object, relinks over the existing objects, and strips. Inputs and outputs are
+archived outside git:
+
+```
+<archive>/acm-detached-sound2-20261126/
+  vf2-acm-stock-menu        5504116 bytes
+    sha256 97cdff23367f72301ee18ec5d6c106fed1879d60a397d62854c156098f7973f8
+  acm_main-stock-menu.cpp   103534 bytes
+```
+
+## Expected `vf2-boot.log`
+
+Each boot appends a section like this (values are illustrative):
+
+```
+==== vf2 stock overlay boot uptime=8.2 ====
+[8.2] mode=stock boot_mnt=/boot
+[8.2] mkdir /nandd /newroot /overlay/stockupper rc=0
+[8.2] mount /dev/nandd ro,noload attempt 1 rc=0
+[8.2] stage dispatcher on tmpfs rc=0
+[8.2] mount overlayfs lower=/nandd upper=/overlay/stockupper rc=0
+[8.2] mkdir new-root mountpoints rc=0
+[8.2] bind dispatcher at /usr/astro/astro rc=0
+[8.2] generate title.dat rc=0
+[8.2] verify title.dat tail rc=0
+[8.2] install ID 50 art rc=0 files=20
+[8.2] generate fstab with /dev/root,noauto rc=0
+[8.2] verify fstab /dev/root noauto rc=0
+[8.2] create /fastboot to skip root fsck rc=0
+[8.2] create astro.real rc=0
+[8.2] bind stock astro at astro.real rc=0
+[8.2] install runtime /usr/astro/vf2 rc=0
+[8.2] bind stick at /mnt/vf2 rc=0
+[8.2] move /boot -> /newroot/boot rc=0
+[8.2] move /overlay -> /newroot/overlay rc=0
+[8.2] move /nandd -> /newroot/stock rc=0
+[8.2] move /sys -> /newroot/sys rc=0
+[8.2] move /proc -> /newroot/proc rc=0
+[8.2] move /dev -> /newroot/dev rc=0
+--- mounts at flush ---
+...
+--- early capture ---
+uptime=...
+cmdline=...
+--- mounts ---
+...
+--- fb0 ---
+/sys/class/graphics/fb0/virtual_size: ...
+...
+```
+
+After the first VF2 launch the same file gets one line:
+
+```
+[123.4] first VF2 launch argv=-b VF2 -o lcd -d 7 -e ... -w ...
+```
+
+`/run/vf2-launch.log` (tmpfs) has every launch line. The frontend's own log
+(`fb0: ...`, `stock: menu command fd N left open`, frame report) goes to the
+stock menu's log at `/tmp/.game.log`, which is `/var/volatile/.game.log` on
+this root.
+
+## On-device test
+
+1. Copy `boot/`, `vf2/`, and `roms/` from the build tree to the FAT root, and
+   put the ROM at `roms/vf2.zip`. Do not flash the 64 MiB check image over a
+   stick that holds other data.
+2. Boot with the stick. Expect the stock `LOADING` screen, then the normal
+   menu. The list has a 38th entry, `VIRTUA FIGHTER 2`, at the end (scroll
+   down). The factory menu is otherwise unchanged.
+3. Power off, move the stick to the PC, and open `vf2-boot.log`. Every
+   stock-overlay step must say `rc=0`; there must be no `FATAL:` line.
+4. Boot again, select entry 38. VF2 must start upright at 480x800 with both
+   button rows, speaker audio, and the usual speed. The menu shows a short
+   blank/transition while VF2 initialises.
+5. Hold **F1+F2** for two seconds. VF2 must exit and the menu must return to
+   the list (no reboot, no power-off). A quick tap must not quit.
+6. Launch a stock game (e.g. entry 1), play for a moment, and exit as usual.
+   It must behave exactly as before; the dispatcher is only in the path.
+7. During VF2, flip the power switch off. The stock menu must power the unit
+   off cleanly. VF2 must not produce a `poweroff` call of its own.
+8. Remove the stick and boot. The factory menu must come up with no VF2 entry
+   and no overlay.
+9. Failure triage: no `vf2-boot.log` at all means the failure is before our
+   init (nandc/stick detection). A `FATAL:` line names the failed step, and
+   the console boots the unmodified stock root. A log that stops at the flush
+   means the stock init or `switchroot` failed.
+
+## Known limitations (Phase 1)
+
+- The stock pause overlay (Resume/Save/Load/Exit) is not implemented. The
+  Start+Coin hold is a deliberate quit, not the stock pause menu. The
+  inherited `-d` fd is kept open for Phase 2.
+- The art is placeholder text, not cabinet art.
+- The stock menu may re-mount `LABEL=boot` at `/boot`; the stick is therefore
+  referenced at `/mnt/vf2`, not `/boot`, once the stock init is running.
+- The first VF2 launch log write assumes a remount of the `/mnt/vf2` bind
+  reaches the FAT superblock, which is the behaviour of this 3.4 kernel. If
+  the write fails, the dispatcher says so in `/run/vf2-launch.log` and the
+  boot log is still complete.

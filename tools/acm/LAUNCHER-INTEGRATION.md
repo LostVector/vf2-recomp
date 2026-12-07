@@ -1,7 +1,9 @@
 # VF2 as an entry in the stock Aster City Mini launcher
 
-Status: research report, not implemented. Branch `usb-release`, based on
-`81e5705` plus this file.
+Status: **implemented as a stick-only overlay; on-device verification pending.**
+See [STOCK-MENU-OVERLAY.md](STOCK-MENU-OVERLAY.md) for the implementation,
+build recipe, boot log, and test plan. This document remains the research
+record that the implementation follows.
 
 Source of truth: the untouched stock rootfs backup
 `<tools>/backups/20261116-164406/nandd.img`.
@@ -81,6 +83,8 @@ The paths come from format strings in `/usr/astro/astromenu`:
 | New-game card | `images/new_game_%03d.png` | 1 |
 | Low-res detail, per language | `images/lang/%d/game_details_low_%03d.png` | 1 x 4 |
 | Overview, per language | `images/lang/%d/game_overview_%03d.png` | 1 x 4 |
+| List title banner, per language | `images/lang/%d/title_%02d.png` | 1 x 4 |
+| Control panel diagram, per language | `images/lang/%d/control_panel_%03d.png` | 1 x 4 |
 | Menu BGM (optional) | `sounds/gamebgm_%03d.wav` | 0 or 1 |
 
 `images/lang/` contains languages `0`, `1`, `2`, `3`.
@@ -255,7 +259,13 @@ Existing flow (from `tools/acm/acm-diag-init.sh`, verified on this unit):
    copied into the upper, `switch_root` to the squashfs.
 
 New flow for option A — keep the same outer boot chain and add a "stock mode"
-branch to the squashfs `/init`:
+branch to the squashfs `/init`. This is the research design; the implemented
+version differs in three safety details, documented in
+[STOCK-MENU-OVERLAY.md](STOCK-MENU-OVERLAY.md): the stock `/dev/root` fstab
+line is kept with `noauto` (not removed), `title.dat` is generated at boot
+from the stock file (not shipped), and the dispatcher is bind-mounted over
+`/usr/astro/astro` (not copied) so the 75 MB stock binary is not copied into
+the tmpfs upper.
 
 1. `mount -t ext4 -o ro,noload /dev/nandd /stock` (never mount nandd rw;
    `noload` avoids journal replay).

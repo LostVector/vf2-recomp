@@ -1,5 +1,13 @@
 #!/bin/sh
-# Build the standalone VF2 USB boot payload.
+# Build the VF2 USB boot payload.
+#
+# The squashfs init has two modes:
+#
+#   stock       (default) overlays the pristine NAND root, installs the VF2
+#               entry into the stock launcher, and runs the stock /sbin/init.
+#               The dispatcher, ID 50 art, title generator, and frontend
+#               runtime are read from the FAT side (vf2/).
+#   standalone  (boot/vf2-standalone or no stock payload) runs VF2 directly.
 #
 # This script runs inside the ARM build container (it needs mksquashfs,
 # mkfs.vfat, mtools and qemu-arm for the offline checks). It produces:
@@ -9,7 +17,7 @@
 #   OUT/vf2-usb-boot.img     partitioned FAT32 disk image (layout check)
 #   OUT/manifest.sha256      checksums
 #
-# The squashfs contains only our frontend, a busybox, and the glibc runtime.
+# The squashfs contains only our init, a busybox, and the glibc runtime.
 # libMali/libasound/mali.ko are read from the console's own stock rootfs at
 # boot, so they are not redistributed here.
 set -eu
@@ -20,7 +28,7 @@ usage: build-usb-boot.sh --binary FILE --busybox FILE --runtime DIR \
        --stocklibs DIR --src DIR --out DIR --kernel-config FILE \
        [--fat-mb N] [--label NAME]
 
-  --binary         archived known-good vf2-acm frontend
+  --binary         archived known-good vf2-acm frontend (stock-menu build)
   --busybox        dynamically linked stock busybox (needs the runtime libs)
   --runtime        glibc 2.36 runtime directory (ld-linux, libc, libm, ...)
   --stocklibs      directory with stock libMali.so and libasound.so.2 (verify only)
@@ -59,8 +67,11 @@ done
 for d in "$runtime" "$stocklibs" "$src"; do
     [ -d "$d" ] || { echo "not a directory: $d" >&2; exit 2; }
 done
-for f in init run-vf2.sh env.sh asound.conf evlog.c; do
+for f in init run-vf2.sh env.sh asound.conf evlog.c switchroot.c stock/astro; do
     [ -f "$src/$f" ] || { echo "missing $src/$f" >&2; exit 2; }
+done
+for d in "$src/stock/images"; do
+    [ -d "$d" ] || { echo "missing $d" >&2; exit 2; }
 done
 command -v arm-linux-gnueabihf-gcc >/dev/null || {
     echo "arm-linux-gnueabihf-gcc not found" >&2
@@ -116,7 +127,8 @@ echo "== staging squashfs root"
 mkdir -p "$stage"/bin "$stage"/sbin "$stage"/lib "$stage"/usr/lib \
          "$stage"/etc "$stage"/proc "$stage"/sys "$stage"/dev \
          "$stage"/tmp "$stage"/run "$stage"/var/log "$stage"/boot \
-         "$stage"/overlay "$stage"/stock "$stage"/opt/vf2
+         "$stage"/overlay "$stage"/stock "$stage"/nandd "$stage"/newroot \
+         "$stage"/opt/vf2
 
 install -m 0755 "$busybox" "$stage/bin/busybox"
 ln -s busybox "$stage/bin/sh"
@@ -141,6 +153,15 @@ if arm-linux-gnueabihf-readelf -l "$stage/opt/vf2/evlog" | grep -q INTERP; then
     exit 1
 fi
 
+echo "== building switchroot"
+arm-linux-gnueabihf-gcc -O2 -static -mcpu=cortex-a7 \
+    "$src/switchroot.c" -o "$stage/opt/vf2/switchroot"
+file "$stage/opt/vf2/switchroot" | sed 's/^/   /'
+if arm-linux-gnueabihf-readelf -l "$stage/opt/vf2/switchroot" | grep -q INTERP; then
+    echo "switchroot is not static" >&2
+    exit 1
+fi
+
 echo "== writing squashfs"
 sq="$out/boot/batocera"
 mkdir -p "$out/boot"
@@ -161,14 +182,18 @@ echo "   compressor $got_comp"
 echo "== checking squashfs contents"
 unsquashfs -ll "$sq" >/dev/null
 for f in sbin/init bin/busybox bin/sh lib/ld-linux-armhf.so.3 \
-         opt/vf2/vf2-acm opt/vf2/evlog opt/vf2/run-vf2.sh \
-         opt/vf2/env.sh opt/vf2/asound.conf; do
+         opt/vf2/vf2-acm opt/vf2/evlog opt/vf2/switchroot \
+         opt/vf2/run-vf2.sh opt/vf2/env.sh opt/vf2/asound.conf; do
     unsquashfs -ll "$sq" "$f" >/dev/null 2>&1 || { echo "missing $f" >&2; exit 1; }
 done
 
 echo "== checking init and launcher syntax"
 unsquashfs -cat "$sq" sbin/init | sh -n
 unsquashfs -cat "$sq" opt/vf2/run-vf2.sh | sh -n
+sh -n "$src/stock/astro"
+if command -v shellcheck >/dev/null; then
+    shellcheck -s sh -S error "$src/init" "$src/stock/astro" "$src/run-vf2.sh"
+fi
 
 echo "== checking binary checksum"
 got=$(unsquashfs -cat "$sq" opt/vf2/vf2-acm | sha256sum | cut -d' ' -f1)
@@ -192,25 +217,95 @@ echo "   $(wc -l <"$out/vf2-acm.libs.txt") libraries resolved"
 echo "== checking payload busybox runs"
 "$qemu" -L "$stage" "$stage/bin/busybox" echo ok >/dev/null
 
+# The squashfs has no applet symlinks, so the init may only call busybox
+# through $BB. Fail the build if the init names an applet this busybox lacks.
+echo "== checking init applets"
+"$qemu" -L "$stage" "$stage/bin/busybox" --list >"$stage/applets.txt"
+for a in $(grep -o '\$BB [a-zA-Z0-9_]*' "$src/init" | awk '{print $2}' | sort -u); do
+    grep -qx "$a" "$stage/applets.txt" || {
+        echo "init uses busybox applet '$a' but the payload busybox lacks it" >&2
+        exit 1
+    }
+done
+echo "   $(grep -c . "$stage/applets.txt") applets available"
+rm -f "$stage/applets.txt"
+
+echo "== checking stock-menu art"
+png_ok=0
+check_png() {
+    file "$1" | grep -q "PNG image data, $2 x $3,.*RGBA" || {
+        echo "unexpected image $1 (want $2x$3 RGBA)" >&2
+        exit 1
+    }
+}
+for f in $(find "$src/stock/images" -type f -name '*.png'); do
+    file "$f" | grep -q "RGBA" || {
+        echo "image $f is not RGBA" >&2
+        exit 1
+    }
+done
+for n in 1 2 3; do
+    check_png "$src/stock/images/game_details_hi_050_$n.png" 414 306
+    png_ok=$((png_ok + 1))
+done
+check_png "$src/stock/images/new_game_050.png" 362 282
+png_ok=$((png_ok + 1))
+for lang in 0 1 2 3; do
+    check_png "$src/stock/images/lang/$lang/game_details_low_050.png" 558 196
+    check_png "$src/stock/images/lang/$lang/game_overview_050.png" 499 272
+    check_png "$src/stock/images/lang/$lang/title_50.png" 528 44
+    check_png "$src/stock/images/lang/$lang/control_panel_050.png" 647 272
+    png_ok=$((png_ok + 4))
+done
+[ "$png_ok" -eq 20 ] || { echo "expected 20 ID 50 images, found $png_ok" >&2; exit 1; }
+echo "   20 placeholder images, sizes and RGBA match the stock slots"
+
 echo "== building FAT32 image"
 tree="$out/usb-stick"
 rm -rf "$tree"
-mkdir -p "$tree/boot" "$tree/roms"
+mkdir -p "$tree/boot" "$tree/roms" "$tree/vf2/stock" "$tree/vf2/runtime"
 cp "$sq" "$tree/boot/batocera"
+
+# Stock-menu payload: the dispatcher and the ID 50 art are read by the
+# bridge init; the runtime is copied into the overlay's tmpfs upper at boot.
+cp "$src/stock/astro" "$tree/vf2/stock/astro"
+cp -R "$src/stock/images" "$tree/vf2/stock/images"
+cp "$binary" "$tree/vf2/runtime/vf2-acm"
+for lib in "$runtime"/*; do
+    [ -f "$lib" ] || continue
+    cp "$lib" "$tree/vf2/runtime/$(basename "$lib")"
+done
+cp "$src/env.sh" "$tree/vf2/runtime/env.sh"
+cp "$src/asound.conf" "$tree/vf2/runtime/asound.conf"
+for f in ld-linux-armhf.so.3 libc.so.6 vf2-acm env.sh asound.conf; do
+    [ -f "$tree/vf2/runtime/$f" ] || { echo "missing vf2/runtime/$f" >&2; exit 1; }
+done
+
 cat >"$tree/roms/PUT-VF2-ZIP-HERE.txt" <<'EOF'
 Copy the VF2 Version 2.1 ROM here as vf2.zip.
-The boot init reads /boot/roms/vf2.zip (the FAT root's roms/ directory).
+The dispatcher reads /roms/vf2.zip from this stick.
 The ROM stays on the stick; it is never modified.
 EOF
 cat >"$tree/README.txt" <<'EOF'
-VF2 standalone USB boot
+VF2 in the stock Aster City Mini menu
 
-Format one USB stick as a single FAT32 partition, then copy the boot/ and
-roms/ directories from this tree to the root of that partition. Put the
-VF2 Version 2.1 vf2.zip in roms/.
+Copy the boot/, vf2/ and roms/ directories to the root of one FAT32 USB
+stick with a single partition, then put the VF2 Version 2.1 ROM at
+roms/vf2.zip.
 
-Boot with the stick inserted to run VF2. Power on without the stick to get
-the factory menu.
+Boot with the stick: it overlays the stock root with a read-only NAND
+lower layer, so the factory menu is unchanged apart from VIRTUA FIGHTER 2
+as the last entry, No. 38 (scroll down). Launching it runs VF2; holding
+Start+Coin (F1+F2) for two seconds returns to the menu. The power switch
+stays with the stock menu: switching off during VF2 powers the console off
+as for any stock game.
+
+The ID 50 artwork on the stick is a placeholder with the game's name; no
+cabinet or box art is included.
+
+No NAND partition is written. vf2-boot.log on the stick records each
+boot's mount steps. Boot without the stick for the untouched factory
+menu.
 EOF
 
 # Build a real disk image with one FAT32 partition at LBA 2048 (1 MiB), so
@@ -221,15 +316,13 @@ part_bytes=$((fat_mb * 1024 * 1024 - part_start * 512))
 fat="$out/.partition.fat"
 rm -f "$img" "$fat"
 # Fixed timestamps and volume id keep the image reproducible as well.
-touch -t 198001010000.00 "$tree/boot/batocera" \
-    "$tree/roms/PUT-VF2-ZIP-HERE.txt" "$tree/README.txt"
+find "$tree" -exec touch -t 198001010000.00 {} +
 dd if=/dev/zero of="$fat" bs=1 count=0 seek="$part_bytes" status=none
-mkfs.vfat -F 32 -n "$label" -h "$part_start" -i 56463255 "$fat" >/dev/null
-mmd -i "$fat" ::/boot
-mcopy -m -i "$fat" "$sq" ::/boot/batocera
-mmd -i "$fat" ::/roms
-mcopy -m -i "$fat" "$tree/roms/PUT-VF2-ZIP-HERE.txt" ::/roms/
-mcopy -m -i "$fat" "$tree/README.txt" ::/
+mkfs.vfat -F 32 --invariant -n "$label" -h "$part_start" -i 56463255 "$fat" >/dev/null
+# Copy the whole tree in one -m (preserve mtime) pass, including directories.
+# With mkfs.vfat --invariant and the fixed tree timestamps, repeated builds of
+# the image are byte-identical.
+mcopy -s -m -i "$fat" "$tree"/* ::/
 fsck.vfat -n "$fat" >/dev/null
 
 dd if=/dev/zero of="$img" bs=1M count="$fat_mb" status=none
@@ -243,6 +336,8 @@ dd if="$fat" of="$img" bs=512 seek="$part_start" conv=notrunc status=none
 sfdisk -l "$img" | sed 's/^/   /'
 mdir -i "$img@@1048576" ::/ | sed 's/^/   /'
 mdir -i "$img@@1048576" ::/boot | sed 's/^/   /'
+mdir -i "$img@@1048576" ::/vf2/stock | sed 's/^/   /'
+mdir -i "$img@@1048576" ::/vf2/runtime | sed 's/^/   /'
 mcopy -i "$img@@1048576" ::/boot/batocera "$out/.roundtrip.batocera"
 if cmp -s "$sq" "$out/.roundtrip.batocera"; then
     echo "   partition round-trip: ok"
@@ -251,13 +346,27 @@ else
     rm -f "$fat" "$out/.roundtrip.batocera"
     exit 1
 fi
-rm -f "$fat" "$out/.roundtrip.batocera"
+mcopy -i "$img@@1048576" ::/vf2/stock/astro "$out/.roundtrip.astro"
+mcopy -i "$img@@1048576" ::/vf2/runtime/vf2-acm "$out/.roundtrip.vf2"
+if cmp -s "$src/stock/astro" "$out/.roundtrip.astro" &&
+   cmp -s "$binary" "$out/.roundtrip.vf2"; then
+    echo "   stock payload round-trip: ok"
+else
+    echo "   stock payload round-trip: MISMATCH" >&2
+    rm -f "$fat" "$out/.roundtrip.astro" "$out/.roundtrip.vf2"
+    exit 1
+fi
+rm -f "$fat" "$out/.roundtrip.batocera" "$out/.roundtrip.astro" "$out/.roundtrip.vf2"
 
 echo "== manifest"
 (
     cd "$out"
     sha256sum boot/batocera vf2-usb-boot.img >manifest.sha256
 )
+(
+    cd "$tree"
+    find . -type f | sort | xargs sha256sum
+) >"$out/usb-stick.sha256"
 cat "$out/manifest.sha256"
 
 echo "== done"

@@ -59,9 +59,13 @@ done
 for d in "$runtime" "$stocklibs" "$src"; do
     [ -d "$d" ] || { echo "not a directory: $d" >&2; exit 2; }
 done
-for f in init run-vf2.sh env.sh asound.conf; do
+for f in init run-vf2.sh env.sh asound.conf evlog.c; do
     [ -f "$src/$f" ] || { echo "missing $src/$f" >&2; exit 2; }
 done
+command -v arm-linux-gnueabihf-gcc >/dev/null || {
+    echo "arm-linux-gnueabihf-gcc not found" >&2
+    exit 1
+}
 
 # The ACM-CFW kernel has no squashfs zlib support; gzip images fail to mount.
 # Fail the build rather than produce an image the console cannot read.
@@ -128,6 +132,15 @@ install -m 0644 "$src/asound.conf" "$stage/opt/vf2/asound.conf"
 install -m 0755 "$src/run-vf2.sh" "$stage/opt/vf2/run-vf2.sh"
 install -m 0755 "$src/init" "$stage/sbin/init"
 
+echo "== building evlog"
+arm-linux-gnueabihf-gcc -O2 -static -mcpu=cortex-a7 \
+    "$src/evlog.c" -o "$stage/opt/vf2/evlog"
+file "$stage/opt/vf2/evlog" | sed 's/^/   /'
+if arm-linux-gnueabihf-readelf -l "$stage/opt/vf2/evlog" | grep -q INTERP; then
+    echo "evlog is not static" >&2
+    exit 1
+fi
+
 echo "== writing squashfs"
 sq="$out/boot/batocera"
 mkdir -p "$out/boot"
@@ -148,7 +161,8 @@ echo "   compressor $got_comp"
 echo "== checking squashfs contents"
 unsquashfs -ll "$sq" >/dev/null
 for f in sbin/init bin/busybox bin/sh lib/ld-linux-armhf.so.3 \
-         opt/vf2/vf2-acm opt/vf2/run-vf2.sh opt/vf2/env.sh opt/vf2/asound.conf; do
+         opt/vf2/vf2-acm opt/vf2/evlog opt/vf2/run-vf2.sh \
+         opt/vf2/env.sh opt/vf2/asound.conf; do
     unsquashfs -ll "$sq" "$f" >/dev/null 2>&1 || { echo "missing $f" >&2; exit 1; }
 done
 

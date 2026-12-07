@@ -81,6 +81,7 @@ so the frontend opens the ZIP but never deletes or rewrites it.
 | `bin/busybox`, `bin/sh` | stock ACM busybox 1.30.1, dynamically linked |
 | `lib/*` | glibc 2.36 runtime from `build/acm/runtime` |
 | `opt/vf2/vf2-acm` | archived known-good frontend, CRC32 `d40f78b7` |
+| `opt/vf2/evlog` | diagnostic input-event logger (not part of the release payload) |
 | `opt/vf2/env.sh` | 106 environment variables from the archived run |
 | `opt/vf2/asound.conf` | private card-1 ALSA default |
 | `opt/vf2/run-vf2.sh` | loader + launch flags |
@@ -169,6 +170,8 @@ Results:
   `shellcheck -s sh -S error`;
 - the embedded frontend SHA256 matches the archived binary
   `79ee5af9140e0fe4f5f85addc6149389f75a0f07600d60bd90e408e8c388ef29`;
+- `opt/vf2/evlog` is a statically linked ARMv7 executable (no interpreter), and
+  its `evlog.c` compiles clean with `-Wall -Wextra`;
 - `ld-linux --list` resolves all eight libraries, including `libMali.so` and
   `libasound.so.2`;
 - the payload busybox runs under `qemu-arm-static` and has `insmod`, `mount`,
@@ -182,13 +185,17 @@ Artifacts (outside git, on the setup PC):
 
 ```
 <tools>/usb-boot/boot/batocera
-  sha256 1e2c68f953b09bff62440a068908ce7b880bb874d2a1a9e97902e5e4448d6e6a
-  size 2,551,808
+  sha256 f434ee5c3eb0e5a39630e477e4ff0d3cd79845b7b8311d25342de70777b2d219
+  size 2,842,624
   compressor xz, 128 KiB blocks
+  contains opt/vf2/evlog (diagnostic power-switch build)
 <tools>/usb-boot/vf2-usb-boot.img
   size 67,108,864
   MBR, one 0x0c FAT32 partition at LBA 2048 (63 MiB), so it appears as /dev/sda1
   sha256 is recorded in usb-boot/manifest.sha256 for each build
+<tools>/usb-boot-prev/batocera-1e2c68f9
+  sha256 1e2c68f953b09bff62440a068908ce7b880bb874d2a1a9e97902e5e4448d6e6a
+  the prior payload (no evlog), kept until the diagnostic one is verified
 ```
 
 The earlier build used gzip and is invalid for this kernel; its hash
@@ -873,11 +880,10 @@ off, which the same capture explained:
   delivers a release (`value 0`) when flipped off, and the frontend only stops
   on `value 1`, so it never saw a press.
 
-The watcher now counts bitmap words from the right, drops the `axp22-supplyer`
-name shortcut, and acts on any `EV_KEY`/`KEY_POWER` (116) event regardless of
-value. On such an event it sends `SIGTERM` to the frontend (which has a
-`SIGTERM` handler), waits 2 s, sends `SIGKILL` if needed, and lets the init
-write the final log and `poweroff -f`.
+The watcher counts bitmap words from the right, drops the `axp22-supplyer` name
+shortcut, and tries to act on any `EV_KEY`/`KEY_POWER` (116) event regardless
+of value. The first version of this watcher still did not fire; the diagnostic
+build below replaces its `dd|od` read with a real event logger.
 
 Also added to the same init:
 
@@ -899,7 +905,67 @@ New payload SHA256
 (2,551,808 bytes). The stick still carries `8b245fe9...` until the supervisor
 copies the new `boot/batocera`.
 
-## Early-exit nandc init (built, not installed)
+## Power-switch diagnosis (December 7, 2026)
+
+The early-exit boot with payload `1e2c68f9` confirmed the early exit (see
+below), but the power switch still did not power off. The stick log had no
+`power:` line, no `power.note` and no `frontend exited`, so the watcher never
+fired. Its `dd | od -An -tu2` read was an untested assumption (and the switch
+value was never observed).
+
+Stock firmware behavior, read from the untouched `nandd.img` backup:
+
+- `/etc/init.d/first-startup` runs `button-detection -t 6`; on return 2 it runs
+  `/usr/bin/astro-shutdown`.
+- `/usr/local/conf/button-detection.ini` names the device and event:
+
+  ```
+  [gpio-keys]
+  dev=/dev/input/by-path/platform-gpio-keys-polled.0-event
+  stage1=0x1-0x74-0x0     # EV_KEY, KEY_POWER (116), value 0
+  ret=2
+  ```
+
+- `/usr/bin/astro-shutdown` displays `shutting_down.png` through
+  `/usr/bin/show-error-msg`, which calls `poweroff`.
+
+So the toggle sends a *release* (`value 0`), while our frontend only stopped on
+`value 1`. The stock menu also reads the same by-path device directly
+(`astromenu` has `KeyManager::UpdatePowerOffOnly` and `/sbin/poweroff`).
+
+Diagnostic payload (stick-only; no NAND or FEL change):
+
+- `tools/acm/usb-boot/evlog.c` is compiled statically for ARMv7 by
+  `build-usb-boot.sh` and installed as `/opt/vf2/evlog`. It opens every
+  `/dev/input/event*` read-only without `EVIOCGRAB`, so the frontend still
+  receives every event, and prints one flushed line per event:
+  `[uptime] node "name" type=N code=N value=N`. It rescans once a second so a
+  late device is picked up.
+- `sbin/init` starts evlog at boot, writes every device's name and key bitmap
+  to `vf2-boot.log`, and appends the evlog tail immediately when the first
+  `type=1 code=116` line appears (short rw remount + sync), before signalling
+  the frontend.
+- It also copies new evlog lines to the stick every 10 s for the first two
+  minutes, so the test is self-contained even without a switch press.
+- The watcher acts on **any** value, ignoring events that predate its start
+  (they are still copied), then does `SIGTERM`, waits 2 s, `SIGKILL` if needed,
+  and the main init syncs and runs `poweroff -f`.
+- Concurrent boot-log writers are serialised with a directory lock under
+  `/run`, because the power watcher and the 10 s copier can overlap; `/run` is
+  fresh tmpfs on every boot, so a lock cannot linger across a power cut.
+
+Built payload: `boot/batocera` sha256
+`f434ee5c3eb0e5a39630e477e4ff0d3cd79845b7b8311d25342de70777b2d219`
+(2,842,624 bytes, xz, 128 KiB blocks). `sbin/init` inside it is
+`88d4a308ccab97faeb11b1dcae110c3f7e2393a551c40db5f49cb86490f99f25`;
+`opt/vf2/evlog` is
+`a54adab2b5a15d3f516f8d22803a6872e412cfb1ef8ac4a1d9e4f7288b135723`.
+The previous payload (`1e2c68f9...`) is kept at
+`<tools>/usb-boot-prev/batocera-1e2c68f9` until the
+new one is verified on the console; rebuilding commit `1249027` reproduced its
+hash exactly.
+
+## Early-exit nandc init (installed and confirmed)
 
 `tools/acm/acm-init-30-early.sh` is a variant of the installed 30-attempt
 init. It still polls `/dev/sda1` once a second for up to 30 s, but once
@@ -926,7 +992,15 @@ Built offline into `<tools>/usb-boot/nandc-early/`:
   `d9ecd07a3e2c5ecb85ab621b5315fd89adc46d457b96ec93a807b310eef111dd`
   (writes only nandc; no `data/nandb.img`).
 
-Not installed; the supervisor will copy and install it.
+Installed on December 6, 2026 at 21:51 PST by the approved six-command FEL
+sequence (all exit 0; no FEL command after step 6). The supervisor verified
+`install.log` contains `NAND partition B (env) left unchanged` and
+`Updating NAND partition C (boot)`.
+
+On-device result (December 7, 2026): with the stick removed, the factory menu
+comes up after a short `LOADING` instead of the previous ~30 s; with the stick
+inserted, VF2 boots normally. The early exit is confirmed. The same boot's
+power switch still did not power off; see the diagnostic payload above.
 
 ## Risks and fallbacks
 
@@ -942,11 +1016,10 @@ Not installed; the supervisor will copy and install it.
   auto-loop a regular file. The diagnostic run mounted it with `rc=0`, so the
   flow is confirmed. A mount failure would drop to the ACM-CFW initramfs shell
   rather than the factory menu; removing the stick still restores factory boot.
-- **30 s fallback delay.** With the fixed nandc, booting without the stick
-  waits through all 30 attempts before the factory menu, so the factory path is
-  about 30 s slower than stock. This is the cost of the larger window. The
-  built-but-not-installed `acm-init-30-early.sh` cuts this to 5 s once
-  `/proc/uptime` passes `USB_FALLBACK_UPTIME` with no mass-storage interface.
+- **30 s fallback delay.** The installed early-exit nandc cuts this to 5 s:
+  once `/proc/uptime` passes `USB_FALLBACK_UPTIME` with no mass-storage
+  interface it boots `/dev/nandd`. Confirmed on the console (short `LOADING`
+  without the stick).
 - **Mali module load.** Vermagic matches and modversions are off, but the
   ACM-CFW kernel must still export the 148 symbols `mali.ko` imports. If
   `insmod` fails, EGL cannot start.
@@ -966,8 +1039,10 @@ Not installed; the supervisor will copy and install it.
   cap, not stock 1.2 GHz. Stock-clock qualification is still open.
 - **FAT writes.** The init remounts `/boot` read-write for the early capture,
   the 5/10/15 s frontend-log bursts, the display markers and the final write on
-  exit. A power cut during one of those small writes could dirty the FAT; each
-  burst is followed by `sync` and a remount read-only.
+  exit. The diagnostic build also writes evlog every 10 s for two minutes and
+  immediately on a power event. A power cut during one of those small writes
+  could dirty the FAT; each burst is followed by `sync` and a remount
+  read-only.
 
 ## Recovery
 
@@ -987,18 +1062,26 @@ Not installed; the supervisor will copy and install it.
   VF2 from NAND with the stick.
 - The first NAND boot showed the cropped display; the rebuilt payload
   `cfba630e...` fixed it (second boot: `EGL surface 480x800`, fb0
-  `480,1600`, mode `480x800p-59`). The same boot's power switch did not exit
-  VF2: `event0` advertises no keys, `event1` (`gpio-keys-polled`) carries
-  `KEY_POWER` in the first bitmap word, and the switch sends a release the
-  frontend ignores. The new payload `1e2c68f9...` fixes the bitmap scan, acts
-  on any `KEY_POWER` value and stops the frontend cleanly. The supervisor needs
-  to copy it to the stick.
+  `480,1600`, mode `480x800p-59`). Display is confirmed.
 - The early-exit nandc was installed on December 6, 2026 at 21:51 PST; all six
-  FEL commands exited 0 and no FEL command followed step 6. `install.log` and
-  the backup read-back are pending while the stick is in the console.
-- The factory path now takes up to 30 s without the stick, and the next boot
-  will show whether the ~115 s init wall-clock is a real delay (`/proc/uptime`
-  is recorded on every marker).
+  FEL commands exited 0 and no FEL command followed step 6. `install.log` shows
+  `NAND partition B (env) left unchanged` and `Updating NAND partition C
+  (boot)`. On December 7, 2026 the supervisor confirmed the factory menu boots
+  with no stick after a short `LOADING`, and VF2 still boots with the stick.
+  Early exit is confirmed.
+- Power switch: the December 7 boot with `1e2c68f9...` still did not power off
+  because the `dd|od` watcher never fired. The stock firmware shows the switch
+  sends `EV_KEY/KEY_POWER` with `value 0`. Diagnostic payload `f434ee5c...`
+  adds the static `evlog`, logs every device and event to the stick, and acts
+  on any value. The supervisor needs to copy `boot/batocera` to the stick; the
+  expected evidence is a `power: ... advertises KEY_POWER` line, evlog lines,
+  and `frontend exited status ...` after the switch is flipped off.
+- The ~115 s init wall-clock was a clock artifact: `/proc/uptime` shows init at
+  ~7.6 s on both NAND boots, and the factory path is now ~5 s without a stick.
+- The release payload should drop `evlog` and the 10 s copy loop; decide
+  whether to keep `evlog` (about 600 KiB static) as the power reader or use a
+  smaller direct `read(2)` reader. The diagnostic build is not the release
+  build.
 - Qualify stock clocks separately before treating the 1.344 GHz cap as the
   release setting.
 - Decide whether to keep the `--capture` frame for release builds; it is here

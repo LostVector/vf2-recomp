@@ -17,18 +17,22 @@ set -eu
 usage() {
     cat <<'EOF'
 usage: build-usb-boot.sh --binary FILE --busybox FILE --runtime DIR \
-       --stocklibs DIR --src DIR --out DIR [--fat-mb N] [--label NAME]
+       --stocklibs DIR --src DIR --out DIR --kernel-config FILE \
+       [--fat-mb N] [--label NAME]
 
-  --binary     archived known-good vf2-acm frontend
-  --busybox    dynamically linked stock busybox (needs the runtime libs)
-  --runtime    glibc 2.36 runtime directory (ld-linux, libc, libm, ...)
-  --stocklibs  directory with stock libMali.so and libasound.so.2 (verify only)
-  --src        directory with init, run-vf2.sh, env.sh, asound.conf
-  --out        output directory (created if missing)
+  --binary         archived known-good vf2-acm frontend
+  --busybox        dynamically linked stock busybox (needs the runtime libs)
+  --runtime        glibc 2.36 runtime directory (ld-linux, libc, libm, ...)
+  --stocklibs      directory with stock libMali.so and libasound.so.2 (verify only)
+  --src            directory with init, run-vf2.sh, env.sh, asound.conf
+  --out            output directory (created if missing)
+  --kernel-config  kernel .config extracted from the ACM-CFW uImage; the build
+                   fails unless it enables every feature the payload needs,
+                   including the squashfs compressor
 EOF
 }
 
-binary= busybox= runtime= stocklibs= src= out= fat_mb=64 label=VF2USB
+binary= busybox= runtime= stocklibs= src= out= fat_mb=64 label=VF2USB kernel_config=
 while [ $# -gt 0 ]; do
     case "$1" in
         --binary) binary=$2; shift 2 ;;
@@ -37,6 +41,7 @@ while [ $# -gt 0 ]; do
         --stocklibs) stocklibs=$2; shift 2 ;;
         --src) src=$2; shift 2 ;;
         --out) out=$2; shift 2 ;;
+        --kernel-config) kernel_config=$2; shift 2 ;;
         --fat-mb) fat_mb=$2; shift 2 ;;
         --label) label=$2; shift 2 ;;
         -h|--help) usage; exit 0 ;;
@@ -44,11 +49,11 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-for v in binary busybox runtime stocklibs src out; do
+for v in binary busybox runtime stocklibs src out kernel_config; do
     eval "value=\$$v"
     [ -n "$value" ] || { echo "missing --$v" >&2; exit 2; }
 done
-for f in "$binary" "$busybox"; do
+for f in "$binary" "$busybox" "$kernel_config"; do
     [ -f "$f" ] || { echo "not a file: $f" >&2; exit 2; }
 done
 for d in "$runtime" "$stocklibs" "$src"; do
@@ -57,6 +62,47 @@ done
 for f in init run-vf2.sh env.sh asound.conf; do
     [ -f "$src/$f" ] || { echo "missing $src/$f" >&2; exit 2; }
 done
+
+# The ACM-CFW kernel has no squashfs zlib support; gzip images fail to mount.
+# Fail the build rather than produce an image the console cannot read.
+squash_comp=xz
+squash_comp_cfg=CONFIG_SQUASHFS_XZ
+require_cfg() {
+    grep -q "^CONFIG_$1=y" "$kernel_config" || {
+        echo "kernel config $kernel_config lacks CONFIG_$1=y" >&2
+        exit 1
+    }
+}
+reject_cfg() {
+    if grep -q "^CONFIG_$1=y" "$kernel_config"; then
+        echo "kernel config $kernel_config enables CONFIG_$1, which this payload must not use" >&2
+        exit 1
+    fi
+}
+echo "== checking kernel features in $kernel_config"
+require_cfg SQUASHFS
+require_cfg "${squash_comp_cfg#CONFIG_}"
+require_cfg DEVTMPFS
+require_cfg DEVTMPFS_MOUNT
+require_cfg TMPFS
+require_cfg EXT4_FS
+require_cfg FAT_FS
+require_cfg VFAT_FS
+require_cfg NLS_CODEPAGE_437
+require_cfg NLS_ISO8859_1
+require_cfg BLK_DEV_LOOP
+require_cfg OVERLAYFS_FS
+require_cfg MODULES
+reject_cfg MODVERSIONS
+require_cfg BLK_SUNXI_NAND
+require_cfg FB_SUNXI
+require_cfg INPUT_EVDEV
+require_cfg SND
+require_cfg SND_SOC
+require_cfg SND_SUNXI_SOC_AUDIOCODEC
+require_cfg PROC_FS
+require_cfg SYSFS
+echo "   required features present; squashfs compressor $squash_comp"
 
 mkdir -p "$out"
 stage=$(mktemp -d)
@@ -86,11 +132,18 @@ echo "== writing squashfs"
 sq="$out/boot/batocera"
 mkdir -p "$out/boot"
 rm -f "$sq"
-# gzip is the most portable squashfs compressor for the 3.4.113 kernel.
-# Fixed timestamps keep the image reproducible across builds.
-mksquashfs "$stage" "$sq" -noappend -all-root -no-xattrs -comp gzip \
+# This kernel is built with CONFIG_SQUASHFS_XZ=y and CONFIG_SQUASHFS_ZLIB is
+# unset, so the image must be xz-compressed; a gzip image would fail to mount
+# and drop the ACM-CFW init to a shell. Fixed timestamps keep it reproducible.
+mksquashfs "$stage" "$sq" -noappend -all-root -no-xattrs -comp "$squash_comp" \
     -mkfs-time 0 -all-time 0 -no-progress >/dev/null
 echo "   $sq ($(stat -c %s "$sq") bytes)"
+got_comp=$(unsquashfs -s "$sq" | awk '/^Compression /{print $2}')
+[ "$got_comp" = "$squash_comp" ] || {
+    echo "squashfs compressor is $got_comp, expected $squash_comp" >&2
+    exit 1
+}
+echo "   compressor $got_comp"
 
 echo "== checking squashfs contents"
 unsquashfs -ll "$sq" >/dev/null

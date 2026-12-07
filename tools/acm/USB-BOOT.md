@@ -183,14 +183,17 @@ explicit decision; formatting a stick erases user data.
 
 ## Hardware gate
 
-The NAND install has not been run. The stick is staged; the one-time ACM-CFW
-install still needs explicit approval.
+The FEL upload for the one-time ACM-CFW install completed on December 6, 2026;
+the on-device backup/write was still running when this entry was recorded. No
+further FEL commands have been issued.
 
-1. **Install ACM-CFW once.** Confirmed not installed. The exact procedure,
-   what it writes, verification, and restore are in
+1. **Install ACM-CFW once (FEL upload done December 6, 2026).** It was not
+   installed before this run. The exact procedure, what it writes,
+   verification, and restore are in
    [One-time ACM-CFW install](#one-time-acm-cfw-install). It writes only
-   `nandb` (env) and `nandc` (boot); `nandd` (stock rootfs) is untouched. Do
-   not run it without approval.
+   `nandb` (env) and `nandc` (boot); `nandd` (stock rootfs) is untouched. The
+   commands and outputs are in
+   [Executed run](#executed-run-december-6-2026).
 2. **Stick staged (done December 6, 2026).** Windows disk 1, Lexar JD
    FireFly, serial `AA04013000000513`, MBR, one 0x0c FAT32 partition at 1 MiB,
    drive `D:`, label `ASUS_BIOS`. Copied without formatting: `boot/batocera`
@@ -214,9 +217,9 @@ install still needs explicit approval.
 
 ## One-time ACM-CFW install
 
-Status: **not run.** The console is user-confirmed to still run the stock
-firmware. This needs explicit approval because it writes NAND. It writes only
-`nandb` (env) and `nandc` (boot); `nandd` (stock rootfs) is not touched.
+Status: **FEL upload complete December 6, 2026; on-device install pending
+observation.** Approved by the user for this one run. It writes only `nandb`
+(env) and `nandc` (boot); `nandd` (stock rootfs) is not touched.
 
 ### What the installer does
 
@@ -249,19 +252,18 @@ nandf 2, nandg 34.75 MiB); the staged 14.9 GB stick has room.
 
 ### Physical steps
 
-1. Use a **data** USB cable for the PC link. The bundled ACM cable is
-   power-only.
-2. Insert the prepared stick into the **2P** port of the console.
-3. Connect the console's power cable to its power port.
-4. Connect the data cable to the console's USB port, but **not** to the PC yet.
-5. Set the console power switch to ON.
-6. Start the installer command below. When it asks, connect the data cable to
-   the PC. There is no button combo; `sunxi-fel-handshake.exe`
+1. Insert the prepared stick into the **2P** port of the console.
+2. Plug the console's **single** USB cable into its power port, but leave the
+   PC end unplugged.
+3. Set the console power switch to ON.
+4. Start the installer command below. When it prompts, plug the cable into the
+   PC. That one cable carries both power and data; there is no separate power
+   cable. There is no button combo either: `sunxi-fel-handshake.exe`
    (sunxi-fel-unlocker) triggers FEL.
-7. Wait for the handshake window to close (console in FEL mode). The script
+5. Wait for the handshake window to close (console in FEL mode). The script
    then uploads `fes1.bin`, `uImage`, `install_uRamdisk`, and the memboot
    u-boot to RAM and executes u-boot.
-8. Watch the console screen. The installer mounts the stick, backs up the NAND,
+6. Watch the console screen. The installer mounts the stick, backs up the NAND,
    writes B and C, and reboots. Do not remove power or the stick until it
    reboots.
 
@@ -286,6 +288,36 @@ equivalent of:
 .\data\sunxi-fel.exe -v -p write 0x47000000 data\u-boot-sun8iw5p1_memboot.bin
 .\data\sunxi-fel.exe -v -p exe 0x47000000
 ```
+
+The December 6, 2026 run used the same sequence directly rather than the batch
+file, because its `pause` prompts need a keyboard. See
+[Executed run](#executed-run-december-6-2026).
+
+### Executed run (December 6, 2026)
+
+The user approved the install in-session. The prepared stick was in the 2P
+port, the console's single USB cable carried both power and data, and the power
+switch was ON with the PC end unplugged. A supervisor-owned loop kept
+`sunxi-fel-handshake.exe` running until the console appeared as
+`USB\VID_1F3A&PID_EFE8\7&2E5F6FA0&0&3`. The batch file was not used because
+its `pause` prompts need a keyboard; the same commands were run directly from
+`<tools>\package\acm-install_20221203`,
+checking every exit code and stopping on the first failure:
+
+| # | Command | Start (PST) | End (PST) | Exit |
+| --- | --- | --- | --- | --- |
+| 1 | `data\sunxi-fel.exe -v -p write 0x2000 data\fes1.bin` | 19:00:05 | 19:00:05 | 0 |
+| 2 | `data\sunxi-fel.exe -v -p exe 0x2000` | 19:00:05 | 19:00:05 | 0 |
+| 3 | `data\sunxi-fel.exe -v -p write 0x43800000 data\uImage` | 19:00:05 | 19:00:24 | 0 |
+| 4 | `data\sunxi-fel.exe -v -p write 0x48000000 data\install_uRamdisk` | 19:00:24 | 19:00:58 | 0 |
+| 5 | `data\sunxi-fel.exe -v -p write 0x47000000 data\u-boot-sun8iw5p1_memboot.bin` | 19:00:58 | 19:01:03 | 0 |
+| 6 | `data\sunxi-fel.exe -v -p exe 0x47000000` | 19:01:03 | 19:01:03 | 0 |
+
+The preflight confirmed the FEL device was present and no handshake process
+was running. Uploads ran at about 192 kB/s: 13 kB, 3,549 kB, 6,472 kB, and
+1,114 kB. No FEL command was issued after step 6; the installer then ran on
+the console. `install.log`, `backup/`, and the post-reboot behavior have not
+been read back yet because the stick stayed in the console.
 
 ### Verify the write
 
@@ -316,12 +348,13 @@ install; a stale folder would be silently skipped. The PC-side
 
 ### Does the existing backup match the current console?
 
-It cannot be proven without reading the live NAND, which needs a FEL/RAM boot
-and is not part of this no-write task. The backup's `nandb.img` is the stock
-environment (`bootcmd=run setargs_nand boot_normal`, no `setargs_usb`), and the
-console is user-confirmed to have no ACM-CFW, so it should match. The
-installer's fresh backup is the authoritative check: compare it as in step 3
-above.
+It could not be proven before the install without reading the live NAND. The
+backup's `nandb.img` is the stock environment (`bootcmd=run setargs_nand
+boot_normal`, no `setargs_usb`), and the console was user-confirmed to have no
+ACM-CFW. The installer took a fresh pre-install backup as part of the
+December 6, 2026 run; compare `<stick>/backup/nandb.img` and `nandc.img` to
+`backups/20261116-164406` as in step 3 above. That comparison is still
+pending.
 
 ### Restore
 
@@ -381,8 +414,9 @@ above.
 
 ## Open items
 
-- ACM-CFW is confirmed not installed. The one-time install in
-  [One-time ACM-CFW install](#one-time-acm-cfw-install) is pending approval.
+- The one-time ACM-CFW install FEL upload ran on December 6, 2026 (see
+  [Executed run](#executed-run-december-6-2026)); reading back `install.log`
+  and `backup/` is pending.
 - Run the hardware gate above and record screen, controls, audio, volume, and
   factory-boot results here.
 - Qualify stock clocks separately before treating the 1.344 GHz cap as the

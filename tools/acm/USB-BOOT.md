@@ -1,9 +1,12 @@
 # VF2 standalone USB boot
 
-Updated December 6, 2026. The first hardware USB boot attempt reached the
-factory menu instead of the payload; the cause is diagnosed below and a
-RAM-only 30-second USB-wait test is built but not yet run. This record covers
-the first experiment in [USB-RELEASE-HANDOFF.md](USB-RELEASE-HANDOFF.md).
+Updated December 6, 2026. The RAM-only diagnostic test passed: `/dev/sda1`
+appeared on attempt 6 at 7.6 s, VF2 ran from the xz squashfs, and our init
+handled input, audio, and volume. The stock 5-attempt window was the only
+cause of the factory-menu fallback. A persistent nandc fix and a nandc-only
+installer are built; the nandc write is pending user approval. This record
+covers the first experiment in
+[USB-RELEASE-HANDOFF.md](USB-RELEASE-HANDOFF.md).
 
 ## Hypothesis and decision criterion
 
@@ -36,8 +39,9 @@ the payload can use the console's own Mali module and libraries.
 
 The ACM-CFW `/init` in the URAMDISK then:
 
-1. mounts `/dev/sda1` read-only at `/boot_root`, retrying five times;
-2. after five failures, `switch_root`s to `/dev/nandd` (the factory menu);
+1. mounts `/dev/sda1` read-only at `/boot_root`, retrying five times (the
+   persistent fix below raises this to 30);
+2. after the last failure, `switch_root`s to `/dev/nandd` (the factory menu);
 3. otherwise renames `boot/batocera.update` to `boot/batocera` if present and
    discards `boot/overlay.old`;
 4. creates a 256 MiB tmpfs overlay and copies `boot/overlay` into it if present;
@@ -200,35 +204,40 @@ explicit decision; formatting a stick erases user data.
 The one-time ACM-CFW install is complete and verified: `install.log` reports
 the nandb/nandc writes, the fresh backup matches the November 16 boot
 partitions, and powering on with the stick fell back to the factory menu. The
-gzip squashfs was invalid for this kernel and has been rebuilt as xz; the RAM
-test below is the next step and has not been run.
+gzip squashfs was invalid for this kernel and has been rebuilt as xz. The
+RAM-only 30 s test then passed, so the remaining step is to install the
+persistent nandc fix; the NAND write needs explicit user approval.
 
 1. **Install ACM-CFW once: done December 6, 2026.** Verified from
    `install.log` and the fresh `backup/`. It wrote only `nandb` (env) and
    `nandc` (boot); `nandd` (stock rootfs) is untouched. See
    [Executed run](#executed-run-december-6-2026) and
    [Post-install result](#post-install-result-december-6-2026).
-2. **Stick staged: replace the squashfs.** Windows disk 1, Lexar JD FireFly,
-   serial `AA04013000000513`, MBR, one 0x0c FAT32 partition at 1 MiB, drive
-   `D:`, label `ASUS_BIOS`. The stick holds `roms/vf2.zip` (SHA256
+2. **Stick staged: done.** Windows disk 1, Lexar JD FireFly, serial
+   `AA04013000000513`, MBR, one 0x0c FAT32 partition at 1 MiB, label
+   `ASUS_BIOS`. The stick holds `roms/vf2.zip` (SHA256
    `5bb6dc6400be14a3ad575bd2e9b8fcdd60b26ae490f133ba009269c25536444b`),
-   `roms/PUT-VF2-ZIP-HERE.txt`, `README.txt`, the install `backup/` folder, and
-   the user's BIOS `.CAP`. Replace only `D:\boot\batocera` with the xz build
-   (SHA256 `8b245fe9df84516e1cfa4d8c487c721205f38f9f1beec1b571d39fc3b874e1c2`);
-   the old gzip image
-   `63133ea783352bc108b244974888ccd0c6ea93b262ad508b635cfee2a04a6207` cannot
-   mount. Do not touch `backup/`.
-3. **Run the 30 s RAM test first.** FEL-boot `acm_uimage.bin` +
-   `acm-diag-uramdisk` + the LCD-patched u-boot as listed in
-   [RAM-only 30 s USB-wait test](#ram-only-30-s-usb-wait-test). This writes no
-   NAND. It either boots VF2 or logs the failing step to `acm-diag.log`.
-4. **Run the normal path.** Insert the stick and power on. Expect the ACM-CFW
+   `roms/PUT-VF2-ZIP-HERE.txt`, `README.txt`, the install `backup/` folder, the
+   user's BIOS `.CAP`, and the xz `boot/batocera` (SHA256
+   `8b245fe9df84516e1cfa4d8c487c721205f38f9f1beec1b571d39fc3b874e1c2`). The
+   old gzip image
+   `63133ea783352bc108b244974888ccd0c6ea93b262ad508b635cfee2a04a6207` must not
+   be used. Do not touch `backup/`.
+3. **RAM test: passed December 6, 2026.** FEL-booted `acm_uimage.bin` +
+   `acm-diag-uramdisk` + the LCD-patched u-boot. It wrote no NAND and reached
+   VF2 attract mode; `/dev/sda1` mounted on attempt 6 at 7.6 s. See
+   [RAM-only 30 s USB-wait test](#ram-only-30-s-usb-wait-test).
+4. **Install the nandc-only fix: approval pending.** FEL-boot the
+   `install_nandc_uRamdisk` built below. It writes only `/dev/nandc`, keeps the
+   existing skip-if-exists backup behavior, and logs to `install.log`. See
+   [Persistent fix: 30-attempt nandc](#persistent-fix-30-attempt-nandc).
+5. **Run the normal path.** Insert the stick and power on. Expect the ACM-CFW
    loader, then the xz squashfs, then VF2. Reach character select, play a
    match, and check: 270° orientation, both action rows (Guard/Punch/Kick),
    audio from the built-in speaker, and the volume chord.
-5. **Factory check.** Power off, remove the stick, power on, and confirm the
-   factory menu.
-6. **If it fails.** Record what is on screen, then copy `acm-diag.log` and
+6. **Factory check.** Power off, remove the stick, power on, and confirm the
+   factory menu. The fixed init waits up to 30 s before falling back.
+7. **If it fails.** Record what is on screen, then copy `acm-diag.log` and
    `vf2-boot.log` off the FAT root. `sbin/init` writes an "init reached" marker
    and, after a clean frontend exit, appends the frontend log and copies
    `vf2-capture.png`. No marker means the failure is before our init.
@@ -460,21 +469,20 @@ do_mount() {
   There is no `fbv`/`fbset` or "LOADING" branch in this init. The LOADING
   animation comes from the stock init after `switch_root`, or from u-boot.
 
-### Why it fell back, ranked
+### Why it fell back: confirmed
 
-1. **Five-second window too short (strongest).** The installer kernel's init
-   waits 30 x 1 s (after a 3 s settle) and mounted this same Lexar stick. The
-   ACM-CFW init gives the kernel only 5 x 1 s. The observed ~8 s of LOADING
-   before the factory menu fits a late USB enumeration followed by the
-   `switch_root` fallback.
+1. **Five-second window too short — confirmed.** The diagnostic init mounted
+   `/dev/sda1` on attempt 6 at 7.62 s. The stock loop gives up after attempt 5
+   at about 5 s, so it missed the stick by one try. The installer kernel's
+   30 x 1 s window always had enough time for this Lexar stick.
 2. **Enumeration behind the 2P port/hub is slow enough to miss the window.**
    This is the same failure as 1, not an independent cause.
-3. **The stick did not enumerate as `/dev/sda1`.** It could appear as `sdb`, or
-   the partition scan could lag. The 30 s test logs `/proc/partitions` and
-   `/dev/sd*` to the stick, so this is the first thing the test separates.
-4. **Media state or mount flags.** The installer mounted the stick read-write
-   and rebooted; a dirty FAT or a failed ro mount is possible but low
-   probability. The 30 s test logs the mount attempt and the later step status.
+3. **The stick did not enumerate as `/dev/sda1` — ruled out.** The log shows
+   both `/dev/sda` (8:0, 15,663,104 blocks) and `/dev/sda1` (8:1, 15,662,080
+   blocks); it never appeared as `sdb`.
+4. **Media state or mount flags — ruled out.** The diagnostic init mounted the
+   stick read-only and every later step returned 0: tmpfs, squashfs, overlayfs,
+   and the `/boot` move.
 5. **vfat, codepage, 1 MiB offset, type 0x0c, label, or a required file.**
    Ruled out: the kernel has `CONFIG_VFAT_FS=y`, `CONFIG_FAT_FS=y`, and the 437
    and ISO8859-1 codepages; type 0x0c at LBA 2048 is standard; the init checks
@@ -482,15 +490,16 @@ do_mount() {
 6. **USB host/power in the ACM-CFW kernel.** Low: both kernels have
    `CONFIG_USB_SUNXI_HCD0`, EHCI0, OHCI0, `CONFIG_USB_STORAGE`, SCSI, and
    `CONFIG_BLK_DEV_SD` built in.
-7. **Squashfs compressor (latent, fixed separately).** The ACM-CFW kernel has
+7. **Squashfs compressor (fixed and confirmed).** The ACM-CFW kernel has
    `CONFIG_SQUASHFS_XZ=y` and `# CONFIG_SQUASHFS_ZLIB is not set`, so the first
    image (gzip) could never have mounted. That would have produced the
-   `oooutch !` shell, not the factory menu, so it is a second bug rather than
-   the observed fallback. The payload is rebuilt with xz.
+   `oooutch !` shell, not the factory menu, so it was a second bug rather than
+   the observed fallback. The rebuilt xz payload mounted with `rc=0` in the
+   diagnostic run.
 
-The factory menu alone cannot distinguish a stock boot from an ACM-CFW
-fallback. The install log proves nandb/nandc were written, and the RAM test
-below is designed to make the running init identify itself.
+The factory menu alone could not distinguish a stock boot from an ACM-CFW
+fallback. The install log proved nandb/nandc were written, and the RAM test
+made the running init identify itself.
 
 ### Kernel features the payload depends on
 
@@ -550,10 +559,11 @@ step is a RAM-only u-boot copy with `partitions=` appended, using the same
 
 ## RAM-only 30 s USB-wait test
 
-Built, not run. This is the ACM-CFW kernel plus a copy of its URAMDISK whose
-`/init` differs only in the USB wait and logging. It writes no NAND partition.
-A success boots the xz squashfs and our own init, which writes `vf2-boot.log`.
-A failure still falls back to `/dev/nandd`.
+Status: **passed December 6, 2026.** This was the ACM-CFW kernel plus a copy of
+its URAMDISK whose `/init` differs only in the USB wait and logging. It wrote
+no NAND partition. The console booted the xz squashfs and our init, and VF2
+ran. The 5-attempt loop was the only cause of the earlier factory-menu
+fallback.
 
 Built with `tools/acm/build-acm-diag.py` and
 `tools/acm/acm-diag-init.sh`; outputs are outside git in
@@ -597,45 +607,189 @@ LCD u-boot files are absolute paths below.
 The LCD-patched u-boot is used, not `data\u-boot-sun8iw5p1_memboot.bin`: the
 stock memboot selects HDMI and would leave the console's LCD dark.
 
-Prerequisite: the stick must carry the rebuilt xz `boot/batocera`
+Prerequisite: the stick carries the rebuilt xz `boot/batocera`
 (`8b245fe9df84516e1cfa4d8c487c721205f38f9f1beec1b571d39fc3b874e1c2`), not the
-old gzip image. The ROM and the install `backup/` folder stay untouched.
+old gzip image. The ROM and the install `backup/` folder were untouched.
 
-Interpretation after the run:
+Result (FEL uploads at 20:06:05-20:06:33 PST; all six commands exited 0):
 
-- **VF2 appears** and the stick has `acm-diag.log` plus `vf2-boot.log`: the
-  only problem was the 5 s USB window.
-- **Factory menu, `acm-diag.log` present:** the USB mount succeeded and the log
-  names the failing later step and its exit status.
-- **Factory menu, no new log:** the stick still did not mount within 30 s. The
-  next step is a kernel-side USB trace (serial or an init that records
-  `/proc/partitions` in RAM and exposes it after fallback), not another NAND
-  write.
+- `/dev/sda1` mounted on **attempt 6 at uptime 7.62 s**. `/dev/sda` was present
+  as 15,663,104 blocks and `/dev/sda1` as 15,662,080 blocks; the partition table
+  also showed all seven NAND partitions.
+- tmpfs overlay, xz squashfs, overlayfs, and the `/boot` move all returned 0.
+- our init reached at uptime 8 s. EGL reported a 480x800 surface with 4x MSAA
+  at 496x384; VF2 ran **9,206 frames in 161.983 s at 56.83 fps**, peak RSS
+  **134,648 KiB**, with **0 audio underruns, 0 errors, and 0 dropped ticks**.
+  The volume chord stepped from 61% to 100%, and the frontend exited cleanly.
+
+The two logs are committed with this record (they contain no ROM data):
+
+| Log | Size | SHA256 |
+| --- | --- | --- |
+| [`diag-run/acm-diag.log`](diag-run/acm-diag.log) | 1,068 | `2c57c8d6463918a814b5424852d77f054507fb04186105335279eb07e16b3e01` |
+| [`diag-run/vf2-boot.log`](diag-run/vf2-boot.log) | 6,880 | `1eb1ae10779047dad096af3f26a41b80fba6db6f8bb8bf82757399a5e5a469f0` |
+
+This isolates the fault to the 5 s window. The persistent fix below raises it
+to 30 attempts.
+
+## Persistent fix: 30-attempt nandc
+
+Status: **built and verified offline; the NAND write is pending user
+approval.** This changes only the ACM-CFW `nandc` boot partition. `nandb`
+(env) already holds the ACM-CFW boot environment and is not written.
+
+### What changes
+
+The stock URAMDISK `/init` is kept byte-for-byte except for the USB wait:
+
+```diff
+-    for i in 1 2 3 4 5; do    
++    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do    
+...
+-        if [[ $i -eq 5 ]];
++        if [[ $i -eq 30 ]];
+```
+
+The production image has no diagnostic rw remount and no `acm-diag.log`
+writes. The UIMAGE file, the FAT boot sector, every other cpio entry (name,
+mode, inode, mtime, data), and the URAMDISK uImage header fields are preserved.
+The URAMDISK payload is recompressed, so its size changes from 516,297 to
+515,362 bytes; the file's FAT chain is reallocated and the directory entry size
+is updated.
+
+Built with:
+
+```
+python tools/acm/build-acm-nandc.py \
+  --nandc <tools>/usb-boot/diag/nandc.img \
+  --init tools/acm/acm-init-30.sh \
+  --out <tools>/usb-boot/nandc-fix
+```
+
+Artifacts (outside git unless listed):
+
+| Artifact | Size | SHA256 |
+| --- | --- | --- |
+| installed/base `nandc.img` | 8,388,608 | `1bc89f053737ea3b3cb88691154b40e3f083c83154d58dd771949414b37fdd70` |
+| new `nandc.img` | 8,388,608 | `5cab8e02adb30adb6182929a48bad4640de64dbc0876a8b21263a68f88e9718f` |
+| `UIMAGE` (unchanged) | 3,609,392 | `13286c3651b26ea2baad885ad7e6f56d748f117e8bb4aeee35556256c3f3dc60` |
+| new `URAMDISK` | 515,362 | `1368a3f634a961fde7fd9bd1bd3738fa1d9251979858565a4e6ed8f0737ccce8` |
+| new `/init` (source `tools/acm/acm-init-30.sh`) | 2,885 | `72c2a6adb57257d10c1d37cc05c668e27692b06541e70a7e8ae2355151c41eec` |
+| original `/init` (`acm_init.orig`) | 2,813 | `80a57d0f83f9e515bff86bea0224e805da1642bc511226814d94dba5665be0ca` |
+
+Verification performed:
+
+- extracted `URAMDISK` back out of the new FAT image and read its cpio: the
+  `/init` equals `acm-init-30.sh`, and every other entry's name, mode, and data
+  equals the original;
+- `UIMAGE` reads back byte-identical to the base image;
+- the rebuilt uImage header and data CRCs pass;
+- `fsck.vfat -n` reports `3 files, 2015/2036 clusters` and exits 0;
+- `mdir` lists `UIMAGE` and `URAMDISK` with their original timestamps and the
+  new sizes;
+- `sh -n` and `shellcheck -s sh -S error` pass on the new `/init`.
+
+### nandc-only installer
+
+The stock `install_uRamdisk` (sha256
+`893afb063f17fae6d06d574ede872a2cf4e2e6ca5b7e3b8836a899d677e1cfc4`) is
+repacked with the new `data/nandc.img`; `data/nandb.img` is dropped. Its
+`/init` is the stock installer with only the nandb write removed:
+
+```diff
+     # Perform the actual installation
+-    echo "Looking for updated nandb.img..." >> /tmp/usb/install.log
+-    fbv -s 1 /data/acm_install_s004.png
+-    if [[ -f /data/nandb.img ]]; then
+-	echo "Found. Updating NAND partition B (env)" >> /tmp/usb/install.log
+-    	cat /data/nandb.img > /dev/nandb
+-    	sync
+-    else
+-	echo "*** ERROR: nandb.img not found!" >> /tmp/usb/install.log
+-	return 1
+-    fi
++    # nandb (env) already holds the ACM-CFW boot environment; do not write it.
++    echo "NAND partition B (env) left unchanged" >> /tmp/usb/install.log
+ 
+     echo "Looking for updated nandc.img..." >> /tmp/usb/install.log
+     if [[ -f /data/nandc.img ]]; then
+```
+
+The 30-attempt USB wait, the skip-if-exists backup loop for nanda through
+nandg, the splash screens, `install.log`, and the final reboot are unchanged.
+Only `/dev/nandc` is written; the backup loop only reads NAND.
+
+Built with:
+
+```
+python tools/acm/build-acm-nandc-installer.py \
+  --install-uramdisk <tools>/package/acm-install_20221203/data/install_uRamdisk \
+  --nandc <tools>/usb-boot/nandc-fix/nandc.img \
+  --init tools/acm/acm-install-nandc-init.sh \
+  --out <tools>/usb-boot/nandc-fix
+```
+
+| Artifact | Size | SHA256 |
+| --- | --- | --- |
+| `install_nandc_uRamdisk` | 6,473,916 | `8e1caba09053a02ea4c7a04c03415214eafcfb324260b90f3bc900cb9608f728` |
+| `acm-install-nandc-init.sh` | 2,135 | `e21eaeaead8fbbd07e70cab654871af7f9d59baeb6269470eca1a74de780a4bf` |
+
+Verification performed: the installer uImage header and data CRCs pass; the
+embedded `data/nandc.img` equals the new `nandc.img`; the embedded `/init`
+equals `acm-install-nandc-init.sh`; `data/nandb.img` is absent; all other cpio
+entries are unchanged.
+
+### Install FEL sequence (pending approval; RAM only)
+
+The console must run the continuous handshake loop first; **do not start a
+second handshake**. Run from the installer package so `data\fes1.bin`
+resolves.
+
+```
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x2000 data\fes1.bin
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p exe 0x2000
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x43800000 <tools>\usb-boot\diag\acm_uimage.bin
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x48000000 <tools>\usb-boot\nandc-fix\install_nandc_uRamdisk
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x47000000 <tools>\vf2-recomp\build\acm\u-boot-acm-lcd.bin
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p exe 0x47000000
+```
+
+On success `install.log` contains "NAND partition B (env) left unchanged" and
+"Found. Updating NAND partition C (boot)", and does not contain "Updating NAND
+partition B (env)". The console reboots into the new nandc; with the stick in
+place it should reach VF2 after the usual USB enumeration delay. Removing the
+stick afterward still reaches the factory menu, after up to 30 s of retries.
+To roll back, restore `nandb` and `nandc` from `backups/20261116-164406` with
+the package restore tool.
 
 ## Risks and fallbacks
 
-- **Display path.** We do not run stock `/usr/bin/disptrans`. The RAM dev path
-  also skipped it and worked with `--rotate 270`, but that path used a custom
-  u-boot that set up the LCD. If the screen stays black while the frontend
-  runs, the next step is to run `/stock/usr/bin/disptrans` or reproduce its
-  LCD-enable ioctls.
+- **Display path.** The diagnostic run rendered VF2 on the LCD through the
+  LCD-patched u-boot and the frontend's `--rotate 270` path; the screen, input
+  events, and volume chord all worked. The production NAND boot uses the
+  console's own u-boot rather than the patched RAM copy, so if the screen stays
+  black while the frontend runs, the next step is to run
+  `/stock/usr/bin/disptrans` or reproduce its LCD-enable ioctls.
 - **Squashfs mounting.** The image must be xz: this kernel has
   `CONFIG_SQUASHFS_XZ=y` and no zlib compressor. The first image was gzip and
   could never have mounted; it is rebuilt as xz. The ACM-CFW init also mounts
   `boot/batocera` without `-o loop`, relying on its initramfs busybox to
-  auto-loop a regular file. That is the Batocera flow, but it is untested here.
-  A mount failure drops to the ACM-CFW initramfs shell rather than the factory
-  menu; removing the stick still restores factory boot.
+  auto-loop a regular file. The diagnostic run mounted it with `rc=0`, so the
+  flow is confirmed. A mount failure would drop to the ACM-CFW initramfs shell
+  rather than the factory menu; removing the stick still restores factory boot.
+- **30 s fallback delay.** With the fixed nandc, booting without the stick
+  waits through all 30 attempts before the factory menu, so the factory path is
+  about 30 s slower than stock. This is the cost of the larger window.
 - **Mali module load.** Vermagic matches and modversions are off, but the
   ACM-CFW kernel must still export the 148 symbols `mali.ko` imports. If
   `insmod` fails, EGL cannot start.
 - **Overlayfs.** Handled: if the kernel lacks overlayfs, the squashfs is
-  mounted read-only and our init put `/tmp` and `/run` on tmpfs.
+  mounted read-only and our init put `/tmp` and `/run` on tmpfs. The diagnostic
+  run mounted overlayfs with `rc=0`.
 - **FAT32 in the kernel.** Confirmed: vfat, FAT, SCSI, USB storage, and the
-  sunxi host controllers are built in. The 5 x 1 s detection window is the
-  leading suspect for the factory-menu fallback; the RAM-only test extends it
-  to 30 s. If `/dev/sda1` still never appears, the stick must be enumerated
-  under another name or not at all.
+  sunxi host controllers are built in. `/dev/sda1` appeared on attempt 6 at
+  7.6 s, so the stock 5 x 1 s window was the entire fault. The persistent fix
+  extends it to 30 attempts.
 - **Audio card number.** `asound.conf` assumes card 1, matching the stock
   firmware. If the ACM-CFW kernel enumerates the codec differently, audio is
   silent; check `/proc/asound/cards`.
@@ -649,21 +803,21 @@ Interpretation after the run:
 
 ## Recovery
 
-- With the stick removed, the ACM-CFW initramfs fails to mount `/dev/sda1` and
-  switch-roots to `/dev/nandd`, which is the untouched factory menu.
+- With the stick removed, the ACM-CFW initramfs retries `/dev/sda1` 30 times
+  and then switch-roots to `/dev/nandd`, the untouched factory menu.
 - To return to the stock boot environment, restore `nandb` and `nandc` from
   `backups/20261116-164406` with the package's `acm-restore.bat`/`.sh`.
 - The stock rootfs `nandd` is never written by this work.
 
 ## Open items
 
-- The one-time ACM-CFW install ran and was verified on December 6, 2026; the
-  first boot fell back to the factory menu.
-- Copy the xz `boot/batocera` to the stick, then run the RAM-only 30 s
-  USB-wait test. Record whether VF2 boots and what `acm-diag.log` /
-  `vf2-boot.log` contain.
-- Only after the USB path works, record screen, controls, audio, volume, and
-  factory-boot results here.
+- The RAM-only 30 s test passed on December 6, 2026; logs are in
+  `tools/acm/diag-run/`.
+- The persistent 30-attempt nandc and its nandc-only installer are built and
+  verified offline. The nandc write is pending user approval.
+- After the nandc write, run the normal path and record screen, controls,
+  audio, volume, and the factory-boot result. The factory path now takes up to
+  30 s without the stick.
 - Qualify stock clocks separately before treating the 1.344 GHz cap as the
   release setting.
 - Decide whether to keep the `--capture` frame for release builds; it is here

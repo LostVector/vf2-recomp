@@ -1,0 +1,106 @@
+#!/bin/sh
+# Standalone VF2 USB boot init (PID 1).
+#
+# The ACM-CFW initramfs has already mounted the USB stick's first FAT
+# partition read-only at /boot and moved /proc /sys /dev into this root.
+# This script loads the console's own Mali module, then runs the known-good
+# frontend against the ROM supplied on the stick.
+
+BB=/bin/busybox
+home=/opt/vf2
+log=/run/vf2.log
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export HOME=/tmp
+
+mkdir -p /tmp /run /var/log /stock /boot /overlay /proc /sys /dev "$home" 2>/dev/null
+# Keep scratch space writable even when overlayfs is unavailable and the
+# squashfs was mounted directly, read-only.
+$BB mount -t tmpfs -o size=64m tmpfs /tmp 2>/dev/null
+$BB mount -t tmpfs -o size=16m tmpfs /run 2>/dev/null
+mkdir -p /var/log 2>/dev/null
+$BB mount -t proc proc /proc 2>/dev/null
+$BB mount -t sysfs sysfs /sys 2>/dev/null
+$BB mount -t devtmpfs devtmpfs /dev 2>/dev/null
+
+exec >/dev/console 2>&1
+echo "==== VF2 USB boot ===="
+$BB date 2>/dev/null
+
+# Persist a one-line marker so a failed run can be told apart from a failure
+# before this init was reached. The stick is read-only during normal boot.
+mark() {
+    if $BB mount -o remount,rw /boot 2>/dev/null; then
+        echo "$1" >>/boot/vf2-boot.log 2>/dev/null
+        $BB mount -o remount,ro /boot 2>/dev/null
+    fi
+}
+mark "init reached $($BB date 2>/dev/null)"
+
+# Use the console's own proprietary Mali and ALSA libraries and its matching
+# kernel module instead of redistributing them.
+$BB mount -t ext4 -o ro,noload /dev/nandd /stock 2>/dev/null
+if [ -d /stock/lib ]; then
+    echo "stock: /dev/nandd mounted read-only at /stock"
+else
+    echo "stock: WARNING /dev/nandd did not mount; libMali/libasound will be missing"
+fi
+
+if [ -d /sys/module/mali ]; then
+    echo "mali: already loaded"
+else
+    mod=
+    for m in /stock/lib/modules/3.4.113/kernel/drivers/sunxi-mali400-km/mali.ko \
+             /stock/lib/modules/*/kernel/drivers/sunxi-mali400-km/mali.ko; do
+        if [ -f "$m" ]; then mod=$m; break; fi
+    done
+    if [ -n "$mod" ] && $BB insmod "$mod"; then
+        echo "mali: loaded $mod"
+    else
+        echo "mali: ERROR could not load ${mod:-mali.ko (not found)}"
+    fi
+fi
+
+# Match the archived run: performance governor at the 1.344 GHz cap.
+for c in 0 1 2 3; do
+    [ -e /sys/devices/system/cpu/cpu$c/cpufreq/scaling_max_freq ] || continue
+    echo 1344000 >/sys/devices/system/cpu/cpu$c/cpufreq/scaling_max_freq 2>/dev/null
+    echo performance >/sys/devices/system/cpu/cpu$c/cpufreq/scaling_governor 2>/dev/null
+done
+echo "cpu: $($BB cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null) kHz"
+
+echo "devices: $($BB ls /dev/fb* /dev/input/event* 2>/dev/null | $BB tr '\n' ' ')"
+
+# The user's ROM lives on the FAT partition, which is mounted here at /boot.
+rom=
+for c in /boot/roms/vf2.zip /boot/vf2.zip /boot/roms/*.zip /boot/*.zip; do
+    if [ -f "$c" ]; then rom=$c; break; fi
+done
+if [ -z "$rom" ]; then
+    echo "rom: ERROR no vf2.zip found at /boot/roms/vf2.zip"
+    mark "ROM missing"
+    $BB sleep 20
+    $BB poweroff -f
+    exec /bin/sh
+fi
+echo "rom: $rom"
+
+echo "launch: starting frontend"
+ROM="$rom" "$home/run-vf2.sh" >"$log" 2>&1
+status=$?
+echo "launch: frontend exited with status $status"
+$BB cat "$log" 2>/dev/null
+$BB sync
+
+if $BB mount -o remount,rw /boot 2>/dev/null; then
+    $BB cat "$log" >>/boot/vf2-boot.log 2>/dev/null
+    if [ -f /run/vf2-capture.png ]; then
+        $BB cp /run/vf2-capture.png /boot/vf2-capture.png 2>/dev/null
+    fi
+    $BB mount -o remount,ro /boot 2>/dev/null
+fi
+
+echo "launch: powering off"
+$BB poweroff -f
+$BB sleep 5
+exec /bin/sh

@@ -1,0 +1,56 @@
+==== acm-diag start uptime 7.62 ====
+mounted /dev/sda1 on attempt 6
+--- /proc/filesystems ---
+nodev	sysfs
+nodev	rootfs
+nodev	bdev
+nodev	proc
+nodev	tmpfs
+nodev	devtmpfs
+nodev	binfmt_misc
+nodev	debugfs
+nodev	securityfs
+nodev	sockfs
+nodev	pipefs
+nodev	anon_inodefs
+nodev	rpc_pipefs
+nodev	devpts
+	ext3
+	ext2
+	ext4
+	cramfs
+	squashfs
+nodev	ramfs
+	vfat
+	msdos
+nodev	nfs
+nodev	cifs
+	ntfs
+	fuseblk
+nodev	fuse
+nodev	fusectl
+nodev	overlayfs
+nodev	mqueue
+nodev	selinuxfs
+--- ls -l /dev/sd* ---
+brw-------    1    8,   1 /dev/sda1
+brw-------    1    8,   0 /dev/sda
+--- /proc/partitions ---
+major minor  #blocks  name
+
+  93        0       2048 nanda
+  93        8       2048 nandb
+  93       16       8192 nandc
+  93       24     297472 nandd
+  93       32     102400 nande
+  93       40       2048 nandf
+  93       48      35584 nandg
+   8        0   15663104 sda
+   8        1   15662080 sda1
+--- steps ---
+[7.64] USB root mounted at attempt 6
+[7.65] tmpfs overlay rc=0
+[7.65] mkdir overlay dirs rc=0
+[7.76] squashfs mount rc=0
+[7.76] overlayfs mount rc=0
+[7.87] move /boot rc=0

@@ -1,0 +1,73 @@
+init reached Thu Jan  1 00:00:08 UTC 1970
+Main process cores: 3 (sound core excluded)
+EGL surface 480x800; GPU Mali-400 MP; OpenGL ES 2.0
+SCSP: cycle-derived sample index
+ALSA lineout 32 of 0..63
+Audio: 44100 Hz, period 1764 frames, buffer 7056 frames, 0 periods
+Shared camera context: 100 bytes per record plus 80 bytes per context
+Camera record: 176 compact / 300 original bytes
+i960 native: 880 functions, 45877 instructions, 3611214 bytes
+TGP: precompiled instruction handlers
+Input /dev/input/event0: axp22-supplyer
+Input /dev/input/event1: gpio-keys-polled
+Input /dev/input/event2: sunxi-keyboard
+Input /dev/input/event3: headset
+Input /dev/input/event16: sunxi-ths
+Pipeline: next simulation overlaps current render preparation and presentation; CPU phase reports remaining wait
+Frame 300; 55.48 fps average, 55.48 recent; peak RSS 134648 KiB; ms/frame CPU 0.27 render 2.02 sync 0.00 composite 2.41 swap 0.10 audio/input/pace 13.21
+Frame 600; 56.49 fps average, 57.53 recent; peak RSS 134648 KiB; ms/frame CPU 0.00 render 0.77 sync 0.00 composite 0.26 swap 0.13 audio/input/pace 16.21
+VF2 GLES edge AA: 4x MSAA, 496x384
+Frame 900; 56.83 fps average, 57.52 recent; peak RSS 134648 KiB; ms/frame CPU 0.86 render 4.75 sync 0.01 composite 0.78 swap 0.11 audio/input/pace 10.87
+Frame 1200; 56.71 fps average, 56.35 recent; peak RSS 134648 KiB; ms/frame CPU 0.29 render 6.38 sync 0.01 composite 0.41 swap 0.12 audio/input/pace 10.54
+Frame 1500; 56.40 fps average, 55.19 recent; peak RSS 134648 KiB; ms/frame CPU 3.70 render 9.86 sync 0.00 composite 2.05 swap 0.16 audio/input/pace 2.35
+Frame 1800; 56.56 fps average, 57.37 recent; peak RSS 134648 KiB; ms/frame CPU 3.07 render 8.12 sync 0.00 composite 4.57 swap 0.18 audio/input/pace 1.48
+Frame 2100; 56.57 fps average, 56.65 recent; peak RSS 134648 KiB; ms/frame CPU 3.12 render 10.40 sync 0.00 composite 2.48 swap 0.16 audio/input/pace 1.49
+Frame 2400; 56.51 fps average, 56.06 recent; peak RSS 134648 KiB; ms/frame CPU 2.35 render 8.37 sync 0.00 composite 2.11 swap 0.16 audio/input/pace 4.84
+VF2 volume 61% (speaker volume control 38 of 0..63)
+VF2 volume 71% (speaker volume control 45 of 0..63)
+VF2 volume 81% (speaker volume control 51 of 0..63)
+VF2 volume 91% (speaker volume control 57 of 0..63)
+VF2 volume 100% (speaker volume control 63 of 0..63)
+Frame 2700; 56.53 fps average, 56.70 recent; peak RSS 134648 KiB; ms/frame CPU 3.75 render 8.31 sync 0.00 composite 3.09 swap 0.16 audio/input/pace 2.32
+Frame 3000; 56.55 fps average, 56.73 recent; peak RSS 134648 KiB; ms/frame CPU 0.70 render 12.06 sync 0.01 composite 0.57 swap 0.13 audio/input/pace 4.17
+Frame 3300; 56.34 fps average, 54.38 recent; peak RSS 134648 KiB; ms/frame CPU 1.45 render 15.72 sync 0.01 composite 0.60 swap 0.15 audio/input/pace 0.46
+Frame 3600; 56.33 fps average, 56.14 recent; peak RSS 134648 KiB; ms/frame CPU 2.27 render 13.46 sync 0.00 composite 0.69 swap 0.17 audio/input/pace 1.21
+Frame 3900; 56.43 fps average, 57.73 recent; peak RSS 134648 KiB; ms/frame CPU 3.42 render 13.17 sync 0.00 composite 0.56 swap 0.16 audio/input/pace 0.01
+Frame 4200; 56.49 fps average, 57.24 recent; peak RSS 134648 KiB; ms/frame CPU 3.12 render 13.50 sync 0.00 composite 0.67 swap 0.16 audio/input/pace 0.01
+Frame 4500; 56.51 fps average, 56.85 recent; peak RSS 134648 KiB; ms/frame CPU 3.75 render 13.02 sync 0.00 composite 0.65 swap 0.16 audio/input/pace 0.01
+Frame 4800; 56.61 fps average, 58.19 recent; peak RSS 134648 KiB; ms/frame CPU 3.30 render 13.04 sync 0.00 composite 0.67 swap 0.15 audio/input/pace 0.01
+Frame 5100; 56.49 fps average, 54.60 recent; peak RSS 134648 KiB; ms/frame CPU 0.89 render 13.02 sync 0.01 composite 2.65 swap 0.16 audio/input/pace 1.58
+Frame 5400; 56.53 fps average, 57.25 recent; peak RSS 134648 KiB; ms/frame CPU 2.50 render 13.43 sync 0.00 composite 1.36 swap 0.17 audio/input/pace 0.01
+Frame 5700; 56.59 fps average, 57.63 recent; peak RSS 134648 KiB; ms/frame CPU 3.04 render 13.12 sync 0.00 composite 1.01 swap 0.17 audio/input/pace 0.01
+Frame 6000; 56.64 fps average, 57.56 recent; peak RSS 134648 KiB; ms/frame CPU 3.62 render 13.00 sync 0.00 composite 0.57 swap 0.17 audio/input/pace 0.01
+Frame 6300; 56.68 fps average, 57.49 recent; peak RSS 134648 KiB; ms/frame CPU 3.75 render 12.93 sync 0.00 composite 0.53 swap 0.16 audio/input/pace 0.01
+Frame 6600; 56.75 fps average, 58.24 recent; peak RSS 134648 KiB; ms/frame CPU 1.77 render 11.62 sync 0.00 composite 3.47 swap 0.15 audio/input/pace 0.15
+Frame 6900; 56.73 fps average, 56.30 recent; peak RSS 134648 KiB; ms/frame CPU 0.61 render 11.07 sync 0.00 composite 2.16 swap 0.15 audio/input/pace 3.76
+Frame 7200; 56.75 fps average, 57.27 recent; peak RSS 134648 KiB; ms/frame CPU 3.47 render 13.00 sync 0.00 composite 0.77 swap 0.18 audio/input/pace 0.03
+Frame 7500; 56.78 fps average, 57.54 recent; peak RSS 134648 KiB; ms/frame CPU 3.66 render 12.80 sync 0.00 composite 0.75 swap 0.15 audio/input/pace 0.01
+Frame 7800; 56.81 fps average, 57.43 recent; peak RSS 134648 KiB; ms/frame CPU 3.52 render 12.71 sync 0.00 composite 1.01 swap 0.16 audio/input/pace 0.01
+Frame 8100; 56.83 fps average, 57.60 recent; peak RSS 134648 KiB; ms/frame CPU 3.78 render 12.88 sync 0.00 composite 0.51 swap 0.17 audio/input/pace 0.01
+Frame 8400; 56.85 fps average, 57.40 recent; peak RSS 134648 KiB; ms/frame CPU 3.11 render 13.10 sync 0.00 composite 1.03 swap 0.18 audio/input/pace 0.01
+Frame 8700; 56.85 fps average, 56.59 recent; peak RSS 134648 KiB; ms/frame CPU 0.98 render 11.54 sync 0.00 composite 3.12 swap 0.15 audio/input/pace 1.87
+Frame 9000; 56.82 fps average, 56.01 recent; peak RSS 134648 KiB; ms/frame CPU 1.31 render 10.30 sync 0.00 composite 1.01 swap 0.15 audio/input/pace 5.07
+Detached sound: 9316 ticks, 912 MIDI bytes, 7142033 generated frames, 7142033 submitted frames, 0 underruns, 0 errors, 0 dropped ticks
+Detached sound refill: 110 extra ticks
+GPU queue: 9206 frames completed, 0.55 ms/frame fence wait, at most two frames in flight
+Projected stream: 8113 frames, 1 plan fallbacks, 1315431252 packed bytes, 2216894992 full bytes
+Camera-space geometry preparation: 1.52 ms/frame
+Geometry jobs: 9206 lists, 0.071 ms/list snapshot, 3.010 execution, 0.122 materialization wait
+Shared camera colors: 8113 frames
+Pipeline simulation tasks: 9205, 14.10 ms/task
+Native geometry polygon submissions: 27387781
+Modular scheduler frames: 9206
+Native DSP translations: 1474967 (801132 resumable)
+Native DSP rotations: 1137650
+Resumable DSP rotations: 118789
+Resumable DSP matrix compositions: 441762
+Native DSP matrix compositions: 983382
+9206 frames, 161.983s, 56.83 fps, peak RSS 134648 KiB, capture none
+Audio: 0 blocks enqueued, 0 to the device (0 samples), 0 dropped
+Audio: 9294 blocks enqueued, 9294 to the device (7142033 samples), 0 dropped
+Shared packet storage: 8113 frames
+Worker-prepared draws: 8115 batches, 11020849 jobs
+3D palette texture switches: 1813

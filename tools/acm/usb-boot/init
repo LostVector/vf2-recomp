@@ -526,6 +526,23 @@ stock_mode() {
         fi
     done
 
+    # Diagnostic wrapper over the stock error handler. gameapp runs
+    # `shutdown-detection $?` after astromenu exits; the wrapper records that
+    # status and the launch log on the stick, then execs the untouched stock
+    # script. Overlay upper only.
+    sd_src=/boot/vf2/stock/hooks/shutdown-detection
+    sd_bin=/newroot/usr/bin/shutdown-detection
+    if [ -f "$sd_src" ] && [ -f "$sd_bin" ]; then
+        $BB cp -f "$sd_bin" /newroot/usr/bin/shutdown-detection.real
+        sd_rc=$?
+        $BB cp -f "$sd_src" "$sd_bin"
+        sd_rc2=$?
+        $BB chmod 0755 "$sd_bin" /newroot/usr/bin/shutdown-detection.real 2>/dev/null
+        log "install shutdown-detection wrapper rc=$sd_rc/$sd_rc2"
+    else
+        log "install shutdown-detection wrapper skipped (source or stock script missing)"
+    fi
+
     # Flush while /boot is still the stick mount. This guarantees a record of
     # the overlay setup even if a later mount move or the final flush fails.
     log "flush before mount moves"

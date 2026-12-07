@@ -7,6 +7,11 @@ format (RGBA) the stock menu uses. The file set mirrors the stock per-game
 set: title banner and control panel per language, plus the detail/overview
 images.
 
+The stock images are drawn on a fully transparent background (alpha 0 around
+the artwork) over the menu's light page; an opaque tile stands out as a solid
+block, so the placeholder keeps the same transparent background and uses dark
+text like the stock banners.
+
 Run from this directory:
 
     python3 make-art.py
@@ -44,9 +49,8 @@ SIZES = {
     "images/lang/3/control_panel_050.png": (647, 272),
 }
 
-BACKGROUND = (27, 36, 48, 255)
-TEXT = (245, 245, 245, 255)
-BORDER = (78, 96, 120, 255)
+BACKGROUND = (0, 0, 0, 0)
+TEXT = (24, 24, 24, 255)
 FONT = Path(r"C:\Windows\Fonts\arialbd.ttf")
 LABEL = "Virtua Fighter 2"
 
@@ -55,7 +59,6 @@ def make(path: Path, size: tuple[int, int]) -> None:
     width, height = size
     image = Image.new("RGBA", size, BACKGROUND)
     draw = ImageDraw.Draw(image)
-    draw.rectangle((0, 0, width - 1, height - 1), outline=BORDER, width=3)
 
     # Start near the stock text proportion, then shrink until the label fits
     # both the width and the height of the slot.

@@ -4,9 +4,13 @@
 # The stock astromenu starts a game with
 #   astro -b <romName> -o <lcd|hdmi> -d <fd> -e <n> -w <n>
 # from /usr/astro and waits for that child to exit. For the VF2 entry this
-# script replaces the process image with the VF2 frontend (same PID), so the
-# menu's normal child-exit path returns to the list. Every other ROM name is
-# handed unchanged to the stock binary, preserved as astro.real.
+# script runs the VF2 frontend and waits for it, so the menu's normal
+# child-exit path returns to the list. Every other ROM name is handed
+# unchanged to the stock binary, preserved as astro.real.
+#
+# The frontend is a child, not an exec, so its exit status can be recorded on
+# the stick before the menu sees it. The stock menu's -d command socket is
+# inherited either way and is never closed.
 
 # The stock root has busybox applets in /bin and /sbin, but do not depend on
 # the menu's environment for the remount and sync below.
@@ -26,6 +30,36 @@ say() {
     echo "[$(uptime_s)] $*" >>"$log" 2>/dev/null
 }
 
+# The FAT is mounted read-only most of the time; remount it for one short
+# burst. The init uses the same explicit-device form because busybox resolves
+# a remount target through /etc/mtab, which points at /proc/mounts.
+remount_rw() {
+    mount -o remount,rw /dev/sda1 "$1" 2>/dev/null && return 0
+    mount -o remount,rw "$1" 2>/dev/null && return 0
+    return 1
+}
+
+stick_append() {
+    msg=$1
+    for target in "$stick" /boot; do
+        [ -d "$target" ] || continue
+        echo "$msg" >>"$target/vf2-boot.log" 2>/dev/null && {
+            sync
+            return 0
+        }
+        remount_rw "$target" || continue
+        if echo "$msg" >>"$target/vf2-boot.log" 2>/dev/null; then
+            sync
+            mount -o remount,ro /dev/sda1 "$target" 2>/dev/null
+            return 0
+        fi
+    done
+    return 1
+}
+
+say "dispatcher start argv=$*"
+stick_append "[$(uptime_s)] dispatcher start argv=$*"
+
 rom=
 prev=
 for a in "$@"; do
@@ -35,24 +69,13 @@ done
 
 say "launch rom=${rom:-?} argv=$*"
 
-if [ "$rom" = VF2 ]; then
+case "$rom" in
+[Vv][Ff]2)
     # Put the first VF2 launch of this boot on the stick once. /run is a fresh
     # tmpfs each boot; the marker never survives a reboot.
     if [ ! -e /run/vf2-first-launch.logged ]; then
         : >/run/vf2-first-launch.logged
-        line="[$(uptime_s)] first VF2 launch argv=$*"
-        echo "$line" >>"$log" 2>/dev/null
-        if mount -o remount,rw "$stick" 2>/dev/null; then
-            if echo "$line" >>"$stick/vf2-boot.log" 2>/dev/null; then
-                sync
-                say "stick launch log written"
-            else
-                say "stick launch log write failed; kept in /run"
-            fi
-            mount -o remount,ro "$stick" 2>/dev/null
-        else
-            say "stick remount rw failed; launch log kept in /run"
-        fi
+        stick_append "[$(uptime_s)] first VF2 launch argv=$*"
     fi
 
     # The frontend must not change the mixer or the display: the stock boot
@@ -64,13 +87,18 @@ if [ "$rom" = VF2 ]; then
     export VF2_STOCK_HOST ALSA_CONFIG_PATH HOME
     . "$home/env.sh"
     cd /tmp || exit 1
-    exec "$home/ld-linux-armhf.so.3" \
+    "$home/ld-linux-armhf.so.3" \
         --library-path "$home:/usr/lib:/lib" \
         "$home/vf2-acm" "$stick/roms/vf2.zip" "$@" \
         --no-sound-board --detached-audio speaker --report-every 300
-    say "VF2 exec failed rc=$?"
-    exit 1
-fi
+    rc=$?
+    say "vf2 exit rc=$rc"
+    stick_append "[$(uptime_s)] VF2 exit rc=$rc"
+    # A cabinet-reachable quit must return to the menu, never to the stock
+    # error screen: report success even if the frontend failed to start.
+    exit 0
+    ;;
+esac
 
 exec /usr/astro/astro.real "$@"
 say "stock astro exec failed rc=$?"

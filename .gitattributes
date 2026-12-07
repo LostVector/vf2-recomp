@@ -1,2 +1,5 @@
 tools/acm/*.sh text eol=lf
+tools/acm/**/*.sh text eol=lf
+tools/acm/usb-boot/init text eol=lf
+tools/acm/usb-boot.env text eol=lf
 tools/acm/Dockerfile text eol=lf

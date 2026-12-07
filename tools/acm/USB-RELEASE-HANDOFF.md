@@ -12,6 +12,11 @@ An owner sets up the original Astro City Mini and a USB stick once, supplies the
 2. Inspect the [ACM-CFW installation guide](https://acm-cfw.github.io/01_getting_started/1_Installation/) and local package for the original Mini. ACM-CFW documents USB boot with a one-time firmware install and factory boot with the stick absent. Verify the boot layout and compatibility with the stock Mali and ALSA libraries. Coordinate before writing persistent firmware or formatting a drive containing user data.
 3. Prove a lightweight USB launch into the existing ARM frontend. With the PC disconnected, reach character select, finish a match, and confirm screen orientation, both button rows, audio, and volume controls. Power off, remove the stick, and confirm factory boot. Record the exact boot image, runtime, launch flags, results, and recovery procedure in this worktree before building the Windows setup utility.
 
+## Progress
+
+The offline payload, its verification record, and the remaining hardware gate
+are in [USB-BOOT.md](USB-BOOT.md). The hardware run is pending.
+
 ## Known-good interactive reference
 
 - The last verified interactive binary was `vf2-acm-interactive-gpk`, CRC32 `d40f78b7` on November 27. It used a trained ARM build, 270° LCD rotation, actual 4× MSAA, 44.1 kHz detached speaker audio, and the local 1.344 GHz CPU cap. Use the archived run record for the exact flags. Qualify stock clocks separately.

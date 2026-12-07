@@ -30,6 +30,21 @@ uptime_s() {
     echo "${up:-?}"
 }
 
+# Decide the mode before the first stick write so the marker names it. The
+# dispatch at the bottom uses the same value.
+choose_boot_mode() {
+    if [ -f /boot/vf2-standalone ]; then
+        echo standalone-marker
+    elif [ -f /boot/vf2/stock/astro ] &&
+         [ -f /boot/vf2/runtime/vf2-acm ] &&
+         [ -f /boot/vf2/runtime/ld-linux-armhf.so.3 ] &&
+         [ -e /dev/nandd ]; then
+        echo stock
+    else
+        echo standalone-fallback
+    fi
+}
+
 # Only /bin/busybox and /bin/sh exist in this squashfs, so every external
 # command below is invoked through $BB. Shell builtins (echo, read, cd, [,
 # exec, wait) are the only bare commands.
@@ -40,6 +55,35 @@ $BB mount -t devtmpfs devtmpfs /dev 2>/dev/null
 
 exec >/dev/console 2>&1
 echo "==== VF2 bridge init uptime $(uptime_s) ===="
+
+boot_mode=$(choose_boot_mode)
+
+# First stick write, before any overlay work: prove this init ran and whether
+# the FAT is reachable at /boot. This is the same remount/append/sync/ro path
+# that the standalone payload used. It deliberately does not need /run.
+first_stick_marker() {
+    fsm_rw=1
+    fsm_write=1
+    fsm_sync=1
+    fsm_ro=1
+    $BB mount -o remount,rw /boot 2>/dev/null
+    fsm_rw=$?
+    if [ $fsm_rw -eq 0 ]; then
+        {
+            echo "==== vf2 init start uptime=$(uptime_s) ===="
+            echo "mode=$boot_mode"
+            echo "--- /proc/mounts ---"
+            $BB cat /proc/mounts 2>/dev/null || :
+        } >>/boot/vf2-boot.log 2>/dev/null
+        fsm_write=$?
+        $BB sync
+        fsm_sync=$?
+        $BB mount -o remount,ro /boot 2>/dev/null
+        fsm_ro=$?
+    fi
+    echo "vf2: first stick marker mode=$boot_mode rw_rc=$fsm_rw write_rc=$fsm_write sync_rc=$fsm_sync ro_rc=$fsm_ro"
+}
+first_stick_marker
 
 # Put the prepared directory in charge. The helper is static; it moves the
 # mount over "/" and execs /sbin/init. busybox switch_root is only a last
@@ -107,27 +151,32 @@ stock_mode() {
     }
 
     # One short read-write burst on the stick: the collected step lines plus
-    # the pre-stock display capture, then back to read-only.
+    # the pre-stock display capture, then back to read-only. Try the moved
+    # mount first, then the original /boot and the /mnt/vf2 bind, so a failure
+    # after the mount moves cannot lose a log that was not already written.
     flush_log() {
-        bm=$boot_mnt
-        [ -d "$bm" ] || bm=/boot
-        log "flush boot log to $bm"
-        if $BB mount -o remount,rw "$bm" 2>/dev/null; then
-            {
-                echo "==== vf2 stock overlay boot uptime=$(uptime_s) ===="
-                $BB cat "$lines" 2>/dev/null
-                echo "--- early capture ---"
-                $BB cat "$early" 2>/dev/null
-                echo "--- mounts at flush ---"
-                $BB cat /proc/mounts 2>/dev/null || $BB cat /newroot/proc/mounts 2>/dev/null
-            } >>"$bm/vf2-boot.log" 2>/dev/null
-            flush_rc=$?
-            $BB sync
-            $BB mount -o remount,ro "$bm" 2>/dev/null
-            echo "vf2: boot log flush rc=$flush_rc"
-        else
-            echo "vf2: boot log remount rw failed"
-        fi
+        for fb_bm in "$boot_mnt" /newroot/boot /boot /newroot/mnt/vf2; do
+            [ -n "$fb_bm" ] || continue
+            [ -d "$fb_bm" ] || continue
+            log "flush boot log to $fb_bm"
+            if $BB mount -o remount,rw "$fb_bm" 2>/dev/null; then
+                {
+                    echo "==== vf2 stock overlay boot uptime=$(uptime_s) ===="
+                    $BB cat "$lines" 2>/dev/null
+                    echo "--- early capture ---"
+                    $BB cat "$early" 2>/dev/null
+                    echo "--- mounts at flush ---"
+                    $BB cat /proc/mounts 2>/dev/null || $BB cat /newroot/proc/mounts 2>/dev/null
+                } >>"$fb_bm/vf2-boot.log" 2>/dev/null
+                flush_rc=$?
+                $BB sync
+                $BB mount -o remount,ro "$fb_bm" 2>/dev/null
+                echo "vf2: boot log flush via $fb_bm rc=$flush_rc"
+                return 0
+            fi
+        done
+        echo "vf2: boot log flush failed: no writable stick mount"
+        return 1
     }
 
     # A stock-overlay step failed: log it, then hand the unit to the
@@ -302,6 +351,11 @@ stock_mode() {
     rc=$?
     log "bind stick at /mnt/vf2 rc=$rc"
     [ $rc -eq 0 ] || fail "stick bind failed rc=$rc"
+
+    # Flush while /boot is still the stick mount. This guarantees a record of
+    # the overlay setup even if a later mount move or the final flush fails.
+    log "flush before mount moves"
+    flush_log
 
     # Keep every mount the new root needs, then hand over. /overlay holds the
     # overlay's upper; /stock keeps the lower and the astro.real bind alive.
@@ -706,16 +760,18 @@ standalone_mode() {
 }
 
 # ---------------------------------------------------------------------------
-# Choose the mode. Presence of the stock payload on the stick is the switch;
-# a boot/vf2-standalone marker forces the old direct boot for development.
+# Dispatch the mode chosen before the first stick marker.
 # ---------------------------------------------------------------------------
-if [ -f /boot/vf2-standalone ]; then
-    echo "vf2: boot/vf2-standalone present"
-    standalone_mode
-elif [ -f /boot/vf2/stock/astro ] && [ -f /boot/vf2/runtime/vf2-acm ] &&
-     [ -f /boot/vf2/runtime/ld-linux-armhf.so.3 ] && [ -e /dev/nandd ]; then
-    stock_mode
-else
-    echo "vf2: no stock payload on the stick; standalone mode"
-    standalone_mode
-fi
+case "$boot_mode" in
+    standalone-marker)
+        echo "vf2: boot/vf2-standalone present"
+        standalone_mode
+        ;;
+    stock)
+        stock_mode
+        ;;
+    *)
+        echo "vf2: no stock payload on the stick; standalone mode"
+        standalone_mode
+        ;;
+esac

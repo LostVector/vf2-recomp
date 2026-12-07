@@ -45,6 +45,13 @@ tmpfs, mounts `boot/batocera` (our squashfs) as the lower layer, and
   `boot/vf2-standalone`, or used when the stock payload or `/dev/nandd` is
   missing.
 
+Before choosing a mode, the init performs one diagnostic stick write: it
+remounts `/boot` read-write, appends a `==== vf2 init start` block with the
+chosen mode and `/proc/mounts`, syncs, and remounts read-only. The
+`rw/write/sync/ro` return codes are printed to the console. This proves
+whether our init ran at all and whether the FAT is reachable at `/boot`.
+It does not need `/run`, so it works even if the outer overlay failed.
+
 The stock branch:
 
 1. mounts `/dev/nandd` read-only with `-o ro,noload` (no journal replay, no
@@ -61,10 +68,13 @@ The stock branch:
    `noauto` (so `mount -a` cannot stack NAND over the overlay), and creates
    `/fastboot` so `checkroot.sh` skips the root fsck;
 8. binds the stick at `/mnt/vf2` for the ROM and logs;
-9. moves `/boot`, `/overlay`, `/nandd`, `/sys`, `/proc`, and `/dev` into the
+9. flushes the accumulated log while `/boot` is still the stick mount, then
+   moves `/boot`, `/overlay`, `/nandd`, `/sys`, `/proc`, and `/dev` into the
    new root;
-10. writes every step and its `rc` to `vf2-boot.log` in one short read-write
-    burst, then execs the static `switchroot` helper with `/newroot /sbin/init`.
+10. flushes again after the moves (the flush tries `/newroot/boot`, `/boot`,
+    and the `/mnt/vf2` bind) and execs the static `switchroot` helper with
+    `/newroot /sbin/init`. The first flush guarantees a record of the overlay
+    setup even if a later move or the final flush fails.
 
 The helper does `MS_MOVE` of `/newroot` over `/`, falls back to `chroot` if the
 kernel refuses the move, and then execs the stock init. busybox `switch_root`
@@ -192,11 +202,11 @@ Final offline build (December 7, 2026):
 
 | Artifact | Size | SHA256 |
 | --- | --- | --- |
-| `boot/batocera` | 3,059,712 | `ec37ed887e8cede14d47ac8e5d1b69e0c5baf70303a0bcc944b290aee2560250` |
-| `vf2-usb-boot.img` | 67,108,864 | `2e580e30c4a5d09352207d575b686268bd0d784ec04ddb892e38378d4161865b` |
+| `boot/batocera` | 3,059,712 | `3bd08f7bb4345b537a6bf676d0827f2a85a813831182988b3f36e495a712f3e2` |
+| `vf2-usb-boot.img` | 67,108,864 | `a55661d9cd2ce4b850edef5ab5d1cff7af565fed4352ba31d22d5cb719df80ad` |
 | `vf2/runtime/vf2-acm` | 5,504,116 | `97cdff23367f72301ee18ec5d6c106fed1879d60a397d62854c156098f7973f8` |
 | `vf2/stock/astro` (dispatcher) | 2,488 | `4b1cc018e69c0ab31addaabddbdab6d23d1a0883cdfd95c93cc26b4d2c9f3e05` |
-| `sbin/init` inside the squashfs | 27,169 | `15b7b01035047eb20fd45fa617586122a1703f101873d17a0403e541edb6e38d` |
+| `sbin/init` inside the squashfs | 29,019 | `b37430bfeb6833b27e257f6c1796addc9789df8e8d6342c670c4c3948a017380` |
 
 `mkfs.vfat --invariant` plus `mcopy -m` make both the squashfs and the FAT
 image byte-reproducible; two consecutive builds produced the same two hashes.
@@ -227,7 +237,24 @@ archived outside git:
 
 ## Expected `vf2-boot.log`
 
-Each boot appends a section like this (values are illustrative):
+First, before any overlay work, one marker block:
+
+```
+==== vf2 init start uptime=7.6 ====
+mode=stock
+--- /proc/mounts ---
+...
+```
+
+The console prints the matching
+`vf2: first stick marker mode=stock rw_rc=0 write_rc=0 sync_rc=0 ro_rc=0`.
+If this block is absent from the stick but the console shows the marker line,
+the FAT was not writable at `/boot`. If the console does not show the marker
+line either, our `/sbin/init` never ran.
+
+Then each overlay attempt appends a section like this (values are
+illustrative). The section is written once before the mount moves and once
+after them, so the first copy is the one to read if the boot later fails:
 
 ```
 ==== vf2 stock overlay boot uptime=8.2 ====
@@ -298,10 +325,61 @@ this root.
    off cleanly. VF2 must not produce a `poweroff` call of its own.
 8. Remove the stick and boot. The factory menu must come up with no VF2 entry
    and no overlay.
-9. Failure triage: no `vf2-boot.log` at all means the failure is before our
-   init (nandc/stick detection). A `FATAL:` line names the failed step, and
-   the console boots the unmodified stock root. A log that stops at the flush
-   means the stock init or `switchroot` failed.
+9. Failure triage:
+   - No `==== vf2 init start` block and no console marker means the nandc
+     initramfs never loaded our squashfs; this is stick detection or timing,
+     not the overlay.
+   - The console marker appears but the block is not on the stick: the
+     `rw_rc`/`write_rc` values name the FAT problem.
+   - The marker is on the stick but there is no `==== vf2 stock overlay boot`
+     block: mode selection or the first overlay setup step failed before the
+     first flush.
+   - A `FATAL:` line names the failed step; the console then boots the
+     unmodified stock root.
+   - A log that stops after the pre-move flush means a mount move,
+     `switchroot`, or the stock init failed.
+
+## Stock power switch
+
+The switch is not a kernel power button. The stock path is:
+
+1. `rcS` runs `S99first-startup`.
+2. `first-startup` runs `factory-test start`.
+3. In **user** mode, `factory-test` exits 1, so `UserMode` runs
+   `/etc/init.d/gameapp start`.
+4. `gameapp` writes `3` to
+   `/sys/devices/platform/gpio-keys-polled.0/input/input1/poll` and starts
+   `astromenu`.
+5. `astromenu`'s `KeyManager` opens
+   `/dev/input/by-path/platform-gpio-keys-polled.0-event` and calls
+   `/sbin/poweroff` when the switch is released.
+
+Our overlay runs the stock `/sbin/init` and does not touch `/etc/inittab`,
+`/etc/rcS.d`, `/etc/init.d`, `gameapp`, or `first-startup`. The nandc
+fallback also runs the stock init. The overlay therefore does not skip the
+power path.
+
+If the console is in the **factory-test** menu (`read-misc status` is not
+`user`), `first-startup` starts `factory-test` and deliberately does not run
+`gameapp`, so the `astromenu` power-off handling is not active. That menu is
+not the stock game list. The ACM-CFW install's factory-menu power behavior was
+never confirmed; test it without the stick as the control.
+
+## Boot timing
+
+The installed nandc is the **early-exit** variant: it waits up to 30 s for
+`/dev/sda1` once it sees a mass-storage interface, but if no class-08
+interface exists by about 5 s it boots `/dev/nandd` immediately.
+
+| Situation | What the user sees |
+| --- | --- |
+| No stick, or stick not enumerated by ~5 s | Short `LOADING` (about 5 s), then the nandd root. No `vf2` marker; our init never ran. |
+| Stick enumerated, `sda1` ready | The earlier run had `sda1` at 6.14 s; `LOADING` continues while nandc mounts the squashfs and our init runs. With the overlay copy and flush, expect roughly 8-15 s before the stock init takes over. |
+| Our init runs and falls back | The `vf2 init start` marker and a `FATAL:` stock block are on the stick; the console reaches the nandd root after the failed step. |
+
+A very short `LOADING` followed by the menu points at nandc/stick detection.
+A longer `LOADING` with a missing marker points at our init or a FAT write
+problem; the console marker line gives the `rc` values.
 
 ## Known limitations (Phase 1)
 

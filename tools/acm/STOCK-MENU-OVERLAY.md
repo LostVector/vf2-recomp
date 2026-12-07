@@ -58,32 +58,41 @@ The stock branch:
    write);
 2. stages the dispatcher on the nandc tmpfs, then mounts an overlayfs with
    `lowerdir=/nandd`, `upperdir=/overlay/stockupper` at `/newroot`;
-3. binds the dispatcher over `/usr/astro/astro` (binding avoids copying the
+3. resolves `/sbin/init` inside the new root and stops before doing more work
+   if there is none. The stock file is an **absolute symlink**
+   (`/sbin/init -> /bin/busybox.nosuid`), so a plain `test -f
+   /newroot/sbin/init` follows the link in the bridge root and wrongly reports
+   it missing; this check cost runs 1-3 (see "Why runs 1-3 fell back");
+4. binds the dispatcher over `/usr/astro/astro` (binding avoids copying the
    75 MB stock emulator into the 256 MB tmpfs) and binds the pristine stock
    binary at `/usr/astro/astro.real`;
-4. generates `title.dat` from the stock file (without its trailing blank
+5. generates `title.dat` from the stock file (without its trailing blank
    line) plus `38,50,VF2`;
-5. copies the 20 ID-50 placeholder PNGs into `/usr/astro/images`;
-6. copies the glibc-2.36 runtime into `/usr/astro/vf2`;
-7. writes `/etc/fstab` from the stock file with `/dev/root` kept but marked
+6. copies the 20 ID-50 placeholder PNGs into `/usr/astro/images`;
+7. copies the glibc-2.36 runtime into `/usr/astro/vf2`;
+8. writes `/etc/fstab` from the stock file with `/dev/root` kept but marked
    `noauto` (so `mount -a` cannot stack NAND over the overlay), and creates
    `/fastboot` so `checkroot.sh` skips the root fsck;
-8. binds the stick at `/mnt/vf2` for the ROM and logs;
-9. creates `/dev/input/by-path/platform-gpio-keys-polled.0-event` if it is
-   missing, because the stock `astromenu` `KeyManager` opens exactly that
-   node for the power switch;
-10. installs two stock-side diagnostic hooks into
+9. binds the stick at `/mnt/vf2` for the ROM and logs;
+10. creates `/dev/input/by-path/platform-gpio-keys-polled.0-event` if it is
+    missing (relative target `../eventN`, because the link lives in
+    `/dev/input/by-path`). Both `astromenu`'s `KeyManager` and
+    `button-detection -t 6` open exactly that node; when
+    `button-detection` cannot open its devices it returns 1, and
+    `first-startup` then starts the factory diagnostic UI instead of the game
+    menu, which has no power-switch handling at all;
+11. installs two stock-side diagnostic hooks into
     `/etc/rcS.d/S94vf2diag` and `/etc/rcS.d/S99vf2diag` (overlay upper only);
-11. runs the stock `read-misc status` through the stock glibc loader and logs
+12. runs the stock `read-misc status` through the stock glibc loader and logs
     the answer, so the mode `factory-test` will see is known before the
     switch;
-12. flushes the accumulated log while `/boot` is still the stick mount, then
+13. flushes the accumulated log while `/boot` is still the stick mount, then
     moves `/boot`, `/overlay`, `/nandd`, `/sys`, `/proc`, and `/dev` into the
     new root;
-13. flushes again before `/proc` moves (busybox resolves a remount through
+14. flushes again before `/proc` moves (busybox resolves a remount through
     `/etc/mtab`, which is a symlink to `/proc/mounts`) and once more after the
-    moves with the device named explicitly, then execs the static
-    `switchroot` helper with `/newroot /sbin/init`.
+    moves with the device named explicitly, then re-resolves `/sbin/init` and
+    execs the static `switchroot` helper with `/newroot /sbin/init`.
 
 The pre-move flush guarantees a record of the overlay setup even if a later
 move or the final flush fails.
@@ -92,9 +101,40 @@ The helper does `MS_MOVE` of `/newroot` over `/`, falls back to `chroot` if the
 kernel refuses the move, and then execs the stock init. busybox `switch_root`
 is not used here because it rejects an overlayfs current root.
 
-If any stock-overlay step fails, the init writes a `FATAL:` line, remounts the
-stick read-only, moves the live `/sys`, `/proc`, and `/dev` into the pristine
-`/dev/nandd` root, and switches to that root. It never starts a shell.
+If any stock-overlay step fails, the init writes a `FATAL:` line (and
+`FALLBACK: <reason>` in `/overlay/FALLBACK` inside the tmpfs that moves with
+the root), then hands the unit to the stock root. It never starts a shell.
+
+The fallback root is the same read-only, `noload` NAND mount (`/newroot/stock`
+or `/nandd`). Because that mount cannot be repaired in place, `checkroot.sh`
+would try to fsck it and can drop the boot to `sulogin`, which has no power
+key; nandc's own no-stick fallback avoids this by mounting the device
+read-write (journal replay), but that writes NAND and phase 1 forbids it.
+Instead, when the tmpfs is still available the init builds a second, plain
+overlay over the stock root with the same `/fastboot` and `noauto` fstab the
+normal root has, so `checkroot.sh` skips the fsck and `/run` and
+`/var/volatile` mount normally. If even that overlay cannot be made, it
+switches to the plain stock root, which is what the earlier builds did. No
+path writes NAND.
+
+## Why runs 1-3 fell back
+
+All three stock-overlay runs reached the end of the overlay setup (`rc=0`
+everywhere, `title.dat` 38 lines, art 20 files) and then failed the last check
+with `FATAL: stock /sbin/init missing`. The check was
+`[ -f /newroot/sbin/init ]`, and nandd's `/sbin/init` is an **absolute**
+symlink to `/bin/busybox.nosuid`. `test -f` followed that link in the bridge
+root, where `/bin/busybox.nosuid` does not exist, so the test failed even
+though the target was fine inside `/newroot`. The fallback root then booted
+without the overlay, which is why there was no VF2 entry. The power-switch
+behaviour of that root is the subject of the fallback note above; `S94vf2diag`
+now records the exact device paths `button-detection.ini` needs, because when
+`button-detection` cannot open them it returns 1 and `first-startup` starts
+the factory diagnostic UI, which has no power handling at all.
+
+The check now resolves the link with the new root's prefix
+(`resolve_in_root`) and logs the target, so a failure here names the real
+missing file instead of a false alarm.
 
 ## Stick layout
 
@@ -216,11 +256,13 @@ Final offline build (December 7, 2026):
 
 | Artifact | Size | SHA256 |
 | --- | --- | --- |
-| `boot/batocera` | 3,063,808 | `93d485439fe6513ada916cf4d58ae71ed18fbefa5509d4cf62c53c188cc5ffda` |
-| `vf2-usb-boot.img` | 67,108,864 | `93cb539ead13f4e302b1d3d82a020a9f89f10c638b94d5fb8a6699b655b7ba20` |
+| `boot/batocera` | 3,063,808 | `12a8b6a62cdc48512aeca6a8298d8ed07bb370ae84b3bbba1e2ddcb71acd6253` |
+| `vf2-usb-boot.img` | 67,108,864 | `75b2247f453ee4890e3cecbad492c27efa0dbee096b81bfe2ec258f06138d357` |
 | `vf2/runtime/vf2-acm` | 5,504,116 | `97cdff23367f72301ee18ec5d6c106fed1879d60a397d62854c156098f7973f8` |
 | `vf2/stock/astro` (dispatcher) | 2,488 | `4b1cc018e69c0ab31addaabddbdab6d23d1a0883cdfd95c93cc26b4d2c9f3e05` |
-| `sbin/init` inside the squashfs | 32,296 | `81ec5cc5d67b027c5b9133fae85de428c34bb77403b08342b67ce387610dee35` |
+| `sbin/init` inside the squashfs | 37,616 | `7704021d7d22158cb56f7756b656f5bdd50587286995d500dfdc75af27babe26` |
+| `vf2/stock/hooks/S94vf2diag` | 3,365 | `14947d5628dfef2a3b6b09e04cd9d77b00dec4b21dd9d3807aa276136e98f745` |
+| `vf2/stock/hooks/S99vf2diag` | 2,207 | `302a1835a244507cf6251dc052647c573a474a01bdb5036b4df96eb35baf6d14` |
 
 `mkfs.vfat --invariant` plus `mcopy -m` make both the squashfs and the FAT
 image byte-reproducible; two consecutive builds produced the same two hashes.
@@ -278,6 +320,7 @@ after them, so the first copy is the one to read if the boot later fails:
 [8.2] stage dispatcher on tmpfs rc=0
 [8.2] mount overlayfs lower=/nandd upper=/overlay/stockupper rc=0
 [8.2] mkdir new-root mountpoints rc=0
+[8.2] resolve stock /sbin/init rc=0 target=/newroot/bin/busybox.nosuid
 [8.2] bind dispatcher at /usr/astro/astro rc=0
 [8.2] generate title.dat rc=0
 [8.2] verify title.dat tail rc=0
@@ -290,7 +333,8 @@ after them, so the first copy is the one to read if the boot later fails:
 [8.2] bind stock astro at astro.real rc=0
 [8.2] install runtime /usr/astro/vf2 rc=0
 [8.2] bind stick at /mnt/vf2 rc=0
-[8.2] create gpio-keys by-path link -> event1 rc=0
+[8.2] create gpio-keys by-path link -> ../event1 rc=0
+[8.2] gpio-keys by-path link resolves
 [8.2] read-misc status pre-switch rc=0 out=status:  user
 [8.2] pre-switch nand nodes: /dev/nanda /dev/nandb ...
 [8.2] install stock diag hook S94vf2diag rc=0
@@ -305,6 +349,7 @@ after them, so the first copy is the one to read if the boot later fails:
 [8.2] move /proc -> /newroot/proc rc=0
 [8.2] move /dev -> /newroot/dev rc=0
 [8.2] flush boot log to /newroot/boot
+[8.2] re-resolve stock /sbin/init rc=0 target=/newroot/bin/busybox.nosuid
 --- mounts at flush ---
 ...
 --- early capture ---

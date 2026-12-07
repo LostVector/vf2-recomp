@@ -68,7 +68,8 @@ for d in "$runtime" "$stocklibs" "$src"; do
     [ -d "$d" ] || { echo "not a directory: $d" >&2; exit 2; }
 done
 for f in init run-vf2.sh env.sh asound.conf evlog.c switchroot.c stock/astro \
-         stock/hooks/S94vf2diag stock/hooks/S99vf2diag; do
+         stock/hooks/S94vf2diag stock/hooks/S99vf2diag \
+         stock/hooks/shutdown-detection; do
     [ -f "$src/$f" ] || { echo "missing $src/$f" >&2; exit 2; }
 done
 for d in "$src/stock/images"; do
@@ -194,9 +195,11 @@ unsquashfs -cat "$sq" opt/vf2/run-vf2.sh | sh -n
 sh -n "$src/stock/astro"
 sh -n "$src/stock/hooks/S94vf2diag"
 sh -n "$src/stock/hooks/S99vf2diag"
+sh -n "$src/stock/hooks/shutdown-detection"
 if command -v shellcheck >/dev/null; then
     shellcheck -s sh -S error "$src/init" "$src/stock/astro" "$src/run-vf2.sh" \
-        "$src/stock/hooks/S94vf2diag" "$src/stock/hooks/S99vf2diag"
+        "$src/stock/hooks/S94vf2diag" "$src/stock/hooks/S99vf2diag" \
+        "$src/stock/hooks/shutdown-detection"
 fi
 
 echo "== checking binary checksum"

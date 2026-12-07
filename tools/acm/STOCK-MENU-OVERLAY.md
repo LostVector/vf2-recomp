@@ -82,7 +82,12 @@ The stock branch:
     `first-startup` then starts the factory diagnostic UI instead of the game
     menu, which has no power-switch handling at all;
 11. installs two stock-side diagnostic hooks into
-    `/etc/rcS.d/S94vf2diag` and `/etc/rcS.d/S99vf2diag` (overlay upper only);
+    `/etc/rcS.d/S94vf2diag` and `/etc/rcS.d/S99vf2diag`, and a wrapper over
+    `/usr/bin/shutdown-detection` (the stock one is kept at
+    `shutdown-detection.real`). The wrapper records the exit status gameapp
+    passes to the stock error handler, the launch log, and the tail of the
+    game log on the stick, then execs the untouched stock script. All three
+    live in the overlay upper only;
 12. runs the stock `read-misc status` through the stock glibc loader and logs
     the answer, so the mode `factory-test` will see is known before the
     switch;
@@ -148,6 +153,7 @@ One FAT32 partition:
 /vf2/stock/images/                 ID 50 placeholder art (20 files)
 /vf2/stock/hooks/S94vf2diag        stock-side pre-mode diagnostic
 /vf2/stock/hooks/S99vf2diag        stock-side post-startup diagnostic
+/vf2/stock/hooks/shutdown-detection  stock error-handler status recorder
 /vf2/runtime/vf2-acm               frontend
 /vf2/runtime/ld-linux-armhf.so.3   glibc 2.36 loader
 /vf2/runtime/lib*.so*              glibc runtime (8 libraries)
@@ -164,15 +170,31 @@ it read-only and never rewrites it.
 `tools/acm/usb-boot/stock/astro` replaces `/usr/astro/astro` in the overlay.
 
 - It logs every launch (`rom=`, full argv) to `/run/vf2-launch.log`.
-- For the first VF2 launch of each boot it remounts the stick read-write for
-  one line in `/mnt/vf2/vf2-boot.log`, syncs, and remounts read-only. The
-  `/run` marker is fresh every boot.
-- For `-b VF2` it runs the bundled loader with
+- It writes a `dispatcher start argv=...` line to `/mnt/vf2/vf2-boot.log` for
+  every launch, and a `first VF2 launch` line once per boot. Both remount the
+  stick read-write for the line, sync, and remount read-only (explicit
+  `/dev/sda1`, the same form the init uses).
+- For `-b VF2` (any case) it runs the bundled loader with
   `--library-path /usr/astro/vf2:/usr/lib:/lib` (so the console's own
   `libMali`/`libasound` are used), passes the stock argv through, sets
-  `VF2_STOCK_HOST=1` (no mixer writes), and execs the frontend with the same
-  PID, so the menu's `waitpid` path works.
+  `VF2_STOCK_HOST=1` (no mixer writes), and **waits for the frontend as a
+  child**. It logs the child's exit status (`VF2 exit rc=N`) to `/run` and to
+  the stick, then exits 0 so a quit always returns to the menu: the stock
+  error screen (the `NNN - PLEASE SHUTDOWN` page) is never shown for our
+  entry. The inherited `-d` fd is never closed.
 - For anything else it execs `/usr/astro/astro.real` unchanged.
+
+Run 4 selected VF2 and then the first save slot, and the unit showed
+`004 - PLEASE SHUTDOWN`. gameapp passes the status of `astromenu` (which is
+the status of the program the menu exec'd) to the stock `shutdown-detection`
+handler, which draws a `NNN - PLEASE SHUTDOWN` page. Codes 1, 2, 3, 5, 6 and
+7 have a specific reason string in `show-error-msg`; `004` is the one label
+with no reason text, so it is the generic page and does not identify the
+status by itself. The frontend has no exit path other than 0/1/2, so the
+number was not an ordinary return value — it was most likely a signal or an
+exec failure (`139`, `126`, `127`, ...). The child status is now recorded at
+the moment it happens. Arguments the save-slot screen adds (`-d`, `-s`, `-l`,
+...) are absorbed instead of being treated as an error.
 
 ## Frontend changes
 
@@ -187,19 +209,25 @@ changes, also applied to `src/host/acm_main.cpp` in this branch:
    menu.
 3. When `VF2_STOCK_HOST` is set, the ALSA mixer block is skipped entirely:
    no `amixer`, no lineout/speaker control writes, no routing changes.
-4. Stock argv is accepted (`-b/-o/-d/-e/-w/-a/-s/-z/-v`); `-o lcd` maps to
-   rotate 270 and `-o hdmi` to 0. The inherited `-d` fd is kept open for the
-   Phase 2 pause protocol.
+4. Stock argv is accepted (`-b/-o/-d/-e/-w/-a/-s/-z/-v`); `-o lcd` (or `0`)
+   maps to rotate 270 and `-o hdmi` (or `1`) to 0. Any other option, and its
+   value, is logged and ignored rather than failing the launch. The inherited
+   `-d` fd is kept open for the Phase 2 pause protocol.
 5. `log_fb_mode()` prints the fb0 virtual size, stride, mode, and modes at
    startup. It is read-only.
-6. No `fb0`, `/sys/class/disp`, `/sys/class/lcd`, brightness, `poweroff`, or
+6. The whole argv is printed to stderr at entry (`vf2: stock argv: ...`), which
+   lands in `/tmp/.game.log`.
+7. No `fb0`, `/sys/class/disp`, `/sys/class/lcd`, brightness, `poweroff`, or
    `reboot` access anywhere in the frontend.
 
 ## Placeholder art
 
 No cabinet or box art is redistributed. `tools/acm/usb-boot/stock/make-art.py`
 generates 20 RGBA PNGs with the plain text `Virtua Fighter 2`, at the stock
-sizes:
+sizes. The background is fully transparent and the text dark, matching the
+stock images, which are cut-out artwork over the menu's light page: the first
+version filled the tile with an opaque dark rectangle and stood out from every
+other entry.
 
 | Files | Size |
 | --- | --- |
@@ -256,13 +284,14 @@ Final offline build (December 7, 2026):
 
 | Artifact | Size | SHA256 |
 | --- | --- | --- |
-| `boot/batocera` | 3,063,808 | `12a8b6a62cdc48512aeca6a8298d8ed07bb370ae84b3bbba1e2ddcb71acd6253` |
-| `vf2-usb-boot.img` | 67,108,864 | `75b2247f453ee4890e3cecbad492c27efa0dbee096b81bfe2ec258f06138d357` |
-| `vf2/runtime/vf2-acm` | 5,504,116 | `97cdff23367f72301ee18ec5d6c106fed1879d60a397d62854c156098f7973f8` |
-| `vf2/stock/astro` (dispatcher) | 2,488 | `4b1cc018e69c0ab31addaabddbdab6d23d1a0883cdfd95c93cc26b4d2c9f3e05` |
-| `sbin/init` inside the squashfs | 37,616 | `7704021d7d22158cb56f7756b656f5bdd50587286995d500dfdc75af27babe26` |
+| `boot/batocera` | 3,063,808 | `66b6b274ec1fe8300dd2e97591e489a68c203d2b2539e0c27238c75ff33fea01` |
+| `vf2-usb-boot.img` | 67,108,864 | `177e56f3d571455e3d3f56054add8bdb106b6d5e9f6135bc507d86dd7a7c133c` |
+| `vf2/runtime/vf2-acm` | 5,504,116 | `e74c8171e2c9fc1da6ea4e7fdbfb331da1bcb8e7a1a2b19318fa59f9a008f1a2` |
+| `sbin/init` inside the squashfs | 38,424 | `302ce5bc10d4d6d37b924a2d170f0c54b98def4e5bc2773783d38a800dd55e7e` |
 | `vf2/stock/hooks/S94vf2diag` | 3,365 | `14947d5628dfef2a3b6b09e04cd9d77b00dec4b21dd9d3807aa276136e98f745` |
-| `vf2/stock/hooks/S99vf2diag` | 2,207 | `302a1835a244507cf6251dc052647c573a474a01bdb5036b4df96eb35baf6d14` |
+| `vf2/stock/hooks/S99vf2diag` | 2,466 | `d1756cea96a8a4610e5c3b1544a26756132ac74a6160122a47d3d6c3704db753` |
+| `vf2/stock/hooks/shutdown-detection` | 1,579 | `0ffe392a79efe31f42ce183e0d6f605e00c02fffca44e0bd181af4e47adfb76d` |
+| `vf2/stock/astro` (dispatcher) | 3,309 | `ad690a85d70d37f72b80497adb38966ad58580a7ef58afba89396e70c2f156e5` |
 
 `mkfs.vfat --invariant` plus `mcopy -m` make both the squashfs and the FAT
 image byte-reproducible; two consecutive builds produced the same two hashes.
@@ -339,6 +368,7 @@ after them, so the first copy is the one to read if the boot later fails:
 [8.2] pre-switch nand nodes: /dev/nanda /dev/nandb ...
 [8.2] install stock diag hook S94vf2diag rc=0
 [8.2] install stock diag hook S99vf2diag rc=0
+[8.2] install shutdown-detection wrapper rc=0/0
 [8.2] flush before mount moves
 [8.2] flush boot log to /boot
 [8.2] move /boot -> /newroot/boot rc=0
@@ -362,22 +392,42 @@ cmdline=...
 ...
 ```
 
-After the first VF2 launch the same file gets one line:
+After a launch the same file gets the dispatcher's own lines:
 
 ```
-[123.4] first VF2 launch argv=-b VF2 -o lcd -d 7 -e ... -w ...
+[123.0] dispatcher start argv=-b VF2 -o lcd -d 7 -e ... -w ...
+[123.0] first VF2 launch argv=-b VF2 -o lcd -d 7 -e ... -w ...
+[184.2] VF2 exit rc=0
 ```
+
+If the menu ever exits the game with a failure status, the
+`shutdown-detection` wrapper adds this before the stock error screen appears:
+
+```
+[185.0] shutdown-detection code=139
+--- vf2 launch log ---
+...
+--- game log tail ---
+...
+--- end ---
+```
+
+`code=` is the status gameapp passed to the stock handler. `0` is a normal
+quit; `139`/`134`/`132` are SIGSEGV/SIGABRT/SIGILL, `126`/`127` mean the
+executable could not be run. The `NNN - PLEASE SHUTDOWN` page is drawn by
+`show-error-msg`; only 1, 2, 3, 5, 6 and 7 have a specific reason string, and
+`004` is the generic page, so read the wrapper's number instead.
 
 `/run/vf2-launch.log` (tmpfs) has every launch line. The frontend's own log
-(`fb0: ...`, `stock: menu command fd N left open`, frame report) goes to the
-stock menu's log at `/tmp/.game.log`, which is `/var/volatile/.game.log` on
-this root.
+(`fb0: ...`, `vf2: stock argv: ...`, `stock: menu command fd N left open`,
+frame report) goes to the stock menu's log at `/tmp/.game.log`, which is
+`/var/volatile/.game.log` on this root.
 
 ## Stock-side diagnostics
 
-The overlay installs two extra rcS hooks into the overlay upper only; the NAND
-root is untouched. The sources are in `tools/acm/usb-boot/stock/hooks/` and
-are copied from the stick at boot.
+The overlay installs two extra rcS hooks and one error-handler wrapper into
+the overlay upper only; the NAND root is untouched. The sources are in
+`tools/acm/usb-boot/stock/hooks/` and are copied from the stick at boot.
 
 `S94vf2diag` runs after `S04udev` and before `S99first-startup`, so it records
 exactly the state the stock mode decision sees:
@@ -396,10 +446,18 @@ opens exactly that node (and falls back to `/dev/input/event4`/`event5`, which
 do not exist) for the power switch.
 
 `S99vf2diag` runs after `S99first-startup`, waits 8 s for `astromenu`, and
-records `ps`, `/tmp/.game.log`, the heartbeat markers, the poll and by-path
-state again, `read-misc status`, `title.dat`, and the `astromenu` file
-descriptors. It then appends the whole diagnostic to `/boot/vf2-boot.log` with
-the same remount/sync/read-only discipline as the bridge init.
+records `ps`, `/tmp/.game.log`, `/run/vf2-launch.log`, the heartbeat markers,
+the poll and by-path state again, `read-misc status`, `title.dat`, the
+`shutdown-detection` wrapper pair, and the `astromenu` file descriptors. It
+then appends the whole diagnostic to `/boot/vf2-boot.log` with the same
+remount/sync/read-only discipline as the bridge init.
+
+`shutdown-detection` is replaced by a wrapper (the stock script is kept as
+`shutdown-detection.real`). It records the exit status gameapp passes to it,
+the launch log, and the tail of the game log, then execs the stock script. The
+status is the value `show-error-msg` turns into the `NNN - PLEASE SHUTDOWN`
+screen, and `004` is its catch-all text, so this is the only way to know what
+the number actually was after a reboot.
 
 The reason this matters: the stock mode decision is
 
@@ -431,9 +489,13 @@ that case out.
    `ps`.
 5. Boot again, select entry 38. VF2 must start upright at 480x800 with both
    button rows, speaker audio, and the usual speed. The menu shows a short
-   blank/transition while VF2 initialises.
+   blank/transition while VF2 initialises. The entry's tile should now sit on
+   the list background like the others (transparent art, dark text).
 6. Hold **F1+F2** for two seconds. VF2 must exit and the menu must return to
-   the list (no reboot, no power-off). A quick tap must not quit.
+   the list (no reboot, no power-off). A quick tap must not quit. If VF2
+   cannot start, the dispatcher still exits 0, so the menu returns to the list
+   instead of the `NNN - PLEASE SHUTDOWN` page; `vf2-boot.log` then has
+   `dispatcher start argv=...` and `VF2 exit rc=N`.
 7. Launch a stock game (e.g. entry 1), play for a moment, and exit as usual.
    It must behave exactly as before; the dispatcher is only in the path.
 8. During VF2, flip the power switch off. The stock menu must power the unit
@@ -441,6 +503,17 @@ that case out.
 9. Remove the stick and boot. The factory menu must come up with no VF2 entry
    and no overlay.
 10. Failure triage:
+   - If the unit still shows `NNN - PLEASE SHUTDOWN`, read the
+     `shutdown-detection code=` block that the wrapper appended: that is the
+     real status (`004` on screen is the generic label and does not identify
+     it), and the `vf2 launch log` / `game log tail` above it say whether our
+     dispatcher ran and what the frontend printed.
+   - No `dispatcher start` line at all means the menu did not reach
+     `/usr/astro/astro`; check that the dispatcher bind is still mounted
+     (`--- mounts ---` in `S99vf2diag`) and that the entry's `-b` value is
+     `VF2`.
+   - `dispatcher start` but no `VF2 exit` means the dispatcher was killed
+     while the frontend ran (power-off, or `killall astro`).
    - No `==== vf2 init start` block and no console marker means the nandc
      initramfs never loaded our squashfs; this is stick detection or timing,
      not the overlay.
@@ -486,9 +559,10 @@ The switch is not a kernel power button. The stock path is:
 
 Our overlay runs the stock `/sbin/init` unchanged. It does not modify
 `/etc/inittab`, `/etc/init.d`, `gameapp`, or `first-startup`; it only adds the
-two `S94vf2diag`/`S99vf2diag` hooks to `/etc/rcS.d` in the overlay upper, and
-those hooks do not touch the power path. It also creates the gpio by-path
-node early if udev has not. The nandc fallback also runs the stock init.
+two `S94vf2diag`/`S99vf2diag` hooks to `/etc/rcS.d` and the
+`shutdown-detection` wrapper in the overlay upper, and those do not touch the
+power path. It also creates the gpio by-path node early if udev has not. The
+nandc fallback also runs the stock init.
 
 If the console is in the **factory-test** menu (`read-misc status` is not
 `user`), `first-startup` starts `factory-test` and deliberately does not run
@@ -520,7 +594,7 @@ problem; the console marker line gives the `rc` values.
 - The art is placeholder text, not cabinet art.
 - The stock menu may re-mount `LABEL=boot` at `/boot`; the stick is therefore
   referenced at `/mnt/vf2`, not `/boot`, once the stock init is running.
-- The first VF2 launch log write assumes a remount of the `/mnt/vf2` bind
-  reaches the FAT superblock, which is the behaviour of this 3.4 kernel. If
-  the write fails, the dispatcher says so in `/run/vf2-launch.log` and the
-  boot log is still complete.
+- The launch and exit log lines assume a remount of the `/mnt/vf2` bind
+  reaches the FAT superblock, which is the behaviour of this 3.4 kernel. If it
+  does not, the line stays in `/run/vf2-launch.log` and the `shutdown-detection`
+  wrapper's block is the remaining record.

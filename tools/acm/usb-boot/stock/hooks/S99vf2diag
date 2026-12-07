@@ -22,6 +22,12 @@ sleep 8
     ps w 2>&1 || ps 2>&1
     echo "--- game log ---"
     cat /tmp/.game.log 2>&1
+    echo "--- /tmp and /var/volatile (same file) ---"
+    readlink /tmp 2>&1
+    echo "--- vf2 launch log ---"
+    cat /run/vf2-launch.log 2>&1
+    echo "--- stock error handler ---"
+    ls -l /usr/bin/shutdown-detection /usr/bin/shutdown-detection.real 2>&1
     echo "--- heartbeat/hangup markers ---"
     ls -l /tmp/.heartbeat /tmp/.app_hangup /tmp/.over_current 2>&1
     echo "--- gpio poll now ---"

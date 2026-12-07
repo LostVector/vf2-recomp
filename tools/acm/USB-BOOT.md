@@ -183,20 +183,24 @@ explicit decision; formatting a stick erases user data.
 
 ## Hardware gate
 
-Nothing below has been run. The first two steps need explicit confirmation
-first, because one writes NAND and one erases a drive.
+The NAND install has not been run. The stick is staged; the one-time ACM-CFW
+install still needs explicit approval.
 
-1. **Confirm ACM-CFW state.** The verified backup
-   `<tools>/backups/20261116-164406/nandb.img` is the
-   stock environment (`bootcmd=run setargs_nand boot_normal`, no
-   `setargs_usb`), so unless ACM-CFW was installed after that backup, the
-   one-time install is still required. It writes only `nandb` (env) and
-   `nandc` (the uImage/uRamdisk FAT). It does not touch `nandd` (stock
-   rootfs). Confirm the backup hashes and the install method before writing.
-2. **Prepare the stick.** Identify the exact drive model and size, confirm it
-   holds no user data, then make one FAT32 partition, copy
-   `usb-boot/usb-stick/*` to its root, and put the user's `vf2.zip` in
-   `roms/`.
+1. **Install ACM-CFW once.** Confirmed not installed. The exact procedure,
+   what it writes, verification, and restore are in
+   [One-time ACM-CFW install](#one-time-acm-cfw-install). It writes only
+   `nandb` (env) and `nandc` (boot); `nandd` (stock rootfs) is untouched. Do
+   not run it without approval.
+2. **Stick staged (done December 6, 2026).** Windows disk 1, Lexar JD
+   FireFly, serial `AA04013000000513`, MBR, one 0x0c FAT32 partition at 1 MiB,
+   drive `D:`, label `ASUS_BIOS`. Copied without formatting: `boot/batocera`
+   (SHA256 `63133ea783352bc108b244974888ccd0c6ea93b262ad508b635cfee2a04a6207`),
+   `roms/vf2.zip` (SHA256
+   `5bb6dc6400be14a3ad575bd2e9b8fcdd60b26ae490f133ba009269c25536444b`),
+   `roms/PUT-VF2-ZIP-HERE.txt`, and `README.txt`. The existing
+   `ProArt-X870E-CREATOR-WIFI-ASUS-2503.CAP` and `System Volume Information`
+   were left in place. Ejected with the Shell.Application Eject verb; `D:`
+   disappeared.
 3. **Run.** Insert the stick and power on. Expect the ACM-CFW loader, then the
    squashfs, then VF2. Reach character select, play a match, and check: 270°
    orientation, both action rows (Guard/Punch/Kick), audio from the built-in
@@ -207,6 +211,135 @@ first, because one writes NAND and one erases a drive.
    root: `sbin/init` writes an "init reached" marker and, after a clean
    frontend exit, appends the frontend log and copies `vf2-capture.png` there.
    No marker means the failure is before our init (squashfs or loop mount).
+
+## One-time ACM-CFW install
+
+Status: **not run.** The console is user-confirmed to still run the stock
+firmware. This needs explicit approval because it writes NAND. It writes only
+`nandb` (env) and `nandc` (boot); `nandd` (stock rootfs) is not touched.
+
+### What the installer does
+
+`install_uRamdisk` boots from RAM through FEL. Its `/init`:
+
+1. mounts `/dev/sda1` read-write at `/tmp/usb`, retrying 30 times;
+2. writes `/install.log` on the stick;
+3. backs up `/dev/nanda` through `/dev/nandg` to `<stick>/backup/`, **skipping
+   any file that already exists**;
+4. writes the embedded 128 KiB `nandb.img` to `/dev/nandb` and the 8 MiB
+   `nandc.img` to `/dev/nandc`, with `sync`;
+5. reboots.
+
+It does not format the stick, write `nanda/nandd/nande/nandf/nandg`, or read
+the written bytes back. The fresh `backup/` folder is the pre-install recovery
+point and is about 439 MB (nanda 2, nandb 2, nandc 8, nandd 290.5, nande 100,
+nandf 2, nandg 34.75 MiB); the staged 14.9 GB stick has room.
+
+### Inputs
+
+| File | Size | SHA256 |
+| --- | --- | --- |
+| `data/fes1.bin` | 12,624 | `c52453e318ba23dd0160059f1b7c9d2af5bbc1d5f5c2385d3bca3f3f73cbfdd8` |
+| `data/uImage` | 3,548,520 | `49d13a41bee06372f0247d2431b2314cceb595cca9cd47561d39cec8d3c6f4de` |
+| `data/install_uRamdisk` | 6,472,174 | `893afb063f17fae6d06d574ede872a2cf4e2e6ca5b7e3b8836a899d677e1cfc4` |
+| `data/u-boot-sun8iw5p1_memboot.bin` | 1,114,112 | `e29219cb0c41ca05a1c3be710b03020121acff8c772c265137b7251638637b00` |
+| `data/restore_uRamdisk` | 6,473,240 | `e27a11d9d0c29c09e40211e350199e831686c24f4808ff490070fe7184c3e195` |
+| embedded `nandb.img` | 131,072 | `e88c2f74201d0105488cef3aa9b2d22dd9108e4f6906e645fef757d4492f3c34` |
+| embedded `nandc.img` | 8,388,608 | `1bc89f053737ea3b3cb88691154b40e3f083c83154d58dd771949414b37fdd70` |
+
+### Physical steps
+
+1. Use a **data** USB cable for the PC link. The bundled ACM cable is
+   power-only.
+2. Insert the prepared stick into the **2P** port of the console.
+3. Connect the console's power cable to its power port.
+4. Connect the data cable to the console's USB port, but **not** to the PC yet.
+5. Set the console power switch to ON.
+6. Start the installer command below. When it asks, connect the data cable to
+   the PC. There is no button combo; `sunxi-fel-handshake.exe`
+   (sunxi-fel-unlocker) triggers FEL.
+7. Wait for the handshake window to close (console in FEL mode). The script
+   then uploads `fes1.bin`, `uImage`, `install_uRamdisk`, and the memboot
+   u-boot to RAM and executes u-boot.
+8. Watch the console screen. The installer mounts the stick, backs up the NAND,
+   writes B and C, and reboots. Do not remove power or the stick until it
+   reboots.
+
+### Exact command
+
+Once approved, run this from
+`<tools>\package\acm-install_20221203`:
+
+```
+.\acm-backup-and-install.bat
+```
+
+The batch file pauses for the two physical prompts and then runs the
+equivalent of:
+
+```
+.\data\sunxi-fel-handshake.exe
+.\data\sunxi-fel.exe -v -p write 0x2000 data\fes1.bin
+.\data\sunxi-fel.exe -v -p exe 0x2000
+.\data\sunxi-fel.exe -v -p write 0x43800000 data\uImage
+.\data\sunxi-fel.exe -v -p write 0x48000000 data\install_uRamdisk
+.\data\sunxi-fel.exe -v -p write 0x47000000 data\u-boot-sun8iw5p1_memboot.bin
+.\data\sunxi-fel.exe -v -p exe 0x47000000
+```
+
+### Verify the write
+
+1. Copy `<stick>/install.log` and the fresh `<stick>/backup/` folder to the PC.
+2. `install.log` should contain "Updating NAND partition B (env)", "Updating
+   NAND partition C (boot)", and "Installation finished, rebooting...".
+3. Compare the fresh `backup/nandb.img` and `backup/nandc.img` to
+   `backups/20261116-164406`. They are the **pre-install** images. Matching
+   hashes confirm the console was still stock and the old backup was current.
+   If they differ, keep the fresh backup and investigate before relying on the
+   old one.
+4. Functional check: with the stick inserted, the console boots our payload
+   (proves the new `nandb` and `nandc`); without the stick, it boots the
+   factory menu (proves `nandd` was not touched).
+5. Optional exact readback: the installer does not read the partitions back.
+   To compare bytes, boot a RAM image that copies `/dev/nandb` (first 128 KiB)
+   and `/dev/nandc` to the stick, then compare to
+   `e88c2f74201d0105488cef3aa9b2d22dd9108e4f6906e645fef757d4492f3c34` and
+   `1bc89f053737ea3b3cb88691154b40e3f083c83154d58dd771949414b37fdd70`.
+
+### Does the installer need a fresh backup first?
+
+It takes one itself, but only for files that do not already exist. The staged
+stick has no `backup/` folder, so the first run will take a complete fresh
+backup. Do not create or copy a `backup/` folder onto the stick before the
+install; a stale folder would be silently skipped. The PC-side
+`backups/20261116-164406` remains an independent recovery point.
+
+### Does the existing backup match the current console?
+
+It cannot be proven without reading the live NAND, which needs a FEL/RAM boot
+and is not part of this no-write task. The backup's `nandb.img` is the stock
+environment (`bootcmd=run setargs_nand boot_normal`, no `setargs_usb`), and the
+console is user-confirmed to have no ACM-CFW, so it should match. The
+installer's fresh backup is the authoritative check: compare it as in step 3
+above.
+
+### Restore
+
+1. On a FAT32 stick, create a `backup/` folder at the root and copy
+   `backups/20261116-164406/nandb.img` and `nandc.img` into it.
+2. Insert it in the 2P port, connect the data cable, power on, and run the
+   restore tool once approved:
+
+```
+.\acm-restore.bat
+```
+
+   or the same `sunxi-fel` sequence with `data\restore_uRamdisk` at
+   `0x48000000` instead of `install_uRamdisk`.
+3. The restore init writes only `/dev/nandb` and `/dev/nandc` from
+   `<stick>/backup/`, syncs, and reboots. `nandd` is untouched.
+4. Verify: without the stick, the factory menu boots; with the stick, the
+   console no longer boots the USB payload because `nandb` is back to stock.
 
 ## Risks and fallbacks
 
@@ -248,7 +381,8 @@ first, because one writes NAND and one erases a drive.
 
 ## Open items
 
-- Confirm whether ACM-CFW is currently installed; the verified backup is stock.
+- ACM-CFW is confirmed not installed. The one-time install in
+  [One-time ACM-CFW install](#one-time-acm-cfw-install) is pending approval.
 - Run the hardware gate above and record screen, controls, audio, volume, and
   factory-boot results here.
 - Qualify stock clocks separately before treating the 1.344 GHz cap as the

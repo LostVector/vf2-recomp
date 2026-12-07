@@ -146,11 +146,59 @@ game binary, with a reversible `title.dat`/asset overlay.
 - Keep volume/brightness handling in the menu/disptrans path; do not fight the
   menu's audio setup.
 
-## Open questions / current step
+## 7. Findings added after the first write-up
 
-- Confirm exact stock runtime framebuffer mode and what `-o lcd` changes in
-  `astro`.
-- Confirm whether the overlay can shadow `/usr/astro/astro` and `title.dat`
-  without remounting the whole rootfs, and where the stick overlay lives in the
-  current ACM-CFW boot.
-- Finish the five-part report and mail the supervisor.
+- `/etc/fstab` (nandd): `/dev/root / auto ro,noatime`; `LABEL=savedata
+  /usr/games/save`; `LABEL=boot /boot auto ro`; `LABEL=UDISK /mnt/UDISK`.
+  `/usr/astro/savedata` is a symlink to `../games/save`.
+- Stock glibc is 2.29 (`/lib/libc-2.29.so`); the archived VF2 runtime is glibc
+  2.36. The frontend must run through its bundled `ld-linux-armhf.so.3` and
+  take `libMali`/`libasound` from the stock `/usr/lib`/`/lib`.
+- Power during gameplay: `SdlGame::run` (`/usr/astro/astromenu` `0xe7fc`)
+  calls `KeyManager::UpdatePowerOffOnly` at `0xe940` and leaves the run loop.
+  `SdlGame::stop` (`0xd550`) is the only holder of the `/sbin/poweroff`
+  string. So the stock menu powers the console off on the switch; VF2 must not
+  own the switch and must not call poweroff.
+- The stock menu's pause IPC is menu-driven: `astrocmd_send_pause` (`0xccf8`)
+  writes `0x00`; `astrocmd_recv_pause` (`0xcd3c`) polls 10 s and is true on a
+  `0x00` reply; reset/save/load write `0x01`/`0x02|slot<<4`/`0x03|slot<<4`;
+  `astrocmd_exit` (`0xd02c`) is called with mode 1 at `0xe000` and mode 0 at
+  `0xf7e0`. The `astro`-side exit-byte encoding is still undecoded (stripped).
+- Artwork names: `images/game_details_hi_%03d_%d.png` (`_1`..`_3`),
+  `images/new_game_%03d.png`, `images/lang/%d/game_details_low_%03d.png`,
+  `images/lang/%d/game_overview_%03d.png`, `sounds/gamebgm_%03d.wav`
+  (optional). `images/lang` has 0..3. `no_01..no_50.png` are the 50 plates;
+  `no_data_bg.png` is the 51st `no_*.png` match.
+- There is no 15-char line limit: the `>15` branch at `0x1576c` is the normal
+  `std::string` heap path. The parser's string compare at `0x1557e` is against
+  an empty string, so it skips blank lines (the trailing line in `title.dat`).
+- Boot chain (project files, not nandd): `tools/acm/acm-diag-init.sh` mounts
+  `/dev/sda1` at `/boot_root`, falls back to `switch_root /dev/nandd` if
+  absent, otherwise mounts a 256 MiB tmpfs, the `boot/batocera` squashfs as
+  overlay lower, and `switch_root`s. `tools/acm/USB-BOOT.md` documents the
+  nandb bootcmd / nandc uRamdisk. The no-stick factory menu was confirmed on
+  hardware.
+- Option A design now in `tools/acm/LAUNCHER-INTEGRATION.md`: overlay nandd
+  (`ro,noload`) with the existing tmpfs as upper, add dispatcher/title.dat/art,
+  bind stock `astro` aside as `astro.real`, bind the FAT at `/mnt/vf2`, and
+  `switch_root` to `/sbin/init`. Overlay a root-less `/etc/fstab` so stock
+  `mount -a` cannot restack `/dev/root` over `/`.
+
+## Resolved questions
+
+- Stock LCD mode: `common.env`/`change_output.sh` set fb `720x1280` + scaler
+  `480x800`; `WindowInit` uses view `480x800`, real `800x450`, angle 90,
+  scale 0.625. The archived VF2 run used a 480x800 surface at rotate 270.
+- The stock overlay can shadow `/usr/astro/astro` and `title.dat` from the
+  stick: the boot chain already mounts a tmpfs overlay over the stick squashfs,
+  and option A extends the same mechanism to nandd.
+
+## Open questions
+
+- Whether the 3.4 kernel's overlayfs form used by the outer init actually
+  succeeded on this unit (check `/boot/acm-diag.log` for `overlayfs mount
+  rc=0`).
+- Whether the vfat stick is mounted `exec` (needed to run the bundled loader
+  in place).
+- Exact `astro`-side pause/exit byte encoding, if the stock pause overlay is
+  implemented.

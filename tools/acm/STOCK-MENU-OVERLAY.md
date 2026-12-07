@@ -61,20 +61,32 @@ The stock branch:
 3. binds the dispatcher over `/usr/astro/astro` (binding avoids copying the
    75 MB stock emulator into the 256 MB tmpfs) and binds the pristine stock
    binary at `/usr/astro/astro.real`;
-4. generates `title.dat` from the stock file plus `38,50,VF2`;
+4. generates `title.dat` from the stock file (without its trailing blank
+   line) plus `38,50,VF2`;
 5. copies the 20 ID-50 placeholder PNGs into `/usr/astro/images`;
 6. copies the glibc-2.36 runtime into `/usr/astro/vf2`;
 7. writes `/etc/fstab` from the stock file with `/dev/root` kept but marked
    `noauto` (so `mount -a` cannot stack NAND over the overlay), and creates
    `/fastboot` so `checkroot.sh` skips the root fsck;
 8. binds the stick at `/mnt/vf2` for the ROM and logs;
-9. flushes the accumulated log while `/boot` is still the stick mount, then
-   moves `/boot`, `/overlay`, `/nandd`, `/sys`, `/proc`, and `/dev` into the
-   new root;
-10. flushes again after the moves (the flush tries `/newroot/boot`, `/boot`,
-    and the `/mnt/vf2` bind) and execs the static `switchroot` helper with
-    `/newroot /sbin/init`. The first flush guarantees a record of the overlay
-    setup even if a later move or the final flush fails.
+9. creates `/dev/input/by-path/platform-gpio-keys-polled.0-event` if it is
+   missing, because the stock `astromenu` `KeyManager` opens exactly that
+   node for the power switch;
+10. installs two stock-side diagnostic hooks into
+    `/etc/rcS.d/S94vf2diag` and `/etc/rcS.d/S99vf2diag` (overlay upper only);
+11. runs the stock `read-misc status` through the stock glibc loader and logs
+    the answer, so the mode `factory-test` will see is known before the
+    switch;
+12. flushes the accumulated log while `/boot` is still the stick mount, then
+    moves `/boot`, `/overlay`, `/nandd`, `/sys`, `/proc`, and `/dev` into the
+    new root;
+13. flushes again before `/proc` moves (busybox resolves a remount through
+    `/etc/mtab`, which is a symlink to `/proc/mounts`) and once more after the
+    moves with the device named explicitly, then execs the static
+    `switchroot` helper with `/newroot /sbin/init`.
+
+The pre-move flush guarantees a record of the overlay setup even if a later
+move or the final flush fails.
 
 The helper does `MS_MOVE` of `/newroot` over `/`, falls back to `chroot` if the
 kernel refuses the move, and then execs the stock init. busybox `switch_root`
@@ -94,6 +106,8 @@ One FAT32 partition:
 /roms/vf2.zip                      user-supplied ROM (not in git)
 /vf2/stock/astro                   dispatcher (installed over the stock astro)
 /vf2/stock/images/                 ID 50 placeholder art (20 files)
+/vf2/stock/hooks/S94vf2diag        stock-side pre-mode diagnostic
+/vf2/stock/hooks/S99vf2diag        stock-side post-startup diagnostic
 /vf2/runtime/vf2-acm               frontend
 /vf2/runtime/ld-linux-armhf.so.3   glibc 2.36 loader
 /vf2/runtime/lib*.so*              glibc runtime (8 libraries)
@@ -194,19 +208,19 @@ docker exec acm-vf2-armv7 sh /tmp/build-usb-boot.sh \
 The build refuses a kernel config without squashfs-xz, devtmpfs, tmpfs, ext4,
 vfat, loop, overlayfs, the FAT codepages, modules without modversions, the
 sunxi NAND block driver, framebuffer, evdev, or the sunxi audio codec. It also
-checks the 20 art files for exact size and RGBA, checks the init and dispatcher
-with `sh -n` (and `shellcheck` when installed), resolves every frontend
-library, and round-trips the FAT image.
+checks the 20 art files for exact size and RGBA, checks the init, dispatcher,
+and both stock hooks with `sh -n` (and `shellcheck` when installed), resolves
+every frontend library, and round-trips the FAT image.
 
 Final offline build (December 7, 2026):
 
 | Artifact | Size | SHA256 |
 | --- | --- | --- |
-| `boot/batocera` | 3,059,712 | `3bd08f7bb4345b537a6bf676d0827f2a85a813831182988b3f36e495a712f3e2` |
-| `vf2-usb-boot.img` | 67,108,864 | `a55661d9cd2ce4b850edef5ab5d1cff7af565fed4352ba31d22d5cb719df80ad` |
+| `boot/batocera` | 3,063,808 | `93d485439fe6513ada916cf4d58ae71ed18fbefa5509d4cf62c53c188cc5ffda` |
+| `vf2-usb-boot.img` | 67,108,864 | `93cb539ead13f4e302b1d3d82a020a9f89f10c638b94d5fb8a6699b655b7ba20` |
 | `vf2/runtime/vf2-acm` | 5,504,116 | `97cdff23367f72301ee18ec5d6c106fed1879d60a397d62854c156098f7973f8` |
 | `vf2/stock/astro` (dispatcher) | 2,488 | `4b1cc018e69c0ab31addaabddbdab6d23d1a0883cdfd95c93cc26b4d2c9f3e05` |
-| `sbin/init` inside the squashfs | 29,019 | `b37430bfeb6833b27e257f6c1796addc9789df8e8d6342c670c4c3948a017380` |
+| `sbin/init` inside the squashfs | 32,296 | `81ec5cc5d67b027c5b9133fae85de428c34bb77403b08342b67ce387610dee35` |
 
 `mkfs.vfat --invariant` plus `mcopy -m` make both the squashfs and the FAT
 image byte-reproducible; two consecutive builds produced the same two hashes.
@@ -267,6 +281,7 @@ after them, so the first copy is the one to read if the boot later fails:
 [8.2] bind dispatcher at /usr/astro/astro rc=0
 [8.2] generate title.dat rc=0
 [8.2] verify title.dat tail rc=0
+[8.2] verify title.dat blank lines rc=0 lines=38
 [8.2] install ID 50 art rc=0 files=20
 [8.2] generate fstab with /dev/root,noauto rc=0
 [8.2] verify fstab /dev/root noauto rc=0
@@ -275,12 +290,21 @@ after them, so the first copy is the one to read if the boot later fails:
 [8.2] bind stock astro at astro.real rc=0
 [8.2] install runtime /usr/astro/vf2 rc=0
 [8.2] bind stick at /mnt/vf2 rc=0
+[8.2] create gpio-keys by-path link -> event1 rc=0
+[8.2] read-misc status pre-switch rc=0 out=status:  user
+[8.2] pre-switch nand nodes: /dev/nanda /dev/nandb ...
+[8.2] install stock diag hook S94vf2diag rc=0
+[8.2] install stock diag hook S99vf2diag rc=0
+[8.2] flush before mount moves
+[8.2] flush boot log to /boot
 [8.2] move /boot -> /newroot/boot rc=0
 [8.2] move /overlay -> /newroot/overlay rc=0
 [8.2] move /nandd -> /newroot/stock rc=0
+[8.2] flush boot log to /newroot/boot
 [8.2] move /sys -> /newroot/sys rc=0
 [8.2] move /proc -> /newroot/proc rc=0
 [8.2] move /dev -> /newroot/dev rc=0
+[8.2] flush boot log to /newroot/boot
 --- mounts at flush ---
 ...
 --- early capture ---
@@ -304,28 +328,74 @@ After the first VF2 launch the same file gets one line:
 stock menu's log at `/tmp/.game.log`, which is `/var/volatile/.game.log` on
 this root.
 
+## Stock-side diagnostics
+
+The overlay installs two extra rcS hooks into the overlay upper only; the NAND
+root is untouched. The sources are in `tools/acm/usb-boot/stock/hooks/` and
+are copied from the stick at boot.
+
+`S94vf2diag` runs after `S04udev` and before `S99first-startup`, so it records
+exactly the state the stock mode decision sees:
+
+- `/proc/cmdline`
+- `read-misc status`
+- `/dev/nand*` and `/dev/disk/by-label`
+- every input event node and its name, plus `/dev/input/by-path`
+- the gpio-keys poll value
+- `title.dat`, `/usr/astro/astro`, `astro.real`, `/usr/astro/vf2`
+- `/proc/mounts`
+
+It also creates `/dev/input/by-path/platform-gpio-keys-polled.0-event` from
+the `gpio-keys-polled` event node if udev has not. `astromenu`'s `KeyManager`
+opens exactly that node (and falls back to `/dev/input/event4`/`event5`, which
+do not exist) for the power switch.
+
+`S99vf2diag` runs after `S99first-startup`, waits 8 s for `astromenu`, and
+records `ps`, `/tmp/.game.log`, the heartbeat markers, the poll and by-path
+state again, `read-misc status`, `title.dat`, and the `astromenu` file
+descriptors. It then appends the whole diagnostic to `/boot/vf2-boot.log` with
+the same remount/sync/read-only discipline as the bridge init.
+
+The reason this matters: the stock mode decision is
+
+```sh
+mode=`read-misc status | grep -oE 'pcba|assy|user' || echo pcba`
+```
+
+`read-misc` parses `partitions=` from `/proc/cmdline`, opens `/dev/nandf`, and
+prints `status:  <mode>`. If it cannot open the device it prints
+`Can't open /dev/nandf` and `get misc failed`, the `grep` finds nothing, and
+the script falls back to **pcba**. The PCBA factory menu is not the game list
+and does not use the `astromenu` power-switch path. The pre-switch line
+`read-misc status pre-switch rc=0 out=status:  user` in the overlay block rules
+that case out.
+
 ## On-device test
 
 1. Copy `boot/`, `vf2/`, and `roms/` from the build tree to the FAT root, and
    put the ROM at `roms/vf2.zip`. Do not flash the 64 MiB check image over a
    stick that holds other data.
 2. Boot with the stick. Expect the stock `LOADING` screen, then the normal
-   menu. The list has a 38th entry, `VIRTUA FIGHTER 2`, at the end (scroll
-   down). The factory menu is otherwise unchanged.
-3. Power off, move the stick to the PC, and open `vf2-boot.log`. Every
-   stock-overlay step must say `rc=0`; there must be no `FATAL:` line.
-4. Boot again, select entry 38. VF2 must start upright at 480x800 with both
+   game menu (the list with cover art, not the PCBA factory test screen). The
+   list has a 38th entry, `VIRTUA FIGHTER 2`, at the end (scroll down). The
+   factory menu is otherwise unchanged.
+3. Try the power switch once in the menu. It must power off as usual.
+4. Power off, move the stick to the PC, and open `vf2-boot.log`. Every
+   stock-overlay step must say `rc=0`; there must be no `FATAL:` line, and the
+   `==== vf2 stock diag` block must show `status:  user` and `astromenu` in
+   `ps`.
+5. Boot again, select entry 38. VF2 must start upright at 480x800 with both
    button rows, speaker audio, and the usual speed. The menu shows a short
    blank/transition while VF2 initialises.
-5. Hold **F1+F2** for two seconds. VF2 must exit and the menu must return to
+6. Hold **F1+F2** for two seconds. VF2 must exit and the menu must return to
    the list (no reboot, no power-off). A quick tap must not quit.
-6. Launch a stock game (e.g. entry 1), play for a moment, and exit as usual.
+7. Launch a stock game (e.g. entry 1), play for a moment, and exit as usual.
    It must behave exactly as before; the dispatcher is only in the path.
-7. During VF2, flip the power switch off. The stock menu must power the unit
+8. During VF2, flip the power switch off. The stock menu must power the unit
    off cleanly. VF2 must not produce a `poweroff` call of its own.
-8. Remove the stick and boot. The factory menu must come up with no VF2 entry
+9. Remove the stick and boot. The factory menu must come up with no VF2 entry
    and no overlay.
-9. Failure triage:
+10. Failure triage:
    - No `==== vf2 init start` block and no console marker means the nandc
      initramfs never loaded our squashfs; this is stick detection or timing,
      not the overlay.
@@ -334,6 +404,21 @@ this root.
    - The marker is on the stick but there is no `==== vf2 stock overlay boot`
      block: mode selection or the first overlay setup step failed before the
      first flush.
+   - `read-misc status pre-switch` does not say `status:  user`: the stock
+     `factory-test` will fall back to the PCBA menu. Send that line with the
+     `pre-switch nand nodes` line; the cause is the misc device or its status,
+     not the menu overlay.
+   - The overlay block is complete and the stock diag block is present, but
+     `ps` shows `factory-test` instead of `astromenu`: same PCBA fallback;
+     `S94vf2diag`'s `read-misc status` plus `/dev/nand*` explains it.
+   - `ps` shows `astromenu` but the list has no entry 38: compare
+     `title.dat` in the stock diag block with the overlay block. If it has
+     `38,50,VF2`, the entry is being parsed but not shown; the `astromenu`
+     fd list and `/tmp/.game.log` are the next evidence.
+   - `ps` shows `astromenu`, the entry is missing, and
+     `/dev/input/by-path` lacks the gpio link: that is the power-switch
+     failure even though the list works. `S94vf2diag` creates the link; check
+     its `by-path: created link` line.
    - A `FATAL:` line names the failed step; the console then boots the
      unmodified stock root.
    - A log that stops after the pre-move flush means a mount move,
@@ -354,10 +439,11 @@ The switch is not a kernel power button. The stock path is:
    `/dev/input/by-path/platform-gpio-keys-polled.0-event` and calls
    `/sbin/poweroff` when the switch is released.
 
-Our overlay runs the stock `/sbin/init` and does not touch `/etc/inittab`,
-`/etc/rcS.d`, `/etc/init.d`, `gameapp`, or `first-startup`. The nandc
-fallback also runs the stock init. The overlay therefore does not skip the
-power path.
+Our overlay runs the stock `/sbin/init` unchanged. It does not modify
+`/etc/inittab`, `/etc/init.d`, `gameapp`, or `first-startup`; it only adds the
+two `S94vf2diag`/`S99vf2diag` hooks to `/etc/rcS.d` in the overlay upper, and
+those hooks do not touch the power path. It also creates the gpio by-path
+node early if udev has not. The nandc fallback also runs the stock init.
 
 If the console is in the **factory-test** menu (`read-misc status` is not
 `user`), `first-startup` starts `factory-test` and deliberately does not run

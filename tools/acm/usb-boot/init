@@ -154,12 +154,25 @@ stock_mode() {
     # the pre-stock display capture, then back to read-only. Try the moved
     # mount first, then the original /boot and the /mnt/vf2 bind, so a failure
     # after the mount moves cannot lose a log that was not already written.
+    # The device is named explicitly because busybox otherwise resolves a
+    # remount through /etc/mtab -> /proc/mounts, which is gone once /proc has
+    # moved out of this root.
+    fb_remount() {
+        fb_mode=$1
+        fb_target=$2
+        for fb_dev in /dev/sda1 /newroot/dev/sda1; do
+            $BB mount -o remount,"$fb_mode" "$fb_dev" "$fb_target" 2>/dev/null \
+                && return 0
+        done
+        $BB mount -o remount,"$fb_mode" "$fb_target" 2>/dev/null
+    }
+
     flush_log() {
         for fb_bm in "$boot_mnt" /newroot/boot /boot /newroot/mnt/vf2; do
             [ -n "$fb_bm" ] || continue
             [ -d "$fb_bm" ] || continue
             log "flush boot log to $fb_bm"
-            if $BB mount -o remount,rw "$fb_bm" 2>/dev/null; then
+            if fb_remount rw "$fb_bm"; then
                 {
                     echo "==== vf2 stock overlay boot uptime=$(uptime_s) ===="
                     $BB cat "$lines" 2>/dev/null
@@ -170,7 +183,7 @@ stock_mode() {
                 } >>"$fb_bm/vf2-boot.log" 2>/dev/null
                 flush_rc=$?
                 $BB sync
-                $BB mount -o remount,ro "$fb_bm" 2>/dev/null
+                fb_remount ro "$fb_bm"
                 echo "vf2: boot log flush via $fb_bm rc=$flush_rc"
                 return 0
             fi
@@ -270,8 +283,10 @@ stock_mode() {
     [ -x /newroot/usr/astro/astro ] || fail "/usr/astro/astro is not executable"
 
     # Title list: stock file at boot plus the VF2 line. No copy is shipped.
+    # The stock file ends with an empty line; drop empty lines so the new
+    # entry is a normal record with no blank line before it.
     {
-        $BB cat /nandd/usr/astro/datas/title.dat
+        $BB grep -v '^[[:space:]]*$' /nandd/usr/astro/datas/title.dat
         echo "38,50,VF2"
     } >/newroot/usr/astro/datas/title.dat
     rc=$?
@@ -282,6 +297,11 @@ stock_mode() {
     rc=$?
     log "verify title.dat tail rc=$rc"
     [ $rc -eq 0 ] || fail "title.dat tail is not 38,50,VF2"
+    if $BB grep -q '^[[:space:]]*$' /newroot/usr/astro/datas/title.dat; then
+        log "verify title.dat blank lines rc=1"
+        fail "title.dat still has blank lines"
+    fi
+    log "verify title.dat blank lines rc=0 lines=$($BB wc -l </newroot/usr/astro/datas/title.dat 2>/dev/null)"
 
     # ID 50 placeholder art, copied into the overlay upper only.
     art_count=0
@@ -352,6 +372,51 @@ stock_mode() {
     log "bind stick at /mnt/vf2 rc=$rc"
     [ $rc -eq 0 ] || fail "stick bind failed rc=$rc"
 
+    # astromenu's KeyManager opens this by-path node for the power switch and
+    # falls back to /dev/input/event4/event5, which do not exist here. udev
+    # normally creates it from the path_id rule; create the same link now so
+    # the stock power path works even if udev is late or does not run.
+    for e in /sys/class/input/event*; do
+        [ -d "$e" ] || continue
+        if [ "$($BB cat "$e/device/name" 2>/dev/null)" = "gpio-keys-polled" ]; then
+            ev=$($BB basename "$e")
+            $BB mkdir -p /dev/input/by-path 2>/dev/null
+            $BB ln -sf "../../$ev" \
+                /dev/input/by-path/platform-gpio-keys-polled.0-event 2>/dev/null
+            log "create gpio-keys by-path link -> $ev rc=$?"
+            break
+        fi
+    done
+
+    # Record what the stock mode decision will see, before switching. The
+    # stock read-misc binary is run with the stock glibc loader; it reads
+    # /proc/cmdline and /dev/nandf from this root, so this is the same answer
+    # factory-test gets after the switch.
+    rm_bin=/newroot/usr/bin/read-misc
+    rm_ld=/newroot/lib/ld-linux-armhf.so.3
+    if [ -x "$rm_bin" ] && [ -x "$rm_ld" ]; then
+        rm_out=$("$rm_ld" --library-path /newroot/lib:/newroot/usr/lib \
+                 "$rm_bin" status 2>&1)
+        rm_rc=$?
+        log "read-misc status pre-switch rc=$rm_rc out=$($BB echo "$rm_out" | $BB tr '\n' ' ')"
+    else
+        log "read-misc status pre-switch skipped (binary or loader missing)"
+    fi
+    log "pre-switch nand nodes: $($BB ls /dev/nand* 2>/dev/null | $BB tr '\n' ' ')"
+
+    # Stock-side diagnostic hooks. They live only in the overlay upper, so the
+    # NAND lower is untouched; they run from the stock rcS after udev and
+    # after first-startup and append their findings to the stick.
+    for h in S94vf2diag S99vf2diag; do
+        src=/boot/vf2/stock/hooks/$h
+        if [ -f "$src" ]; then
+            $BB cp -f "$src" "/newroot/etc/rcS.d/$h"
+            rc=$?
+            $BB chmod 0755 "/newroot/etc/rcS.d/$h" 2>/dev/null
+            log "install stock diag hook $h rc=$rc"
+        fi
+    done
+
     # Flush while /boot is still the stick mount. This guarantees a record of
     # the overlay setup even if a later mount move or the final flush fails.
     log "flush before mount moves"
@@ -374,6 +439,10 @@ stock_mode() {
     log "move /nandd -> /newroot/stock rc=$rc"
     [ $rc -eq 0 ] || fail "move /nandd failed rc=$rc"
 
+    # Flush here, while /proc is still mounted in this root: busybox mount
+    # resolves a remount target through /etc/mtab -> /proc/mounts.
+    flush_log
+
     # /proc and /sys can be mounted again by the stock inittab. /dev is
     # different: the stock root has no static device nodes, so /dev/console
     # and /dev/null must be present before the stock init starts.
@@ -386,6 +455,8 @@ stock_mode() {
     log "move /dev -> /newroot/dev rc=$rc"
     [ $rc -eq 0 ] || fail "move /dev failed rc=$rc"
 
+    # Best-effort final flush after /proc has moved: pass the device
+    # explicitly so busybox does not need /proc/mounts.
     flush_log
 
     [ -f /newroot/sbin/init ] || fail "stock /sbin/init missing"

@@ -67,7 +67,8 @@ done
 for d in "$runtime" "$stocklibs" "$src"; do
     [ -d "$d" ] || { echo "not a directory: $d" >&2; exit 2; }
 done
-for f in init run-vf2.sh env.sh asound.conf evlog.c switchroot.c stock/astro; do
+for f in init run-vf2.sh env.sh asound.conf evlog.c switchroot.c stock/astro \
+         stock/hooks/S94vf2diag stock/hooks/S99vf2diag; do
     [ -f "$src/$f" ] || { echo "missing $src/$f" >&2; exit 2; }
 done
 for d in "$src/stock/images"; do
@@ -191,8 +192,11 @@ echo "== checking init and launcher syntax"
 unsquashfs -cat "$sq" sbin/init | sh -n
 unsquashfs -cat "$sq" opt/vf2/run-vf2.sh | sh -n
 sh -n "$src/stock/astro"
+sh -n "$src/stock/hooks/S94vf2diag"
+sh -n "$src/stock/hooks/S99vf2diag"
 if command -v shellcheck >/dev/null; then
-    shellcheck -s sh -S error "$src/init" "$src/stock/astro" "$src/run-vf2.sh"
+    shellcheck -s sh -S error "$src/init" "$src/stock/astro" "$src/run-vf2.sh" \
+        "$src/stock/hooks/S94vf2diag" "$src/stock/hooks/S99vf2diag"
 fi
 
 echo "== checking binary checksum"
@@ -270,6 +274,7 @@ cp "$sq" "$tree/boot/batocera"
 # bridge init; the runtime is copied into the overlay's tmpfs upper at boot.
 cp "$src/stock/astro" "$tree/vf2/stock/astro"
 cp -R "$src/stock/images" "$tree/vf2/stock/images"
+cp -R "$src/stock/hooks" "$tree/vf2/stock/hooks"
 cp "$binary" "$tree/vf2/runtime/vf2-acm"
 for lib in "$runtime"/*; do
     [ -f "$lib" ] || continue

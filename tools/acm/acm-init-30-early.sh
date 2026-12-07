@@ -4,21 +4,22 @@
 #
 # Differences from the installed 30-attempt init:
 #   - polls /dev/sda1 once a second for at most 30 seconds, as before;
-#   - after the USB bus has settled (USB_SETTLE_SECS, default 10 s) it boots
-#     the internal NAND root immediately if no interface with
-#     bInterfaceClass 08 (mass storage) is present;
+#   - once /proc/uptime reaches USB_FALLBACK_UPTIME (5 s) it boots the internal
+#     NAND root immediately if no interface with bInterfaceClass 08 (mass
+#     storage) exists;
 #   - everything else is byte-for-byte the installed init.
 #
-# USB_SETTLE_SECS is deliberately left as a parameter until the USB timeline
-# from the next stick boot confirms how long the bus takes to enumerate.
+# Evidence from the December 7, 2026 NAND boot, with kernel timestamps:
+#   2.28 s  internal 4-port hub 1-1 (14cd:8601) appears
+#   2.54 s  stick 1-1.2 (05dc:a731) appears, interface 1-1.2:1.0 class 08
+#   5.13 s  usb-storage binds (scsi0)
+#   6.14 s  /dev/sda1 is ready
+#   No other USB devices exist; the cabinet controls are not USB.
+# So a stick always shows its class-08 interface well before 5 s. If 5 s pass
+# with no such interface, there is no stick; if one exists, keep waiting for
+# sda1 up to the 30-attempt limit.
 
-case "${USB_SETTLE_SECS:-}" in
-    ''|*[!0-9]*) USB_SETTLE_SECS=10 ;;
-esac
-
-usb_bus_ready() {
-    [ -e /sys/bus/usb/devices/usb1 ] || [ -e /sys/bus/usb/devices/usb2 ]
-}
+USB_FALLBACK_UPTIME=5
 
 usb_mass_storage() {
     for f in /sys/bus/usb/devices/*/bInterfaceClass; do
@@ -26,6 +27,12 @@ usb_mass_storage() {
         [ "$(cat "$f")" = "08" ] && return 0
     done
     return 1
+}
+
+uptime_seconds() {
+    up=0
+    read up _ 2>/dev/null </proc/uptime
+    echo "${up%%.*}"
 }
 
 boot_internal() {
@@ -54,9 +61,9 @@ do_root() {
         if ! do_mount "/dev/sda1"
         then
             echo "Waiting for the root device"
-            if [ "$i" -ge "$USB_SETTLE_SECS" ] && usb_bus_ready && ! usb_mass_storage
+            if [ "$(uptime_seconds)" -ge "$USB_FALLBACK_UPTIME" ] && ! usb_mass_storage
             then
-                echo "USB bus settled with no mass-storage interface after $i s"
+                echo "No mass-storage interface by uptime ${USB_FALLBACK_UPTIME}s, booting internal"
                 boot_internal
             fi
             sleep 1

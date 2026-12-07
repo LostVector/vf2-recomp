@@ -2,7 +2,8 @@
 #
 # Diagnostic hook installed by the VF2 stick overlay into the overlay upper
 # only. It runs from the stock rcS after udev and before S99first-startup, so
-# it records exactly the state the stock mode decision will see.
+# it records exactly the state the stock mode decision and button-detection
+# will see.
 #
 # Nothing here writes NAND: it only appends to /tmp (a tmpfs) and, later, to
 # the FAT stick in S99vf2diag.
@@ -22,33 +23,61 @@ LOG=/tmp/vf2-diag.log
     echo "--- input nodes ---"
     ls -l /dev/input 2>&1
     ls -l /dev/input/by-path 2>&1
-    echo "--- input names ---"
+    echo "--- input names / ids ---"
     for e in /sys/class/input/event*; do
         [ -d "$e" ] || continue
-        echo "$(basename "$e") name=$(cat "$e/device/name" 2>/dev/null)"
+        echo "$(basename "$e") name=$(cat "$e/device/name" 2>/dev/null) vendor=$(cat "$e/device/id/vendor" 2>/dev/null) product=$(cat "$e/device/id/product" 2>/dev/null)"
     done
+    echo "--- button-detection.ini devices (missing ones make button-detection return 1, i.e. the factory UI) ---"
+    if [ -f /usr/local/conf/button-detection.ini ]; then
+        grep '^dev=' /usr/local/conf/button-detection.ini 2>&1 | while read -r line; do
+            d=${line#dev=}
+            if [ -e "$d" ]; then
+                echo "$d present -> $(readlink "$d" 2>/dev/null)"
+            else
+                echo "$d MISSING"
+            fi
+        done
+    else
+        echo "button-detection.ini missing"
+    fi
     echo "--- gpio poll ---"
     cat /sys/devices/platform/gpio-keys-polled.0/input/input*/poll 2>&1
+    echo "--- rcS/rc5 run order ---"
+    ls -l /etc/rcS.d 2>&1
+    ls -l /etc/rc5.d 2>&1
     echo "--- title.dat ---"
     wc -l /usr/astro/datas/title.dat 2>&1
     tail -4 /usr/astro/datas/title.dat 2>&1
     echo "--- astro entries ---"
     ls -l /usr/astro/astro /usr/astro/astro.real /usr/astro/vf2 2>&1
+    echo "--- fallback marker ---"
+    cat /overlay/FALLBACK 2>&1
     echo "--- mounts ---"
     cat /proc/mounts 2>&1
 } >>"$LOG" 2>&1
 
-# astromenu opens this exact node for the power switch. If udev has not
-# created it, create it from the gpio-keys-polled event so the stock power
-# path works. The name matches what udev's path_id rule would use.
-if [ ! -e /dev/input/by-path/platform-gpio-keys-polled.0-event ]; then
+# button-detection.ini and astromenu's KeyManager both open the gpio-keys
+# by-path node for the power switch. udev normally creates it; if it is
+# missing, create it from the gpio-keys-polled event so the power path works.
+# The link lives in /dev/input/by-path, so the relative target is ../eventN.
+LINK=/dev/input/by-path/platform-gpio-keys-polled.0-event
+if [ -e "$LINK" ]; then
+    echo "by-path: $LINK already resolves to $(readlink "$LINK" 2>/dev/null)" >>"$LOG" 2>&1
+else
     mkdir -p /dev/input/by-path
     for e in /sys/class/input/event*; do
         [ -d "$e" ] || continue
         if [ "$(cat "$e/device/name" 2>/dev/null)" = "gpio-keys-polled" ]; then
-            ln -sf "../../$(basename "$e")" \
-                /dev/input/by-path/platform-gpio-keys-polled.0-event
-            echo "by-path: created link to $(basename "$e")" >>"$LOG" 2>&1
+            ev=$(basename "$e")
+            rm -f "$LINK"
+            ln -sf "../$ev" "$LINK"
+            echo "by-path: created $LINK -> ../$ev rc=$?" >>"$LOG" 2>&1
+            if [ -e "$LINK" ]; then
+                echo "by-path: link resolves" >>"$LOG" 2>&1
+            else
+                echo "by-path: link does NOT resolve" >>"$LOG" 2>&1
+            fi
             break
         fi
     done

@@ -3,15 +3,28 @@
 #
 # The ACM-CFW initramfs has already mounted the USB stick's first FAT
 # partition read-only at /boot and moved /proc /sys /dev into this root.
-# This script loads the console's own Mali module, then runs the known-good
-# frontend against the ROM supplied on the stick.
+# This script loads the console's own Mali module, switches the panel to the
+# LCD mode the stock firmware uses, then runs the known-good frontend against
+# the ROM supplied on the stick.
+#
+# Evidence is appended to /boot/vf2-boot.log in small bursts (the FAT partition
+# is remounted read-write for each burst and returned to read-only) so that a
+# hard power-off still leaves the display state, the USB timeline and the first
+# frontend lines behind.
 
 BB=/bin/busybox
 home=/opt/vf2
 log=/run/vf2.log
+early=/run/early.log
+seen=/run/log.lines
 
 export PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export HOME=/tmp
+
+uptime_s() {
+    read up _ 2>/dev/null </proc/uptime
+    echo "${up:-?}"
+}
 
 mkdir -p /tmp /run /var/log /stock /boot /overlay /proc /sys /dev "$home" 2>/dev/null
 # Keep scratch space writable even when overlayfs is unavailable and the
@@ -24,26 +37,34 @@ $BB mount -t sysfs sysfs /sys 2>/dev/null
 $BB mount -t devtmpfs devtmpfs /dev 2>/dev/null
 
 exec >/dev/console 2>&1
-echo "==== VF2 USB boot ===="
+echo "==== VF2 USB boot uptime $(uptime_s) ===="
 $BB date 2>/dev/null
 
-# Persist a one-line marker so a failed run can be told apart from a failure
-# before this init was reached. The stick is read-only during normal boot.
-mark() {
+# Append stdin to the stick's boot log. The stick is read-only during normal
+# boot, so each burst remounts it read-write, syncs and restores read-only.
+bootlog_append() {
     if $BB mount -o remount,rw /boot 2>/dev/null; then
-        echo "$1" >>/boot/vf2-boot.log 2>/dev/null
+        $BB cat >>/boot/vf2-boot.log 2>/dev/null
+        $BB sync
         $BB mount -o remount,ro /boot 2>/dev/null
     fi
 }
-mark "init reached $($BB date 2>/dev/null)"
+
+mark() {
+    echo "[$(uptime_s)] $*" | bootlog_append
+}
+
+mark "init reached date=$($BB date -u 2>/dev/null)"
 
 # Use the console's own proprietary Mali and ALSA libraries and its matching
 # kernel module instead of redistributing them.
 $BB mount -t ext4 -o ro,noload /dev/nandd /stock 2>/dev/null
 if [ -d /stock/lib ]; then
     echo "stock: /dev/nandd mounted read-only at /stock"
+    mark "stock mounted"
 else
     echo "stock: WARNING /dev/nandd did not mount; libMali/libasound will be missing"
+    mark "stock mount FAILED"
 fi
 
 if [ -d /sys/module/mali ]; then
@@ -56,8 +77,10 @@ else
     done
     if [ -n "$mod" ] && $BB insmod "$mod"; then
         echo "mali: loaded $mod"
+        mark "mali loaded"
     else
         echo "mali: ERROR could not load ${mod:-mali.ko (not found)}"
+        mark "mali load FAILED"
     fi
 fi
 
@@ -70,6 +93,93 @@ done
 echo "cpu: $($BB cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null) kHz"
 
 echo "devices: $($BB ls /dev/fb* /dev/input/event* 2>/dev/null | $BB tr '\n' ' ')"
+
+# Log what the display pipeline looks like before and after our switch. The
+# stock firmware's LCD sequence (change_output.sh 0 and astro-shutdown) uses
+# lcd_para=0, reload_lcd_panel_func=1, lcd 0->1, then a 480x800 framebuffer.
+capture_display() {
+    phase=$1
+    echo "==== display capture: $phase uptime=$(uptime_s)" >>"$early"
+    echo "--- /proc/uptime: $($BB cat /proc/uptime 2>/dev/null)" >>"$early"
+    for f in /sys/class/graphics/fb0/virtual_size \
+             /sys/class/graphics/fb0/stride \
+             /sys/class/graphics/fb0/bits_per_pixel \
+             /sys/class/graphics/fb0/mode \
+             /sys/class/graphics/fb0/modes; do
+        [ -e "$f" ] && echo "$f: $($BB cat "$f" 2>/dev/null)" >>"$early"
+    done
+    echo "--- /sys/class/disp/disp/attr" >>"$early"
+    $BB ls /sys/class/disp/disp/attr 2>/dev/null | $BB tr '\n' ' ' >>"$early"
+    echo >>"$early"
+    for f in /sys/class/disp/disp/attr/*; do
+        [ -f "$f" ] || continue
+        echo "$f = $($BB cat "$f" 2>/dev/null)" >>"$early"
+    done
+    echo "--- /sys/class/lcd" >>"$early"
+    $BB ls /sys/class/lcd 2>/dev/null | $BB tr '\n' ' ' >>"$early"
+    echo >>"$early"
+}
+
+capture_devices() {
+    echo "==== device capture uptime=$(uptime_s)" >>"$early"
+    echo "--- input devices" >>"$early"
+    for e in /sys/class/input/event*; do
+        [ -d "$e" ] || continue
+        echo "$($BB basename "$e") name=$($BB cat "$e/device/name" 2>/dev/null) key=$($BB cat "$e/device/capabilities/key" 2>/dev/null)" >>"$early"
+    done
+    echo "--- usb devices" >>"$early"
+    for d in /sys/bus/usb/devices/*; do
+        [ -e "$d/idVendor" ] || continue
+        echo "$($BB basename "$d") id=$($BB cat "$d/idVendor" 2>/dev/null):$($BB cat "$d/idProduct" 2>/dev/null) class=$($BB cat "$d/bDeviceClass" 2>/dev/null)" >>"$early"
+    done
+    for i in /sys/bus/usb/devices/*:*; do
+        [ -e "$i/bInterfaceClass" ] || continue
+        echo "  interface $($BB basename "$i") class=$($BB cat "$i/bInterfaceClass" 2>/dev/null)" >>"$early"
+    done
+    echo "--- dmesg display" >>"$early"
+    $BB dmesg 2>/dev/null | $BB grep -iE 'disp|lcd|fb|hdmi' | $BB tail -n 40 >>"$early"
+    echo "--- dmesg usb" >>"$early"
+    $BB dmesg 2>/dev/null | $BB grep -iE 'usb|hub|storage|scsi|sd[a-z]|sda' | $BB tail -n 80 >>"$early"
+}
+
+capture_display before
+capture_devices
+$BB cat "$early" | bootlog_append
+: >"$early"
+
+# Switch the panel to LCD the way the stock firmware does. The NAND u-boot
+# leaves the display in its HDMI-style default, so the raw framebuffer does
+# not match the 480x800 panel and VF2 renders cropped and offset. disptrans
+# itself uses fb_set(480,800) plus hdmi_lcd_switch(0); this is the same path
+# through the stock CLI, whose libraries come from /stock.
+run_stock() {
+    /stock/lib/ld-linux-armhf.so.3 --library-path /stock/lib:/stock/usr/lib "$@"
+}
+
+lcd_mode() {
+    echo "display: switching panel to LCD 480x800"
+    echo 0 >/sys/class/disp/disp/attr/lcd_para 2>/dev/null \
+        || echo "display: lcd_para write failed"
+    echo 1 >/sys/class/lcd/reload_lcd_panel_func 2>/dev/null \
+        || echo "display: reload_lcd_panel_func write failed"
+    echo 0 >/sys/class/disp/disp/attr/lcd 2>/dev/null
+    echo 1 >/sys/class/disp/disp/attr/lcd 2>/dev/null
+    $BB sleep 1
+    if [ -x /stock/usr/bin/disptrans-cli ]; then
+        run_stock /stock/usr/bin/disptrans-cli -mfb -w480 -h800 \
+            || echo "display: disptrans-cli -mfb failed"
+        run_stock /stock/usr/bin/disptrans-cli -mscale -w480 -h800 \
+            || echo "display: disptrans-cli -mscale failed"
+    else
+        echo "display: /stock/usr/bin/disptrans-cli missing"
+    fi
+}
+
+lcd_mode
+mark "display lcd 480x800 applied"
+capture_display after
+$BB cat "$early" | bootlog_append
+: >"$early"
 
 # The user's ROM lives on the FAT partition, which is mounted here at /boot.
 rom=
@@ -85,19 +195,114 @@ if [ -z "$rom" ]; then
 fi
 echo "rom: $rom"
 
+# The power switch is the AXP22 supply key (and possibly a gpio-keys entry).
+# The frontend maps KEY_POWER, but if the evdev node appears late or the switch
+# only produces a release event the frontend can miss it, so watch every event
+# device whose key bitmap advertises KEY_POWER (116) from init as well. Any
+# EV_KEY/KEY_POWER event after a short grace period powers off.
+has_power_key() {
+    cap=$($BB cat "$1/device/capabilities/key" 2>/dev/null)
+    [ -n "$cap" ] || return 1
+    n=0
+    for w in $cap; do
+        if [ "$n" -eq 3 ] && [ $((0x$w & 0x100000)) -ne 0 ]; then
+            return 0
+        fi
+        n=$((n + 1))
+    done
+    return 1
+}
+
+watch_power_dev() {
+    dev=$1
+    echo "power: watching $dev"
+    # Let the frontend settle; the switch is not expected during boot.
+    $BB sleep 8
+    exec 3<"$dev"
+    while :; do
+        ev=$($BB dd bs=16 count=1 <&3 2>/dev/null | $BB od -An -tu2 2>/dev/null)
+        if [ -z "$ev" ]; then
+            $BB sleep 1
+            continue
+        fi
+        set -- $ev
+        if [ "$5" = "1" ] && [ "$6" = "116" ]; then
+            echo "power: KEY_POWER event (value ${7:-?}) on $dev; powering off"
+            echo "[$(uptime_s)] power KEY_POWER event value ${7:-?}" | bootlog_append
+            $BB sync
+            $BB poweroff -f
+        fi
+    done
+}
+
+watch_power() {
+    i=0
+    found=
+    while [ $i -lt 30 ]; do
+        for e in /sys/class/input/event*; do
+            [ -d "$e" ] || continue
+            name=$($BB cat "$e/device/name" 2>/dev/null)
+            if [ "$name" = "axp22-supplyer" ] || has_power_key "$e"; then
+                dev=/dev/input/$($BB basename "$e")
+                case " $found " in
+                    *" $dev "*) ;;
+                    *) found="$found $dev"; watch_power_dev "$dev" & ;;
+                esac
+            fi
+        done
+        [ -n "$found" ] && return 0
+        $BB sleep 1
+        i=$((i + 1))
+    done
+    echo "power: no event device advertising KEY_POWER found"
+    return 1
+}
+
+watch_power &
+
+# Copy any new frontend lines to the stick. The first ~30 lines (including the
+# EGL surface size) go out at the 10-second mark, then every minute.
+sync_run_log() {
+    [ -f "$log" ] || return 0
+    lines=$($BB wc -l <"$log" 2>/dev/null)
+    [ -n "$lines" ] || return 0
+    done_lines=$($BB cat "$seen" 2>/dev/null)
+    done_lines=${done_lines:-0}
+    if [ "$lines" -gt "$done_lines" ]; then
+        {
+            echo "==== frontend log uptime=$(uptime_s) lines $((done_lines + 1))-$lines"
+            $BB tail -n +$((done_lines + 1)) "$log"
+        } | bootlog_append
+        echo "$lines" >"$seen"
+    fi
+}
+
+(
+    i=0
+    while [ $i -lt 240 ]; do
+        $BB sleep 5
+        i=$((i + 1))
+        if [ $i -le 3 ] || [ $((i % 12)) -eq 0 ]; then
+            sync_run_log
+        fi
+    done
+) &
+
 echo "launch: starting frontend"
 ROM="$rom" "$home/run-vf2.sh" >"$log" 2>&1
 status=$?
 echo "launch: frontend exited with status $status"
 $BB cat "$log" 2>/dev/null
+sync_run_log
+mark "frontend exited status $status"
 $BB sync
 
-if $BB mount -o remount,rw /boot 2>/dev/null; then
-    $BB cat "$log" >>/boot/vf2-boot.log 2>/dev/null
-    if [ -f /run/vf2-capture.png ]; then
+if [ -f /run/vf2-capture.png ]; then
+    if $BB mount -o remount,rw /boot 2>/dev/null; then
         $BB cp /run/vf2-capture.png /boot/vf2-capture.png 2>/dev/null
+        $BB sync
+        $BB mount -o remount,ro /boot 2>/dev/null
     fi
-    $BB mount -o remount,ro /boot 2>/dev/null
 fi
 
 echo "launch: powering off"

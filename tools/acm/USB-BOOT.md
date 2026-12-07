@@ -182,7 +182,7 @@ Artifacts (outside git, on the setup PC):
 
 ```
 <tools>/usb-boot/boot/batocera
-  sha256 8b245fe9df84516e1cfa4d8c487c721205f38f9f1beec1b571d39fc3b874e1c2
+  sha256 cfba630e9149ba3238f319c8d19a3cba31ec253b2d034ff03005ef66f057fa0b
   size 2,551,808
   compressor xz, 128 KiB blocks
 <tools>/usb-boot/vf2-usb-boot.img
@@ -793,14 +793,94 @@ stick afterward still reaches the factory menu, after up to 30 s of retries.
 To roll back, restore `nandb` and `nandc` from `backups/20261116-164406` with
 the package restore tool.
 
+## NAND boot result and display fix (December 7, 2026)
+
+The supervisor booted the stick on the console's own NAND u-boot. VF2 ran, but
+the picture was shrunk and left-aligned, with only about the bottom fifth of
+the frame visible, and the power switch did not exit VF2. The stick's
+`vf2-boot.log` held only `init reached ... 00:01:55`; the frontend log lived on
+tmpfs and was lost when the cable was pulled.
+
+Cause: the production NAND u-boot leaves the display in its HDMI-style default
+(the stock `disp_init.screen0_output_type=3`, which `patch-memboot.py` changes
+to 1 for the RAM u-boot). The stock rootfs repairs this at boot:
+`change_output.sh 0` writes `lcd_para=0`, pulses `reload_lcd_panel_func` and
+`lcd` 0->1, then sets the framebuffer. The stock `disptrans` daemon does the
+same from `fb_set(480,800)` and `hdmi_lcd_switch(0)`, and
+`/usr/bin/astro-shutdown` sets 480x800 whenever `lcd_para=0`. Our payload
+skipped all of it, so EGL opened against the u-boot default surface and VF2 was
+cropped.
+
+Payload change (in `tools/acm/usb-boot/init`, installed as `sbin/init`):
+`lcd_mode()` runs the stock sequence before the frontend:
+
+```
+echo 0 > /sys/class/disp/disp/attr/lcd_para
+echo 1 > /sys/class/lcd/reload_lcd_panel_func
+echo 0 > /sys/class/disp/disp/attr/lcd
+echo 1 > /sys/class/disp/disp/attr/lcd
+/stock/lib/ld-linux-armhf.so.3 --library-path /stock/lib:/stock/usr/lib \
+    /stock/usr/bin/disptrans-cli -mfb -w480 -h800
+/stock/lib/ld-linux-armhf.so.3 --library-path /stock/lib:/stock/usr/lib \
+    /stock/usr/bin/disptrans-cli -mscale -w480 -h800
+```
+
+The CLI and its libraries are not redistributed; they come from the read-only
+`/stock` mount. The ACM-CFW kernel has `CONFIG_FB_SUNXI=y` and
+`CONFIG_LCD_SUNXI=y`, so the sysfs nodes exist without loading modules.
+
+Also added to the same init:
+
+- early capture to `vf2-boot.log` before launch: `/proc/uptime`, fb0
+  `virtual_size`/`stride`/`mode`/`modes`/`bits_per_pixel`, the disp attrs,
+  input device names and key capabilities, USB devices and interface classes,
+  and `dmesg` display/USB lines; a second capture after the LCD switch;
+- frontend-log sync to the stick at 5/10/15 s (the first ~30 lines include the
+  `EGL surface` line) and then every 60 s;
+- uptime on every boot-log marker, to tell a real 115 s init delay from a clock
+  artifact;
+- a power watcher: the init opens the `axp22-supplyer` event device and powers
+  off on any `EV_KEY`/`KEY_POWER` (116) event after an 8 s grace period, so a
+  release-only switch event cannot be missed.
+
+Offline verification: `sh -n` and `shellcheck -s sh -S error` pass; every build
+check passes; the stock `disptrans-cli` resolves all six libraries under the
+stock loader, and `-mfb`/`-mscale` parse and reach the framebuffer/disp calls.
+New payload SHA256
+`cfba630e9149ba3238f319c8d19a3cba31ec253b2d034ff03005ef66f057fa0b`
+(2,551,808 bytes). The stick still carries `8b245fe9...` until the supervisor
+copies the new `boot/batocera`.
+
+## Early-exit nandc init (built, not installed)
+
+`tools/acm/acm-init-30-early.sh` is a variant of the installed 30-attempt
+init. It still polls `/dev/sda1` once a second for up to 30 s, but after the USB
+bus has settled (`USB_SETTLE_SECS`, default 10 s) it boots `/dev/nandd`
+immediately if no interface with `bInterfaceClass 08` (mass storage) exists.
+The `sleep 1`, the 30-attempt fallback and the rest of the file are
+byte-for-byte the installed init; the `if [[ $i -eq 30 ]];` marker is kept, so
+`build-acm-nandc.py` still accepts it.
+
+Built offline into `<tools>/usb-boot/nandc-early/`:
+
+- `nandc.img` sha256
+  `ffd2533897047b65feb99d765c4fbc4c9be10ee1eba7de7e4da1c764e3d735b5`
+  (base installed nandc `5cab8e02...`; `UIMAGE` unchanged; new init
+  `4496b260...`).
+- `install_nandc_uRamdisk` sha256
+  `13c082374f436630e7f3f7a38d32484708f6386b6531bf0751080b3ba7370a15`
+  (writes only nandc; no `data/nandb.img`).
+
+Not installed. `USB_SETTLE_SECS` stays a parameter until the USB timeline from
+the next stick boot shows how long enumeration takes.
+
 ## Risks and fallbacks
 
-- **Display path.** The diagnostic run rendered VF2 on the LCD through the
-  LCD-patched u-boot and the frontend's `--rotate 270` path; the screen, input
-  events, and volume chord all worked. The production NAND boot uses the
-  console's own u-boot rather than the patched RAM copy, so if the screen stays
-  black while the frontend runs, the next step is to run
-  `/stock/usr/bin/disptrans` or reproduce its LCD-enable ioctls.
+- **Display path.** Fixed as described above by switching the panel to LCD
+  480x800 before the frontend starts. If the screen is still wrong, the new
+  boot log records the pre/post framebuffer size, the disp attributes and the
+  `EGL surface` line, which will show whether the switch or the frontend is at
+  fault.
 - **Squashfs mounting.** The image must be xz: this kernel has
   `CONFIG_SQUASHFS_XZ=y` and no zlib compressor. The first image was gzip and
   could never have mounted; it is rebuilt as xz. The ACM-CFW init also mounts
@@ -810,7 +890,10 @@ the package restore tool.
   rather than the factory menu; removing the stick still restores factory boot.
 - **30 s fallback delay.** With the fixed nandc, booting without the stick
   waits through all 30 attempts before the factory menu, so the factory path is
-  about 30 s slower than stock. This is the cost of the larger window.
+  about 30 s slower than stock. This is the cost of the larger window. The
+  built-but-not-installed `acm-init-30-early.sh` cuts this to
+  `USB_SETTLE_SECS` (default 10 s) once the USB bus has settled with no mass
+  storage interface.
 - **Mali module load.** Vermagic matches and modversions are off, but the
   ACM-CFW kernel must still export the 148 symbols `mali.ko` imports. If
   `insmod` fails, EGL cannot start.
@@ -828,9 +911,10 @@ the package restore tool.
   `/dev/sda1`.
 - **Clock.** The init raises all cores to the archived 1.344 GHz performance
   cap, not stock 1.2 GHz. Stock-clock qualification is still open.
-- **FAT writes.** The init only remounts `/boot` read-write to write a boot
-  marker and, on clean exit, the log. A power cut during those small writes
-  could dirty the FAT; a normal interactive run leaves the stick read-only.
+- **FAT writes.** The init remounts `/boot` read-write for the early capture,
+  the periodic frontend-log sync and the display markers. A power cut during
+  one of those small writes could dirty the FAT; each burst is followed by
+  `sync` and a remount read-only.
 
 ## Recovery
 
@@ -846,10 +930,20 @@ the package restore tool.
   `tools/acm/diag-run/`.
 - The persistent 30-attempt nandc and its nandc-only installer are built and
   verified offline. The approved installer FEL sequence ran December 6, 2026,
-  all six commands exit 0; `install.log` and `backup/` read-back are pending.
-- After the read-back, run the normal path and record screen, controls, audio,
-  volume, and the factory-boot result. The factory path now takes up to 30 s
-  without the stick.
+  all six commands exit 0; the supervisor confirmed the console then booted
+  VF2 from NAND with the stick.
+- The first NAND boot showed the cropped display described above and a power
+  switch that did not exit VF2. The rebuilt payload (`cfba630e...`) adds the
+  LCD switch, early evidence capture, frontend-log sync and a `KEY_POWER`
+  watcher. The supervisor needs to copy it to the stick; the next boot will
+  record the pre/post display state, the USB timeline and the frontend's
+  `EGL surface` line.
+- The early-exit nandc init and installer are built offline
+  (`ffd25338...` / `13c08237...`) but deliberately not installed until the USB
+  timeline sets `USB_SETTLE_SECS`.
+- The factory path now takes up to 30 s without the stick, and the next boot
+  will show whether the ~115 s init wall-clock is a real delay (`/proc/uptime`
+  is recorded on every marker).
 - Qualify stock clocks separately before treating the 1.344 GHz cap as the
   release setting.
 - Decide whether to keep the `--capture` frame for release builds; it is here

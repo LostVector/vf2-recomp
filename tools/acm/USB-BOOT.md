@@ -182,7 +182,7 @@ Artifacts (outside git, on the setup PC):
 
 ```
 <tools>/usb-boot/boot/batocera
-  sha256 cfba630e9149ba3238f319c8d19a3cba31ec253b2d034ff03005ef66f057fa0b
+  sha256 1e2c68f953b09bff62440a068908ce7b880bb874d2a1a9e97902e5e4448d6e6a
   size 2,551,808
   compressor xz, 128 KiB blocks
 <tools>/usb-boot/vf2-usb-boot.img
@@ -829,34 +829,62 @@ The CLI and its libraries are not redistributed; they come from the read-only
 `/stock` mount. The ACM-CFW kernel has `CONFIG_FB_SUNXI=y` and
 `CONFIG_LCD_SUNXI=y`, so the sysfs nodes exist without loading modules.
 
+Second NAND boot (payload `cfba630e`, December 7, 2026): the picture was
+correct. The pre-switch capture showed fb0 `1280,1440` (mode `1280x720p-0`,
+disp framebuffer `[1280,720]` under a 480x800 LCD output); the post-switch
+capture showed fb0 `480,1600`, mode `480x800p-59`, and a `SCALER` entry, and
+the frontend logged `EGL surface 480x800`. The power switch still did not power
+off, which the same capture explained:
+
+- `event0` (`axp22-supplyer`) advertises no keys (`key=0`), so watching it can
+  never fire;
+- `event1` (`gpio-keys-polled`) has `key=101680 0 18017000 40200000`. sysfs
+  prints the key bitmap most-significant word first, so the bits 96-127 word is
+  the FIRST one. `KEY_POWER=116` is bit 20 of that word, and
+  `0x101680 & 0x100000 != 0`;
+- the frontend does open `event1` (the log lists it), but the toggle switch
+  delivers a release (`value 0`) when flipped off, and the frontend only stops
+  on `value 1`, so it never saw a press.
+
+The watcher now counts bitmap words from the right, drops the `axp22-supplyer`
+name shortcut, and acts on any `EV_KEY`/`KEY_POWER` (116) event regardless of
+value. On such an event it sends `SIGTERM` to the frontend (which has a
+`SIGTERM` handler), waits 2 s, sends `SIGKILL` if needed, and lets the init
+write the final log and `poweroff -f`.
+
 Also added to the same init:
 
 - early capture to `vf2-boot.log` before launch: `/proc/uptime`, fb0
   `virtual_size`/`stride`/`mode`/`modes`/`bits_per_pixel`, the disp attrs,
   input device names and key capabilities, USB devices and interface classes,
   and `dmesg` display/USB lines; a second capture after the LCD switch;
-- frontend-log sync to the stick at 5/10/15 s (the first ~30 lines include the
-  `EGL surface` line) and then every 60 s;
+- frontend-log sync to the stick at 5/10/15 s only (the first lines include the
+  `EGL surface` line); the remainder is written once when the frontend exits,
+  so the stick is not cycled read-write for the whole session;
 - uptime on every boot-log marker, to tell a real 115 s init delay from a clock
-  artifact;
-- a power watcher: the init opens the `axp22-supplyer` event device and powers
-  off on any `EV_KEY`/`KEY_POWER` (116) event after an 8 s grace period, so a
-  release-only switch event cannot be missed.
+  artifact.
 
 Offline verification: `sh -n` and `shellcheck -s sh -S error` pass; every build
 check passes; the stock `disptrans-cli` resolves all six libraries under the
 stock loader, and `-mfb`/`-mscale` parse and reach the framebuffer/disp calls.
 New payload SHA256
-`cfba630e9149ba3238f319c8d19a3cba31ec253b2d034ff03005ef66f057fa0b`
+`1e2c68f953b09bff62440a068908ce7b880bb874d2a1a9e97902e5e4448d6e6a`
 (2,551,808 bytes). The stick still carries `8b245fe9...` until the supervisor
 copies the new `boot/batocera`.
 
 ## Early-exit nandc init (built, not installed)
 
 `tools/acm/acm-init-30-early.sh` is a variant of the installed 30-attempt
-init. It still polls `/dev/sda1` once a second for up to 30 s, but after the USB
-bus has settled (`USB_SETTLE_SECS`, default 10 s) it boots `/dev/nandd`
+init. It still polls `/dev/sda1` once a second for up to 30 s, but once
+`/proc/uptime` reaches `USB_FALLBACK_UPTIME` (5 s) it boots `/dev/nandd`
 immediately if no interface with `bInterfaceClass 08` (mass storage) exists.
+The rule comes from this boot's timeline: the internal hub appears at 2.28 s,
+the stick's class-08 interface at 2.54 s, `usb-storage` binds at 5.13 s and
+`sda1` is ready at 6.14 s; no other USB devices exist. A stick therefore shows
+its class-08 interface well before 5 s, while a missing stick cannot be
+mistaken for a slow one; when the interface is present the loop keeps waiting
+for `sda1` up to 30 attempts.
+
 The `sleep 1`, the 30-attempt fallback and the rest of the file are
 byte-for-byte the installed init; the `if [[ $i -eq 30 ]];` marker is kept, so
 `build-acm-nandc.py` still accepts it.
@@ -864,15 +892,14 @@ byte-for-byte the installed init; the `if [[ $i -eq 30 ]];` marker is kept, so
 Built offline into `<tools>/usb-boot/nandc-early/`:
 
 - `nandc.img` sha256
-  `ffd2533897047b65feb99d765c4fbc4c9be10ee1eba7de7e4da1c764e3d735b5`
+  `d92b3d46baf9fd6789d324ef07cceef748b73c06e98738a7f5c05733b9a29846`
   (base installed nandc `5cab8e02...`; `UIMAGE` unchanged; new init
-  `4496b260...`).
+  `18fbe274...`).
 - `install_nandc_uRamdisk` sha256
-  `13c082374f436630e7f3f7a38d32484708f6386b6531bf0751080b3ba7370a15`
+  `d9ecd07a3e2c5ecb85ab621b5315fd89adc46d457b96ec93a807b310eef111dd`
   (writes only nandc; no `data/nandb.img`).
 
-Not installed. `USB_SETTLE_SECS` stays a parameter until the USB timeline from
-the next stick boot shows how long enumeration takes.
+Not installed; the supervisor will copy and install it.
 
 ## Risks and fallbacks
 
@@ -891,9 +918,8 @@ the next stick boot shows how long enumeration takes.
 - **30 s fallback delay.** With the fixed nandc, booting without the stick
   waits through all 30 attempts before the factory menu, so the factory path is
   about 30 s slower than stock. This is the cost of the larger window. The
-  built-but-not-installed `acm-init-30-early.sh` cuts this to
-  `USB_SETTLE_SECS` (default 10 s) once the USB bus has settled with no mass
-  storage interface.
+  built-but-not-installed `acm-init-30-early.sh` cuts this to 5 s once
+  `/proc/uptime` passes `USB_FALLBACK_UPTIME` with no mass-storage interface.
 - **Mali module load.** Vermagic matches and modversions are off, but the
   ACM-CFW kernel must still export the 148 symbols `mali.ko` imports. If
   `insmod` fails, EGL cannot start.
@@ -912,9 +938,9 @@ the next stick boot shows how long enumeration takes.
 - **Clock.** The init raises all cores to the archived 1.344 GHz performance
   cap, not stock 1.2 GHz. Stock-clock qualification is still open.
 - **FAT writes.** The init remounts `/boot` read-write for the early capture,
-  the periodic frontend-log sync and the display markers. A power cut during
-  one of those small writes could dirty the FAT; each burst is followed by
-  `sync` and a remount read-only.
+  the 5/10/15 s frontend-log bursts, the display markers and the final write on
+  exit. A power cut during one of those small writes could dirty the FAT; each
+  burst is followed by `sync` and a remount read-only.
 
 ## Recovery
 
@@ -932,15 +958,17 @@ the next stick boot shows how long enumeration takes.
   verified offline. The approved installer FEL sequence ran December 6, 2026,
   all six commands exit 0; the supervisor confirmed the console then booted
   VF2 from NAND with the stick.
-- The first NAND boot showed the cropped display described above and a power
-  switch that did not exit VF2. The rebuilt payload (`cfba630e...`) adds the
-  LCD switch, early evidence capture, frontend-log sync and a `KEY_POWER`
-  watcher. The supervisor needs to copy it to the stick; the next boot will
-  record the pre/post display state, the USB timeline and the frontend's
-  `EGL surface` line.
-- The early-exit nandc init and installer are built offline
-  (`ffd25338...` / `13c08237...`) but deliberately not installed until the USB
-  timeline sets `USB_SETTLE_SECS`.
+- The first NAND boot showed the cropped display; the rebuilt payload
+  `cfba630e...` fixed it (second boot: `EGL surface 480x800`, fb0
+  `480,1600`, mode `480x800p-59`). The same boot's power switch did not exit
+  VF2: `event0` advertises no keys, `event1` (`gpio-keys-polled`) carries
+  `KEY_POWER` in the first bitmap word, and the switch sends a release the
+  frontend ignores. The new payload `1e2c68f9...` fixes the bitmap scan, acts
+  on any `KEY_POWER` value and stops the frontend cleanly. The supervisor needs
+  to copy it to the stick.
+- The early-exit nandc init and installer are rebuilt offline
+  (`d92b3d46...` / `d9ecd07a...`) with the 5 s `/proc/uptime` rule and are ready
+  for the supervisor to install.
 - The factory path now takes up to 30 s without the stick, and the next boot
   will show whether the ~115 s init wall-clock is a real delay (`/proc/uptime`
   is recorded on every marker).

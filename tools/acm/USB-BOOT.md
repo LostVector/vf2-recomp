@@ -4,8 +4,9 @@ Updated December 6, 2026. The RAM-only diagnostic test passed: `/dev/sda1`
 appeared on attempt 6 at 7.6 s, VF2 ran from the xz squashfs, and our init
 handled input, audio, and volume. The stock 5-attempt window was the only
 cause of the factory-menu fallback. A persistent nandc fix and a nandc-only
-installer are built; the nandc write is pending user approval. This record
-covers the first experiment in
+installer were built; the approved installer FEL sequence ran at 20:35-20:36
+PST with every command exit 0, and the on-device result is pending read-back.
+This record covers the first experiment in
 [USB-RELEASE-HANDOFF.md](USB-RELEASE-HANDOFF.md).
 
 ## Hypothesis and decision criterion
@@ -227,9 +228,11 @@ persistent nandc fix; the NAND write needs explicit user approval.
    `acm-diag-uramdisk` + the LCD-patched u-boot. It wrote no NAND and reached
    VF2 attract mode; `/dev/sda1` mounted on attempt 6 at 7.6 s. See
    [RAM-only 30 s USB-wait test](#ram-only-30-s-usb-wait-test).
-4. **Install the nandc-only fix: approval pending.** FEL-boot the
-   `install_nandc_uRamdisk` built below. It writes only `/dev/nandc`, keeps the
-   existing skip-if-exists backup behavior, and logs to `install.log`. See
+4. **Install the nandc-only fix: FEL run done, read-back pending.** The user
+   approved the write, and the installer FEL sequence ran December 6, 2026 at
+   20:35-20:36 PST with all six commands exit 0. It writes only `/dev/nandc`,
+   keeps the existing skip-if-exists backup behavior, and logs to `install.log`.
+   The stick still needs to be read back. See
    [Persistent fix: 30-attempt nandc](#persistent-fix-30-attempt-nandc).
 5. **Run the normal path.** Insert the stick and power on. Expect the ACM-CFW
    loader, then the xz squashfs, then VF2. Reach character select, play a
@@ -634,9 +637,11 @@ to 30 attempts.
 
 ## Persistent fix: 30-attempt nandc
 
-Status: **built and verified offline; the NAND write is pending user
-approval.** This changes only the ACM-CFW `nandc` boot partition. `nandb`
-(env) already holds the ACM-CFW boot environment and is not written.
+Status: **built and verified offline; the approved nandc-only install FEL
+sequence ran December 6, 2026 at 20:35-20:36 PST, all six commands exit 0. The
+on-device install and read-back are pending.** This changes only the ACM-CFW
+`nandc` boot partition. `nandb` (env) already holds the ACM-CFW boot
+environment and is not written.
 
 ### What changes
 
@@ -739,7 +744,7 @@ embedded `data/nandc.img` equals the new `nandc.img`; the embedded `/init`
 equals `acm-install-nandc-init.sh`; `data/nandb.img` is absent; all other cpio
 entries are unchanged.
 
-### Install FEL sequence (pending approval; RAM only)
+### Install FEL sequence (RAM only)
 
 The console must run the continuous handshake loop first; **do not start a
 second handshake**. Run from the installer package so `data\fes1.bin`
@@ -748,11 +753,37 @@ resolves.
 ```
 <tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x2000 data\fes1.bin
 <tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p exe 0x2000
-<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x43800000 <tools>\usb-boot\diag\acm_uimage.bin
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x43800000 data\uImage
 <tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x48000000 <tools>\usb-boot\nandc-fix\install_nandc_uRamdisk
 <tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x47000000 <tools>\vf2-recomp\build\acm\u-boot-acm-lcd.bin
 <tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p exe 0x47000000
 ```
+
+Step 3 uses the installer package's own kernel, `data\uImage` (sha256
+`49d13a41bee06372f0247d2431b2314cceb595cca9cd47561d39cec8d3c6f4de`,
+3,548,520 bytes), matching the proven install run rather than the ACM-CFW
+`UIMAGE` used by the diagnostic test.
+
+#### Executed run (December 6, 2026)
+
+The user approved the nandc write. The supervisor owned the handshake; the
+preflight confirmed the FEL device was present and no `sunxi-fel-handshake`
+process was running. Commands ran in order from
+`<tools>\package\acm-install_20221203`,
+stopping at the first failure (none):
+
+| # | Command | Start (PST) | End (PST) | Elapsed | Exit |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `data\sunxi-fel.exe -v -p write 0x2000 data\fes1.bin` | 20:35:21 | 20:35:21 | 0.1 s | 0 |
+| 2 | `data\sunxi-fel.exe -v -p exe 0x2000` | 20:35:21 | 20:35:21 | 0.0 s | 0 |
+| 3 | `data\sunxi-fel.exe -v -p write 0x43800000 data\uImage` | 20:35:21 | 20:35:39 | 18.6 s | 0 |
+| 4 | `data\sunxi-fel.exe -v -p write 0x48000000 <nandc-fix>\install_nandc_uRamdisk` | 20:35:39 | 20:36:13 | 33.7 s | 0 |
+| 5 | `data\sunxi-fel.exe -v -p write 0x47000000 <vf2-recomp>\build\acm\u-boot-acm-lcd.bin` | 20:36:13 | 20:36:19 | 5.8 s | 0 |
+| 6 | `data\sunxi-fel.exe -v -p exe 0x47000000` | 20:36:19 | 20:36:19 | 0.0 s | 0 |
+
+No FEL command was issued after step 6; the installer then runs on the
+console. The stick has not been read back yet because it is still in the
+console, so `install.log` and `backup/` verification are pending.
 
 On success `install.log` contains "NAND partition B (env) left unchanged" and
 "Found. Updating NAND partition C (boot)", and does not contain "Updating NAND
@@ -814,10 +845,11 @@ the package restore tool.
 - The RAM-only 30 s test passed on December 6, 2026; logs are in
   `tools/acm/diag-run/`.
 - The persistent 30-attempt nandc and its nandc-only installer are built and
-  verified offline. The nandc write is pending user approval.
-- After the nandc write, run the normal path and record screen, controls,
-  audio, volume, and the factory-boot result. The factory path now takes up to
-  30 s without the stick.
+  verified offline. The approved installer FEL sequence ran December 6, 2026,
+  all six commands exit 0; `install.log` and `backup/` read-back are pending.
+- After the read-back, run the normal path and record screen, controls, audio,
+  volume, and the factory-boot result. The factory path now takes up to 30 s
+  without the stick.
 - Qualify stock clocks separately before treating the 1.344 GHz cap as the
   release setting.
 - Decide whether to keep the `--capture` frame for release builds; it is here

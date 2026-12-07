@@ -170,31 +170,72 @@ it read-only and never rewrites it.
 `tools/acm/usb-boot/stock/astro` replaces `/usr/astro/astro` in the overlay.
 
 - It logs every launch (`rom=`, full argv) to `/run/vf2-launch.log`.
-- It writes a `dispatcher start argv=...` line to `/mnt/vf2/vf2-boot.log` for
-  every launch, and a `first VF2 launch` line once per boot. Both remount the
-  stick read-write for the line, sync, and remount read-only (explicit
-  `/dev/sda1`, the same form the init uses).
+- It writes a `dispatcher start argv=...` line to the stick for every launch,
+  and a `first VF2 launch` line once per boot. In the stock root both `/boot`
+  and `/mnt/vf2` are mounted read-only, so it tries `/boot` first, remounts the
+  explicit `/dev/sda1` form when the write fails, syncs, and restores
+  read-only. The outcome (`stick write ok ...` / `FAILED ...`) goes to
+  `/run/vf2-launch.log`.
 - For `-b VF2` (any case) it runs the bundled loader with
   `--library-path /usr/astro/vf2:/usr/lib:/lib` (so the console's own
   `libMali`/`libasound` are used), passes the stock argv through, sets
   `VF2_STOCK_HOST=1` (no mixer writes), and **waits for the frontend as a
   child**. It logs the child's exit status (`VF2 exit rc=N`) to `/run` and to
-  the stick, then exits 0 so a quit always returns to the menu: the stock
-  error screen (the `NNN - PLEASE SHUTDOWN` page) is never shown for our
-  entry. The inherited `-d` fd is never closed.
+  the stick, then copies the whole launch log to the stick and exits 0 so a
+  quit always returns to the menu: the stock error screen (the `NNN - PLEASE
+  SHUTDOWN` page) is never shown for our entry. The inherited `-d` fd is never
+  closed.
+- While the frontend runs it also keeps `/tmp/.heartbeat` fresh once a second
+  and, every two seconds, appends a `probe` line with the astromenu /
+  `show-error-msg` / `shutdown-detection` process counts and the
+  `.heartbeat` / `.app_hangup` markers.
 - For anything else it execs `/usr/astro/astro.real` unchanged.
 
-Run 4 selected VF2 and then the first save slot, and the unit showed
-`004 - PLEASE SHUTDOWN`. gameapp passes the status of `astromenu` (which is
-the status of the program the menu exec'd) to the stock `shutdown-detection`
-handler, which draws a `NNN - PLEASE SHUTDOWN` page. Codes 1, 2, 3, 5, 6 and
-7 have a specific reason string in `show-error-msg`; `004` is the one label
-with no reason text, so it is the generic page and does not identify the
-status by itself. The frontend has no exit path other than 0/1/2, so the
-number was not an ordinary return value — it was most likely a signal or an
-exec failure (`139`, `126`, `127`, ...). The child status is now recorded at
-the moment it happens. Arguments the save-slot screen adds (`-d`, `-s`, `-l`,
-...) are absorbed instead of being treated as an error.
+### Why the heartbeat touch is there
+
+`/usr/bin/heartbeat-detect.sh astromenu` (started by `gameapp`) reads
+`heartbeat-detect.conf` and kills astromenu with `SIGKILL` after five seconds
+without `/tmp/.heartbeat`, writing `/tmp/.app_hangup` first.
+`/tmp/.heartbeat` is written by `SdlGame::ThreadWatchDog`, a detached thread in
+`astromenu` that runs every second (fopen `/tmp/.heartbeat`, `fprintf("%d",
+SDL_GetTicks())`, fclose). Run 5 launched VF2 at 23.20 s and the stick never
+got a `VF2 exit` line: the menu died while the game kept running, which is
+the signature of a `killall astromenu` (a signal only the parent receives).
+The touch stops that kill in run 6.
+
+### Run 5: `004` is the generic page
+
+`gameapp` runs `./astromenu; shutdown-detection $?`, and the menu forks the
+game, so the status is the menu's own. In `show-error-msg` the strings are
+ordered `007`+`/tmp/.app_hangup`+`Watchdog triggered`, then `003`
+segmentation, `001` arithmetic, `002` chip ID, `005` security IC, `006`, then
+`004` and `[ERROR] Unknown error: %d.`; `004` is the fallback page. A
+heartbeat kill would normally print `007`, so run 5's `004` most likely came
+from a status outside 1/2/3/5/6/7 (a signal such as 137/139) with no marker
+file present. The probe lines and the wrapper's report exist to name it
+exactly.
+
+### The `-d` protocol
+
+The menu and the game exchange single bytes; the low nibble is the command and
+the high nibble an argument or reply status:
+
+| byte | meaning |
+| --- | --- |
+| `0x00` | pause / open the in-game menu (either direction) |
+| `0x01` | reset request |
+| `0x02` | save, high nibble = slot |
+| `0x03` | load, high nibble = slot |
+| `0x08` | display mode, high nibble = mode |
+| `0x0f` | none |
+| `0x10` / `0x20` | exit acknowledgement |
+
+`SdlGame::run` polls the fd with a 10 ms timeout and calls
+`astrocmd_recv_pause`, which reads one byte and treats `0x00` as "show the
+pause overlay"; it also sends `0x00` back when the menu asks the game to
+pause. The frontend now reads the fd non-blocking once per frame and logs any
+byte as `stock: menu command 0xNN`, so Phase 2 starts from the real wire
+format instead of a guess. Nothing is written back yet.
 
 ## Frontend changes
 
@@ -212,7 +253,8 @@ changes, also applied to `src/host/acm_main.cpp` in this branch:
 4. Stock argv is accepted (`-b/-o/-d/-e/-w/-a/-s/-z/-v`); `-o lcd` (or `0`)
    maps to rotate 270 and `-o hdmi` (or `1`) to 0. Any other option, and its
    value, is logged and ignored rather than failing the launch. The inherited
-   `-d` fd is kept open for the Phase 2 pause protocol.
+   `-d` fd is set non-blocking and kept open; bytes arriving on it are logged
+   (`stock: menu command 0xNN`) for the Phase 2 pause protocol.
 5. `log_fb_mode()` prints the fb0 virtual size, stride, mode, and modes at
    startup. It is read-only.
 6. The whole argv is printed to stderr at entry (`vf2: stock argv: ...`), which
@@ -223,11 +265,34 @@ changes, also applied to `src/host/acm_main.cpp` in this branch:
 ## Placeholder art
 
 No cabinet or box art is redistributed. `tools/acm/usb-boot/stock/make-art.py`
-generates 20 RGBA PNGs with the plain text `Virtua Fighter 2`, at the stock
-sizes. The background is fully transparent and the text dark, matching the
-stock images, which are cut-out artwork over the menu's light page: the first
-version filled the tile with an opaque dark rectangle and stood out from every
-other entry.
+generates 20 RGBA PNGs with the plain text `VIRTUA FIGHTER 2` at the stock
+sizes. The background is fully transparent, matching the stock images, which
+are cut-out artwork over the menu's light page.
+
+Measured from the stock set:
+
+- The list banner (`lang/N/title_NN.png`, 528x44) is black text with a 26 px
+  cap height, first ink pixel at x=3, cap top at y=9 (baseline y=35).
+- The typeface is **Source Han Sans JP Bold**
+  (`usr/astro/datas/SourceHanSansJP-Bold.otf`, the font the menu itself
+  loads). Rendered against stock `lang/1/title_01.png` it scores 0.81 IoU on
+  the ink mask; Arial Bold scores 0.58. The stock advance is 262 px where the
+  font gives 288 px, so the row is condensed to 0.91 horizontally.
+- The detail block (`lang/N/game_details_low_NN.png`) is white text with a
+  `(0,90,255)` glow on transparent: four lines, first cap top y=28, pitch
+  36 px, left edge x=93. Ours holds the same four-line shape with
+  `Copyright : SEGA`, `Release : 1994`, `PCB : MODEL2A`,
+  `Game genre : Fighting`.
+- The screenshot and control-panel slots cannot be reproduced without copying
+  artwork, so they carry the name as a centred title card in the same
+  white-and-blue style.
+
+Regenerate with the stock font extracted from the nandd image (the generator
+only needs it at authoring time; the PNGs are committed):
+
+```
+python tools/acm/usb-boot/stock/make-art.py --font /path/to/SourceHanSansJP-Bold.otf
+```
 
 | Files | Size |
 | --- | --- |
@@ -243,12 +308,6 @@ art with `%03d`; the 2-digit title and control-panel files are part of the
 stock per-game set, so they are included. Stock display plate `no_38.png`
 already exists and is not replaced. Per-game BGM is optional in the stock set
 (only 10 of 37 games have one), so `sounds/gamebgm_050.wav` is not supplied.
-
-Regenerate with:
-
-```
-python tools/acm/usb-boot/stock/make-art.py
-```
 
 ## Build
 
@@ -284,14 +343,14 @@ Final offline build (December 7, 2026):
 
 | Artifact | Size | SHA256 |
 | --- | --- | --- |
-| `boot/batocera` | 3,063,808 | `66b6b274ec1fe8300dd2e97591e489a68c203d2b2539e0c27238c75ff33fea01` |
-| `vf2-usb-boot.img` | 67,108,864 | `177e56f3d571455e3d3f56054add8bdb106b6d5e9f6135bc507d86dd7a7c133c` |
-| `vf2/runtime/vf2-acm` | 5,504,116 | `e74c8171e2c9fc1da6ea4e7fdbfb331da1bcb8e7a1a2b19318fa59f9a008f1a2` |
+| `boot/batocera` | 3,063,808 | `a5675ceedf32ec76551c31140dab5cb82ac3f94ed8bafa224f6ed86f320b3dc3` |
+| `vf2-usb-boot.img` | 67,108,864 | `0e8e000ddbb38b68d8c1253d106249183bae7c1d4f19c1e04a62f414096b0236` |
+| `vf2/runtime/vf2-acm` | 5,504,120 | `066723b377eb0d0ab3d0c2c27d83be2b4959043c3bed4230d82c47e4224e69db` |
 | `sbin/init` inside the squashfs | 38,424 | `302ce5bc10d4d6d37b924a2d170f0c54b98def4e5bc2773783d38a800dd55e7e` |
 | `vf2/stock/hooks/S94vf2diag` | 3,365 | `14947d5628dfef2a3b6b09e04cd9d77b00dec4b21dd9d3807aa276136e98f745` |
 | `vf2/stock/hooks/S99vf2diag` | 2,466 | `d1756cea96a8a4610e5c3b1544a26756132ac74a6160122a47d3d6c3704db753` |
-| `vf2/stock/hooks/shutdown-detection` | 1,579 | `0ffe392a79efe31f42ce183e0d6f605e00c02fffca44e0bd181af4e47adfb76d` |
-| `vf2/stock/astro` (dispatcher) | 3,309 | `ad690a85d70d37f72b80497adb38966ad58580a7ef58afba89396e70c2f156e5` |
+| `vf2/stock/hooks/shutdown-detection` | 2,196 | `8ecd13dfbde4ff8e7fadde119d1e743c008165905aaa113f16d0b3219e3bf228` |
+| `vf2/stock/astro` (dispatcher) | 5,460 | `b185477d0028b0ccbe64ed204e66be1ffdb9f219386effeb284a208b26284b26` |
 
 `mkfs.vfat --invariant` plus `mcopy -m` make both the squashfs and the FAT
 image byte-reproducible; two consecutive builds produced the same two hashes.
@@ -395,20 +454,33 @@ cmdline=...
 After a launch the same file gets the dispatcher's own lines:
 
 ```
-[123.0] dispatcher start argv=-b VF2 -o lcd -d 7 -e ... -w ...
-[123.0] first VF2 launch argv=-b VF2 -o lcd -d 7 -e ... -w ...
-[184.2] VF2 exit rc=0
+[123.0] dispatcher start argv=-b VF2 -o lcd -d 7 -e ...
+[123.0] stick write ok target=/boot
+[123.0] first VF2 launch argv=-b VF2 -o lcd -d 7 -e ...
+[125.0] probe astromenu=1 heartbeat=yes hangup=no error_msg=0 shutdown_detection=0
+[127.0] probe astromenu=1 heartbeat=yes hangup=no error_msg=0 shutdown_detection=0
+...
+[184.2] vf2 exit rc=0
+[184.2] stick write ok target=/boot
 ```
 
-If the menu ever exits the game with a failure status, the
-`shutdown-detection` wrapper adds this before the stock error screen appears:
+The `probe` lines are the point of run 6: they say whether astromenu stayed
+alive while VF2 ran. `astromenu=0` means the menu died and the parent was
+killed; `error_msg=1` means the stock error page was started. If the menu
+dies, `shutdown_detection=1` follows and the wrapper appends its report.
+
+If the menu exits with a failure status, the `shutdown-detection` wrapper adds
+this before the stock error screen appears:
 
 ```
 [185.0] shutdown-detection code=139
+--- ps ---
+...
 --- vf2 launch log ---
 ...
 --- game log tail ---
 ...
+--- markers ---
 --- end ---
 ```
 
@@ -513,7 +585,11 @@ that case out.
      (`--- mounts ---` in `S99vf2diag`) and that the entry's `-b` value is
      `VF2`.
    - `dispatcher start` but no `VF2 exit` means the dispatcher was killed
-     while the frontend ran (power-off, or `killall astro`).
+     while the frontend ran (power-off, or `killall astro`). The `probe`
+     lines say whether the menu was still alive: `astromenu=1` throughout
+     means the menu survived; `astromenu=0` with `error_msg=1` means the
+     heartbeat or a crash took the menu down, and the wrapper report gives
+     the status.
    - No `==== vf2 init start` block and no console marker means the nandc
      initramfs never loaded our squashfs; this is stick detection or timing,
      not the overlay.
@@ -590,11 +666,13 @@ problem; the console marker line gives the `rc` values.
 
 - The stock pause overlay (Resume/Save/Load/Exit) is not implemented. The
   Start+Coin hold is a deliberate quit, not the stock pause menu. The
-  inherited `-d` fd is kept open for Phase 2.
+  inherited `-d` fd is kept open, set non-blocking, and its bytes are logged
+  for Phase 2.
+- The dispatcher touching `/tmp/.heartbeat` is a stopgap: it keeps the stock
+  watchdog from killing the menu, but if the menu's own loop really is stuck,
+  the power switch handling stays stuck with it. The probe lines say which.
 - The art is placeholder text, not cabinet art.
-- The stock menu may re-mount `LABEL=boot` at `/boot`; the stick is therefore
-  referenced at `/mnt/vf2`, not `/boot`, once the stock init is running.
-- The launch and exit log lines assume a remount of the `/mnt/vf2` bind
+- The launch and exit log lines assume a remount of the `/boot` mount
   reaches the FAT superblock, which is the behaviour of this 3.4 kernel. If it
   does not, the line stays in `/run/vf2-launch.log` and the `shutdown-detection`
   wrapper's block is the remaining record.

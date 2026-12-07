@@ -793,6 +793,33 @@ stick afterward still reaches the factory menu, after up to 30 s of retries.
 To roll back, restore `nandb` and `nandc` from `backups/20261116-164406` with
 the package restore tool.
 
+#### Executed run (December 6, 2026, 21:51 PST): early-exit nandc
+
+The user approved the 5 s early-exit nandc from `e779800`. The supervisor
+verified that the installer writes only nandc and that the embedded nandc
+differs from the installed one only by the early-exit lines, and confirmed the
+stick already carries `boot/batocera` `1e2c68f9...`. The supervisor owned the
+handshake; the preflight found `USB\VID_1F3A&PID_EFE8` present with no
+`sunxi-fel-handshake` process running, and the three images matched their
+hashes: `install_nandc_uRamdisk` `d9ecd07a...`, `data\uImage` `49d13a41...`,
+`u-boot-acm-lcd.bin` `425f5f15...`. Commands ran in order from
+`<tools>\package\acm-install_20221203`,
+stopping at the first failure (none):
+
+| # | Command | Start | End | Elapsed | Exit |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `data\sunxi-fel.exe -v -p write 0x2000 data\fes1.bin` | 21:51:10 | 21:51:11 | 0.1 s | 0 |
+| 2 | `data\sunxi-fel.exe -v -p exe 0x2000` | 21:51:11 | 21:51:11 | 0.0 s | 0 |
+| 3 | `data\sunxi-fel.exe -v -p write 0x43800000 data\uImage` | 21:51:11 | 21:51:29 | 18.6 s | 0 |
+| 4 | `data\sunxi-fel.exe -v -p write 0x48000000 <nandc-early>\install_nandc_uRamdisk` | 21:51:29 | 21:52:03 | 33.7 s | 0 |
+| 5 | `data\sunxi-fel.exe -v -p write 0x47000000 <vf2-recomp>\build\acm\u-boot-acm-lcd.bin` | 21:52:03 | 21:52:09 | 5.8 s | 0 |
+| 6 | `data\sunxi-fel.exe -v -p exe 0x47000000` | 21:52:09 | 21:52:09 | 0.0 s | 0 |
+
+No FEL command was issued after step 6; the FEL device disappeared as the
+installer booted, so FEL activity stopped. The installer then writes
+`/dev/nandc` and reboots. `install.log` and the backup read-back are pending
+because the stick is still in the console.
+
 ## NAND boot result and display fix (December 7, 2026)
 
 The supervisor booted the stick on the console's own NAND u-boot. VF2 ran, but
@@ -966,9 +993,9 @@ Not installed; the supervisor will copy and install it.
   frontend ignores. The new payload `1e2c68f9...` fixes the bitmap scan, acts
   on any `KEY_POWER` value and stops the frontend cleanly. The supervisor needs
   to copy it to the stick.
-- The early-exit nandc init and installer are rebuilt offline
-  (`d92b3d46...` / `d9ecd07a...`) with the 5 s `/proc/uptime` rule and are ready
-  for the supervisor to install.
+- The early-exit nandc was installed on December 6, 2026 at 21:51 PST; all six
+  FEL commands exited 0 and no FEL command followed step 6. `install.log` and
+  the backup read-back are pending while the stick is in the console.
 - The factory path now takes up to 30 s without the stick, and the next boot
   will show whether the ~115 s init wall-clock is a real delay (`/proc/uptime`
   is recorded on every marker).

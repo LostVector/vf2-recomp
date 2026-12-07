@@ -15,30 +15,42 @@ report=/run/vf2-shutdown.txt
 stamp=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
 {
     echo "[${stamp:-?}] shutdown-detection code=${code:-?}"
+    echo "--- ps ---"
+    ps 2>&1
     echo "--- vf2 launch log ---"
     cat "$log" 2>/dev/null
     echo "--- game log tail ---"
     tail -n 40 /tmp/.game.log 2>/dev/null
+    echo "--- markers ---"
+    ls -l /tmp/.heartbeat /tmp/.app_hangup /tmp/.e005 /tmp/.e006 2>&1
     echo "--- end ---"
 } >"$report" 2>/dev/null
 cat "$report" >>"$log" 2>/dev/null
 
-# Write only when this is worth a FAT write: a failed app, or a VF2 launch.
+# In the stock root /boot is the sda1 mount; /mnt/vf2 is a read-only bind of
+# the same FAT. Try /boot first and record what happened, because the run-5
+# wrapper's write never appeared on the stick.
 if [ "${code:-0}" != 0 ] || grep -q 'VF2' "$log" 2>/dev/null; then
-    for target in /mnt/vf2 /boot; do
+    for target in /boot /mnt/vf2; do
         [ -d "$target" ] || continue
         if cat "$report" >>"$target/vf2-boot.log" 2>/dev/null; then
             sync
+            echo "[${stamp:-?}] shutdown-detection report ok target=$target" \
+                >>"$log" 2>/dev/null
             break
         fi
         mount -o remount,rw /dev/sda1 "$target" 2>/dev/null \
-            || mount -o remount,rw "$target" 2>/dev/null \
-            || continue
+            || mount -o remount,rw "$target" 2>/dev/null
+        rc=$?
         if cat "$report" >>"$target/vf2-boot.log" 2>/dev/null; then
             sync
+            echo "[${stamp:-?}] shutdown-detection report ok target=$target remount_rc=$rc" \
+                >>"$log" 2>/dev/null
             mount -o remount,ro /dev/sda1 "$target" 2>/dev/null
             break
         fi
+        echo "[${stamp:-?}] shutdown-detection report FAILED target=$target remount_rc=$rc" \
+            >>"$log" 2>/dev/null
     done
 fi
 

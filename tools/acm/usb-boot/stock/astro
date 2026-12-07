@@ -11,15 +11,23 @@
 # The frontend is a child, not an exec, so its exit status can be recorded on
 # the stick before the menu sees it. The stock menu's -d command socket is
 # inherited either way and is never closed.
+#
+# While VF2 runs this script keeps /tmp/.heartbeat fresh. astromenu's own
+# ThreadWatchDog thread writes that file; heartbeat-detect.sh kills astromenu
+# after COUNT_MAX (5) seconds without it, and run 5 showed the menu dying a
+# few seconds after the launch. The touch is a stopgap until the menu's own
+# loop is understood; it does not change what the frontend does.
 
 # The stock root has busybox applets in /bin and /sbin, but do not depend on
-# the menu's environment for the remount and sync below.
+# the menu's environment.
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:$PATH
 export PATH
 
 home=/usr/astro/vf2
 stick=/mnt/vf2
+boot=/boot
 log=/run/vf2-launch.log
+dump=/run/vf2-launch-tail.txt
 
 uptime_s() {
     read up _ 2>/dev/null </proc/uptime
@@ -30,31 +38,58 @@ say() {
     echo "[$(uptime_s)] $*" >>"$log" 2>/dev/null
 }
 
-# The FAT is mounted read-only most of the time; remount it for one short
-# burst. The init uses the same explicit-device form because busybox resolves
-# a remount target through /etc/mtab, which points at /proc/mounts.
-remount_rw() {
-    mount -o remount,rw /dev/sda1 "$1" 2>/dev/null && return 0
-    mount -o remount,rw "$1" 2>/dev/null && return 0
-    return 1
-}
-
+# Append one line to the stick log. In the stock root /boot is the sda1 mount
+# and is normally writable; /mnt/vf2 is a read-only bind of the same FAT. Try
+# /boot first, remount only if the write fails, and record every result.
 stick_append() {
     msg=$1
-    for target in "$stick" /boot; do
+    for target in "$boot" "$stick"; do
         [ -d "$target" ] || continue
-        echo "$msg" >>"$target/vf2-boot.log" 2>/dev/null && {
-            sync
-            return 0
-        }
-        remount_rw "$target" || continue
         if echo "$msg" >>"$target/vf2-boot.log" 2>/dev/null; then
             sync
+            say "stick write ok target=$target"
+            return 0
+        fi
+        mount -o remount,rw /dev/sda1 "$target" 2>/dev/null
+        rc=$?
+        if echo "$msg" >>"$target/vf2-boot.log" 2>/dev/null; then
+            sync
+            say "stick write ok target=$target remount_rc=$rc (was read-only)"
             mount -o remount,ro /dev/sda1 "$target" 2>/dev/null
             return 0
         fi
+        say "stick write FAILED target=$target remount_rc=$rc"
     done
+    say "stick write FAILED every target"
     return 1
+}
+
+# Keep the stock watchdog fed while VF2 owns the screen.
+heartbeat_loop() {
+    while :; do
+        [ -e /run/vf2-stop-watch ] && return 0
+        : >/tmp/.heartbeat 2>/dev/null
+        sleep 1
+    done
+}
+
+# Track who is still alive. The menu dying while the game runs is the run-5
+# failure; these lines say whether it did, and whether the stock error
+# handler ran because of it.
+probe_loop() {
+    while :; do
+        [ -e /run/vf2-stop-watch ] && return 0
+        ps 2>/dev/null >/run/vf2-ps.txt
+        am=$(grep -c '[a]stromenu' /run/vf2-ps.txt 2>/dev/null)
+        err=$(grep -c '[s]how-error-msg' /run/vf2-ps.txt 2>/dev/null)
+        sd=$(grep -c '[s]hutdown-detection' /run/vf2-ps.txt 2>/dev/null)
+        hb=no
+        [ -e /tmp/.heartbeat ] && hb=yes
+        hup=no
+        [ -e /tmp/.app_hangup ] && hup=yes
+        say "probe astromenu=$am heartbeat=$hb hangup=$hup error_msg=$err shutdown_detection=$sd"
+        sleep 2
+    done
 }
 
 say "dispatcher start argv=$*"
@@ -71,12 +106,18 @@ say "launch rom=${rom:-?} argv=$*"
 
 case "$rom" in
 [Vv][Ff]2)
-    # Put the first VF2 launch of this boot on the stick once. /run is a fresh
-    # tmpfs each boot; the marker never survives a reboot.
+    # The first VF2 launch of this boot goes on the stick once. /run is a
+    # fresh tmpfs each boot; the marker never survives a reboot.
     if [ ! -e /run/vf2-first-launch.logged ]; then
         : >/run/vf2-first-launch.logged
         stick_append "[$(uptime_s)] first VF2 launch argv=$*"
     fi
+
+    rm -f /run/vf2-stop-watch
+    heartbeat_loop &
+    hb_pid=$!
+    probe_loop &
+    probe_pid=$!
 
     # The frontend must not change the mixer or the display: the stock boot
     # scripts and the menu own both. The stock argv (-o/-d/-e/-w) is passed
@@ -92,8 +133,26 @@ case "$rom" in
         "$home/vf2-acm" "$stick/roms/vf2.zip" "$@" \
         --no-sound-board --detached-audio speaker --report-every 300
     rc=$?
+
+    : >/run/vf2-stop-watch
+    kill "$hb_pid" "$probe_pid" 2>/dev/null
+    wait "$hb_pid" "$probe_pid" 2>/dev/null
+
     say "vf2 exit rc=$rc"
+    tail -n 120 "$log" >"$dump" 2>/dev/null
     stick_append "[$(uptime_s)] VF2 exit rc=$rc"
+    # The launch log is small; copy it whole so the next run has the menu
+    # liveness history that run 4 and 5 lacked.
+    if [ -s "$log" ]; then
+        for target in "$boot" "$stick"; do
+            [ -d "$target" ] || continue
+            cat "$log" >>"$target/vf2-launch.log" 2>/dev/null && {
+                sync
+                say "launch log copied to $target"
+                break
+            }
+        done
+    fi
     # A cabinet-reachable quit must return to the menu, never to the stock
     # error screen: report success even if the frontend failed to start.
     exit 0

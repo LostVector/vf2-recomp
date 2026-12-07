@@ -659,12 +659,32 @@ static void log_fb_mode(){
         slurp("/sys/class/graphics/fb0/mode").c_str(),
         slurp("/sys/class/graphics/fb0/modes").c_str());
 }
+// The stock menu and the game talk over the -d socket one byte at a time:
+// low nibble = command (0 pause, 1 reset, 2 save, 3 load, 8 display,
+// 15 none), high nibble = argument or reply status. 0x00 is the pause /
+// menu request from either side. Phase 1 only records what the menu sends,
+// so the pause overlay can be implemented without guessing at the wire
+// format; nothing is written back yet.
+static int stock_pause_fd=-1;
+static void poll_stock_menu(){
+    if(stock_pause_fd<0)return;
+    unsigned char cmd=0;
+    ssize_t n=read(stock_pause_fd,&cmd,1);
+    if(n==1)std::fprintf(stderr,"stock: menu command 0x%02x\n",cmd);
+    else if(n<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR)
+        std::fprintf(stderr,"stock: menu command read errno=%d\n",errno);
+}
 int main(int argc,char **argv){
+    // The stock menu execs this frontend with its own argv. Record it verbatim
+    // on stderr; gameapp sends that to /tmp/.game.log, which the diagnostic
+    // hooks copy to the stick.
+    std::fprintf(stderr,"vf2: stock argv:");
+    for(int a=1;a<argc;a++)std::fprintf(stderr," %s",argv[a]);
+    std::fputc('\n',stderr);
     arm_cpu_samples cpu_samples;
     std::string rom,capture,scriptpath,load_state_path,save_state_path,detached_audio;bool headless=false,mute=false,probe=false,uncapped=false,release_rom=false,release_state=false,no_sound_board=false,simulation_only=false,graphics_only=false;uint64_t frames=0,report_every=300;int rotate=0;unsigned draw_count=1,draw_period=1;
-    // The stock menu passes its own child-command socket as -d. Phase 2 will
-    // speak the pause protocol; for now simply never close the inherited fd.
-    int stock_pause_fd=-1;
+    // The stock menu passes its own child-command socket as -d. Phase 1 keeps
+    // the inherited fd open and logs what arrives; see poll_stock_menu.
     std::vector<unsigned long long> capture_frames;
 #ifdef MODEL2_ORIGINAL
     std::string nvram_path;
@@ -702,15 +722,29 @@ int main(int argc,char **argv){
         // argument and passes the stock options through; absorb them so they
         // cannot be mistaken for unknown frontend flags.
         else if(a=="-b"||a=="--rom-name"){next();}
-        else if(a=="-o"||a=="--display"){const std::string v=next();if(v=="lcd")rotate=270;else if(v=="hdmi")rotate=0;}
+        else if(a=="-o"||a=="--display"){const std::string v=next();
+            // The stock menu passes either the lcd_para word or its value.
+            if(v=="lcd"||v=="0")rotate=270;else if(v=="hdmi"||v=="1")rotate=0;}
         else if(a=="-d"||a=="--socket-fd"){stock_pause_fd=std::atoi(next());}
         else if(a=="-e"||a=="--effect"||a=="-w"||a=="--wallpaper"||a=="-s"||a=="--state"){next();}
         else if(a=="-a"||a=="--angle"){rotate=std::atoi(next());}
         else if(a=="-z"||a=="--freeze"||a=="-v"||a=="-h"||a=="--help"){}
-        else if(rom.empty()&&a[0]!='-')rom=a;else{std::fprintf(stderr,"Unknown argument %s\n",a.c_str());return 2;}
+        // Any other stock option is ignored rather than fatal: the menu owns
+        // the command line and a new option must not stop the game from
+        // starting. Drop a following value too, so it is not mistaken for the
+        // ROM path.
+        else if(rom.empty()&&a[0]!='-')rom=a;
+        else{
+            std::fprintf(stderr,"vf2: ignoring stock argument %s\n",a.c_str());
+            if(i+1<argc&&argv[i+1][0]!='-')std::fprintf(stderr,"vf2: ignoring its value %s\n",argv[++i]);
+        }
     }
     log_fb_mode();
-    if(stock_pause_fd>=0)std::fprintf(stderr,"stock: menu command fd %d left open\n",stock_pause_fd);
+    if(stock_pause_fd>=0){
+        int fl=fcntl(stock_pause_fd,F_GETFL,0);
+        if(fl>=0)fcntl(stock_pause_fd,F_SETFL,fl|O_NONBLOCK);
+        std::fprintf(stderr,"stock: menu command fd %d left open (non-blocking read)\n",stock_pause_fd);
+    }
 #ifdef MODEL2_ORIGINAL
     if((rom.empty()&&!probe)||(rotate!=0&&rotate!=90&&rotate!=180&&rotate!=270)){
         std::fprintf(stderr,"usage: daytona-acm daytona.zip [--nvram FILE] [--frames N] [--capture FILE] [--script FILE] [--rotate 0|90|180|270] [--adaptive-draw] [--uncapped] [--headless]\n       daytona-acm --probe [--headless]\n");return 2;
@@ -1167,6 +1201,7 @@ int main(int argc,char **argv){
     if(pipeline)std::fprintf(stderr,"Pipeline: next simulation overlaps current %s; CPU phase reports remaining wait\n",snapshot_render?"render preparation and presentation":"presentation");
     if(std::getenv("VF2_CPU_SAMPLES_RENDER")&&!cpu_samples.start_thread())return 1;
     for(;!stopping&&(!frames||f<frames);f++){
+        poll_stock_menu();
         timing.begin();
         auto phase=clock::now();
         const auto frame_start=phase;

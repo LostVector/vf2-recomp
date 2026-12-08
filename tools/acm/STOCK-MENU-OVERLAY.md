@@ -160,6 +160,7 @@ One FAT32 partition:
 /vf2/stock/hooks/shutdown-detection  stock error-handler status recorder
 /vf2/runtime/vf2-acm               frontend
 /vf2/runtime/vf2-supervisor        MENU/VF2 state machine + power owner
+/vf2/runtime/vf2-mqreset           unlinks the display daemon's two queues
 /vf2/runtime/evlog                 static input watcher (evlog -p)
 /vf2/runtime/compose-icon          boot-time badge composer
 /vf2/runtime/ld-linux-armhf.so.3   glibc 2.36 loader
@@ -199,12 +200,43 @@ machine:
 - **VF2** — VF2 runs at the standalone settings (same loader, same env, 4x
   MSAA, `--no-sound-board --detached-audio speaker`). The supervisor owns the
   power switch here.
-- On a VF2 exit (the Start+Coin hold) the supervisor restarts the watchers and
-  the menu; a stock menu exit with a nonzero status still goes through the
-  stock `shutdown-detection`.
+- **Return to MENU** (the Start+Coin hold) — the display stack is reset first:
+  stop `disptrans`, unlink its two message queues with `vf2-mqreset`, start it
+  again through the stock `/etc/init.d/disptrans-start` and confirm it is up.
+  Then the watchers and the menu are restarted. See "Why the display daemon is
+  reset on the return path" below. A stock menu exit with a nonzero status
+  still goes through the stock `shutdown-detection`.
 
-State changes are logged to `/tmp/vf2/vf2-supervisor.log` and flushed to
-`/boot/vf2-boot.log` only at a VF2 start and at a VF2 exit, one line each.
+### Why the display daemon is reset on the return path
+
+`astromenu` keeps a display thread (`SdlGame::ThreadCheckDisplay`, offset
+`0x00d0b8`) that does `mq_init`, then `request_msg()` to `/usr/bin/disptrans`,
+and only after the reply does it `SDL_RenderClear` + `SDL_RenderPresent`. It
+then sends request 2, request 1 and finally `send_mesgTo_switch(3)` ("display
+change finished"). `disptrans` answers a request and then enters a receive
+loop at `0x1a34` that discards every message until it sees id 3.
+
+The menu has to be killed at launch (105 MB resident versus VF2's ~135 MB), and
+that kill can land after `disptrans` replied but before the menu sent id 3.
+The daemon is then left in the id-3 wait, and the restarted menu's first
+request is discarded; it blocks in `mq_receive` before its first clear/present,
+so the panel keeps VF2's last frame (run 8). Stale messages in either queue
+have the same effect. Resetting the daemon and unlinking
+`/game_to_switch`/`switch_to_game` gives the restarted menu exactly the boot
+state.
+
+After a return the supervisor writes one snapshot at the VF2 exit (before the
+reset) and two more 3 s and 10 s after the menu restart. Each records `ps w`,
+the menu pid/wchan/`/proc/PID/syscall`/status/fd, the daemon wchan/syscall,
+the `/tmp/.game.log` and `dmesg` tails, meminfo, `/tmp/vf2` and every readable
+`/sys/class/disp/disp/attr/*` and `/sys/class/graphics/fb0` attribute. The 3 s
+and 10 s snapshots copy the whole supervisor log to the stick as
+`/boot/vf2-supervisor.log`, so a hang after the VF2 exit is still visible after
+power-off.
+
+State changes are logged to `/tmp/vf2/vf2-supervisor.log`, flushed to
+`/boot/vf2-boot.log` as one line at a VF2 start and at a VF2 exit, and copied
+whole to `/boot/vf2-supervisor.log` at the two return-path snapshots.
 
 All run-time state lives in `/tmp/vf2` (the `/var/volatile` tmpfs), not `/run`:
 the stock root's overlay is remounted read-only and has no tmpfs on `/run`, so
@@ -500,7 +532,8 @@ start and one at the VF2 exit:
 ```
 
 The full state machine log is `/tmp/vf2/vf2-supervisor.log` (tmpfs, gone on
-power-off):
+power-off), and it is copied whole to `/boot/vf2-supervisor.log` at the return
+snapshots:
 
 ```
 [121.5] supervisor start pid=524 state=/tmp/vf2
@@ -515,9 +548,28 @@ power-off):
 [125.3] state VF2 pid=545
 [184.1] vf2 exited rc=0
 [184.1] vf2 exit flushed to stick
-[184.2] watchers started heartbeat=560 overcurrent=561
-[184.2] state MENU pid=563
+[184.1] === snapshot vf2-exit state=VF2 menu_pid= ===
+...
+[184.2] display reset: disptrans pids=524
+[184.2] display reset: disptrans stopped pids=none
+[184.2] display reset: mqreset rc=0
+[184.3] display reset: disptrans-start rc=0
+[184.5] display reset: disptrans running pid=558
+[184.5] watchers started heartbeat=560 overcurrent=561
+[184.5] state MENU pid=563
+[187.6] === snapshot menu-3s state=MENU menu_pid=563 ===
+...
+[187.7] snapshot menu-3s log flushed to stick
+[189.6] === snapshot menu-10s state=MENU menu_pid=563 ===
+...
+[189.7] snapshot menu-10s log flushed to stick
 ```
+
+The snapshot body contains `ps w`, `menu alive wchan=... syscall=...`, the
+menu's `status` and `fd`, each `disptrans pid=... wchan=... syscall=...`, the
+`.game.log` and `dmesg` tails, meminfo, `/tmp/vf2` and the disp/fb attribute
+values. A menu blocked in `mq_receive` shows syscall 277 (`mq_timedreceive`
+on ARM EABI) in `/proc/PID/syscall`.
 
 `stop_pid` logs SIGTERM/SIGKILL with the `kill` rc; a menu that ignores SIGTERM
 costs 2 s and escalates to SIGKILL. If the menu ever exits on its own with a
@@ -617,9 +669,12 @@ that case out.
    entry's tile should sit on the list background like the others, with the
    stock red genre badge on the left and our text at the stock offset.
 6. Hold **F1+F2** for two seconds. VF2 must exit and the menu must come back
-   (no reboot, no power-off). A quick tap must not quit. If VF2 cannot start,
-   the supervisor logs the exit and restarts the menu; `vf2-boot.log` then has
-   `supervisor vf2 start argv=...` and `supervisor vf2 exit rc=N`.
+   (no reboot, no power-off). A quick tap must not quit. The supervisor logs
+   the exit, resets `disptrans` (`display reset: ... rc=0` lines), restarts the
+   menu and copies the full log to `/boot/vf2-supervisor.log` at +3 s and
+   +10 s. If VF2 cannot start, the supervisor logs the exit and restarts the
+   menu; `vf2-boot.log` then has `supervisor vf2 start argv=...` and
+   `supervisor vf2 exit rc=N`.
 7. Launch a stock game (e.g. entry 1), play for a moment, and exit as usual.
    It must behave exactly as before; the dispatcher is only in the path.
 8. During VF2, flip the power switch off. The normal "shutting down" screen
@@ -650,9 +705,14 @@ that case out.
      nonzero the badge was not composed (cosmetic; the title text is intact),
      which is separate from the menu start.
    - A `supervisor vf2 start` line but no `supervisor vf2 exit` means the unit
-     was powered off during VF2 (expected) or the supervisor died; the log in
-     `/tmp/vf2/vf2-supervisor.log` is gone after a power-off, so the frontend's
-     `/tmp/.game.log` output is the remaining evidence.
+     was powered off during VF2 (expected) or the supervisor died. A
+     `supervisor vf2 exit` followed by no menu is covered by the return
+     snapshots: `/boot/vf2-supervisor.log` has the exit snapshot (before the
+     daemon reset) plus the +3 s and +10 s state. If `astromenu` is alive with
+     `syscall=277` (ARM `mq_timedreceive`) it is still blocked on the display
+     handshake; if it is not in the process list, read `/tmp/.game.log` in the
+     snapshot (the menu's stderr) and the `display reset:` lines to see whether
+     `disptrans` came back.
    - No `==== vf2 init start` block and no console marker means the nandc
      initramfs never loaded our squashfs; this is stick detection or timing,
      not the overlay.

@@ -142,8 +142,7 @@ worktree scripts and the two input binaries are copied into `/tmp` first:
 
 ```
 docker cp tools/acm/build-usb-boot.sh acm-vf2-armv7:/tmp/build-usb-boot.sh
-docker cp tools/acm/usb-boot/init acm-vf2-armv7:/tmp/usb-src/init
-docker cp tools/acm/usb-boot/run-vf2.sh acm-vf2-armv7:/tmp/usb-src/run-vf2.sh
+docker cp tools/acm/usb-boot/. acm-vf2-armv7:/tmp/usb-src/
 docker cp tools/acm/usb-boot.env acm-vf2-armv7:/tmp/usb-src/env.sh
 docker cp tools/acm/asound.conf acm-vf2-armv7:/tmp/usb-src/asound.conf
 docker cp <archive>/vf2-acm-interactive-gpk acm-vf2-armv7:/tmp/usb-inputs/vf2-acm
@@ -155,8 +154,15 @@ docker exec acm-vf2-armv7 sh /tmp/build-usb-boot.sh \
   --runtime /work/vf2-recomp/build/acm/runtime \
   --stocklibs /work/vf2-recomp/build/acm/stock \
   --src /tmp/usb-src --out /work/usb-boot \
-  --kernel-config /work/usb-boot/diag/acm_config.txt
+  --kernel-config /work/usb-boot/diag/acm_config.txt \
+  --stb /work/vf2-recomp/third_party/stb
 ```
+
+The source copy is now the whole `tools/acm/usb-boot/` directory: the build
+also needs `compose-icon.c`, `evlog.c`, `switchroot.c`, the supervisor, the
+dispatcher and the stock hooks for the stock-menu payload. `--stb` points at
+`stb_image.h`; the default only works when the script is run from the repo
+checkout, not from `/tmp`.
 
 `--kernel-config` is the `.config` embedded in the ACM-CFW uImage. The build
 refuses to run unless that config enables squashfs xz, devtmpfs, tmpfs, ext4,

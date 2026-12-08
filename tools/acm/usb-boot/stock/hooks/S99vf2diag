@@ -22,14 +22,16 @@ sleep 8
     done
     ps w 2>&1 || ps 2>&1
     echo "--- vf2 supervisor ---"
-    echo "pid file: $(cat /run/vf2-supervisor.pid 2>/dev/null)"
-    cat /run/vf2-supervisor.log 2>&1
+    echo "pid file: $(cat /tmp/vf2/vf2-supervisor.pid 2>/dev/null)"
+    cat /tmp/vf2/vf2-supervisor.log 2>&1
+    echo "--- /tmp/vf2 ---"
+    ls -l /tmp/vf2 2>&1
     echo "--- game log ---"
     cat /tmp/.game.log 2>&1
     echo "--- /tmp and /var/volatile (same file) ---"
     readlink /tmp 2>&1
     echo "--- vf2 launch log ---"
-    cat /run/vf2-launch.log 2>&1
+    cat /tmp/vf2/vf2-launch.log 2>&1
     echo "--- stock error handler ---"
     ls -l /usr/bin/shutdown-detection /usr/bin/shutdown-detection.real 2>&1
     echo "--- heartbeat/hangup markers ---"

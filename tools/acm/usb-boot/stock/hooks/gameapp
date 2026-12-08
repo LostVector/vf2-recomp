@@ -27,8 +27,8 @@ start() {
 
 stop() {
     echo "stop game supervisor" >>"${LOG_FILE}"
-    if [ -f /run/vf2-supervisor.pid ]; then
-        kill -TERM "$(cat /run/vf2-supervisor.pid)" 2>/dev/null
+    if [ -f /tmp/vf2/vf2-supervisor.pid ]; then
+        kill -TERM "$(cat /tmp/vf2/vf2-supervisor.pid)" 2>/dev/null
     fi
     # The supervisor is a shell script, so its comm is `sh`; the pid file is
     # the primary handle and this pattern is the fallback.

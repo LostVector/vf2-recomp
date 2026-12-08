@@ -20,9 +20,14 @@
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:$PATH
 export PATH
 
-log=/run/vf2-launch.log
-req=/run/vf2-request
-ack=/run/vf2-menu-stopped
+# State lives in /tmp/vf2, not /run: the stock root's overlay is remounted
+# read-only and has no tmpfs on /run (run 7), while /tmp (the /var/volatile
+# tmpfs) is writable. The supervisor uses the same directory.
+st=/tmp/vf2
+mkdir -p "$st" 2>/dev/null
+log=$st/vf2-launch.log
+req=$st/vf2-request
+ack=$st/vf2-menu-stopped
 
 uptime_s() {
     read up _ 2>/dev/null </proc/uptime
@@ -63,7 +68,7 @@ case "$rom" in
     done
     req_args=${req_args# }
 
-    tmp="/run/.vf2-request.$$"
+    tmp="$st/.vf2-request.$$"
     if printf '%s\n' "$req_args" >"$tmp" 2>/dev/null &&
             mv "$tmp" "$req" 2>/dev/null; then
         say "request written argv=$req_args"

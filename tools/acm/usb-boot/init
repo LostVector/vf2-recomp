@@ -30,6 +30,14 @@ uptime_s() {
     echo "${up:-?}"
 }
 
+# Empty-file marker that cannot abort PID 1. `: >FILE` is a special builtin, so
+# a failed redirection on it exits the shell (run 7: this killed the supervisor);
+# printf only fails the command. (The standalone path below defines its own
+# `mark` logger, so this helper is named differently.)
+empty_file() {
+    printf '' >"$1" 2>/dev/null
+}
+
 # Decide the mode before the first stick write so the marker names it. The
 # dispatch at the bottom uses the same value.
 choose_boot_mode() {
@@ -146,14 +154,16 @@ stock_mode() {
     # The nandc root is an overlayfs with a tmpfs upper, so it is normally
     # writable. Still give the pre-stock log its own tmpfs: the stock overlay
     # can be built even if the outer overlayfs failed and the squashfs was
-    # mounted read-only. The stock init mounts its own /run over this one.
+    # mounted read-only. This tmpfs is not carried into the stock root (the
+    # stock init does not mount /run either); run-time state there lives in
+    # /tmp/vf2, and these logs are only read before switch_root.
     $BB mount -t tmpfs -o size=16m tmpfs /run 2>/dev/null
 
     lines=/run/vf2-lines.log
     early=/run/vf2-early.log
     boot_mnt=/boot
-    : >"$lines" 2>/dev/null
-    : >"$early" 2>/dev/null
+    empty_file "$lines"
+    empty_file "$early"
 
     log() {
         echo "[$(uptime_s)] $*" >>"$lines" 2>/dev/null
@@ -300,7 +310,7 @@ stock_mode() {
             if $BB mount -t overlayfs overlayfs \
                 -o rw,lowerdir="$fb",upperdir="$fbu/fallbackupper" \
                 /fallbackroot 2>/dev/null; then
-                : >/fallbackroot/fastboot 2>/dev/null
+                empty_file /fallbackroot/fastboot
                 gen_fstab "$fb/etc/fstab" /fallbackroot/etc/fstab
                 echo "vf2: fallback root built on a tmpfs upper with /fastboot"
                 # The upper has to stay reachable in the new root; overlayfs
@@ -422,6 +432,34 @@ stock_mode() {
     log "install ID 50 art rc=$rc files=$art_count"
     [ $rc -eq 0 ] && [ "$art_count" -ge 20 ] || fail "art install failed rc=$rc files=$art_count"
 
+    # Compose the genre badge into our text-only ID 50 row. The stick ships the
+    # title text alone; the 40x40 badge is copied out of the unit's own
+    # lang/N/title_01.png here, while the overlay is still writable. This has to
+    # happen in init: the stock read-only-rootfs hook (S29) remounts the overlay
+    # read-only before gameapp runs, so a compose from the supervisor fails with
+    # EROFS. Cosmetic, so a failure is logged but does not trigger the fallback.
+    comp_ok=0
+    comp_bad=0
+    for lang in 0 1 2 3; do
+        t50=/newroot/usr/astro/images/lang/$lang/title_50.png
+        s01=/newroot/usr/astro/images/lang/$lang/title_01.png
+        if [ -f "$t50" ] && [ -f "$s01" ]; then
+            $home/compose-icon "$t50" "$s01" "$t50" 3 2 40 40 \
+                >/run/vf2-art-compose.log 2>&1
+            rc=$?
+            log "compose title_50 lang=$lang rc=$rc"
+            if [ $rc -eq 0 ]; then
+                comp_ok=$((comp_ok + 1))
+            else
+                comp_bad=$((comp_bad + 1))
+            fi
+        else
+            log "compose title_50 lang=$lang skipped (image missing)"
+            comp_bad=$((comp_bad + 1))
+        fi
+    done
+    log "compose title_50 ok=$comp_ok bad=$comp_bad"
+
     # Keep the /dev/root line (checkroot.sh reads it to learn the root mount
     # options) but add noauto so `mount -a` cannot stack the NAND root over the
     # overlay. /fastboot skips the root fsck; without it, checkroot.sh would
@@ -437,13 +475,13 @@ stock_mode() {
     log "verify fstab /dev/root noauto rc=$rc"
     [ $rc -eq 0 ] || fail "fstab /dev/root line missing noauto"
 
-    : >/newroot/fastboot
+    empty_file /newroot/fastboot
     rc=$?
     log "create /fastboot to skip root fsck rc=$rc"
     [ $rc -eq 0 ] || fail "/fastboot create failed"
 
     # Keep the stock emulator for the other ROM names.
-    : >/newroot/usr/astro/astro.real
+    empty_file /newroot/usr/astro/astro.real
     rc=$?
     log "create astro.real rc=$rc"
     $BB mount --bind /nandd/usr/astro/astro /newroot/usr/astro/astro.real
@@ -783,7 +821,7 @@ standalone_mode() {
     capture_display before
     capture_devices
     $BB cat "$early" | bootlog_append
-    : >"$early"
+    empty_file "$early"
 
     # Switch the panel to LCD the way the stock firmware does. The NAND u-boot
     # leaves the display in its HDMI-style default, so the raw framebuffer does
@@ -815,7 +853,7 @@ standalone_mode() {
     mark "display lcd 480x800 applied"
     capture_display after
     $BB cat "$early" | bootlog_append
-    : >"$early"
+    empty_file "$early"
 
     # The user's ROM lives on the FAT partition, which is mounted here at /boot.
     rom=

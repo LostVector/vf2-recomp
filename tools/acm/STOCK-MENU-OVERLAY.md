@@ -192,10 +192,10 @@ machine:
 - **MENU** — starts the stock watchers (`heartbeat-detect.sh astromenu`,
   `overcurrent-detect.sh 34 astromenu`) and the stock `astromenu` exactly as
   gameapp did. The menu owns the power switch here.
-- **SWITCH** — `astro` (the dispatcher) writes `/run/vf2-request` and waits.
+- **SWITCH** — `astro` (the dispatcher) writes `/tmp/vf2/vf2-request` and waits.
   The supervisor stops the watchers first, then the menu (SIGTERM, 2 s,
   SIGKILL), clears `/tmp/.heartbeat` and `/tmp/.app_hangup`, writes
-  `/run/vf2-menu-stopped` so the dispatcher can exit, and starts VF2.
+  `/tmp/vf2/vf2-menu-stopped` so the dispatcher can exit, and starts VF2.
 - **VF2** — VF2 runs at the standalone settings (same loader, same env, 4x
   MSAA, `--no-sound-board --detached-audio speaker`). The supervisor owns the
   power switch here.
@@ -203,8 +203,16 @@ machine:
   the menu; a stock menu exit with a nonzero status still goes through the
   stock `shutdown-detection`.
 
-State changes are logged to `/run/vf2-supervisor.log` and flushed to
+State changes are logged to `/tmp/vf2/vf2-supervisor.log` and flushed to
 `/boot/vf2-boot.log` only at a VF2 start and at a VF2 exit, one line each.
+
+All run-time state lives in `/tmp/vf2` (the `/var/volatile` tmpfs), not `/run`:
+the stock root's overlay is remounted read-only and has no tmpfs on `/run`, so
+run-7's writes there failed with EROFS. The same directory holds the request,
+the acknowledgement, the supervisor pid, the power log and the dispatcher's
+launch log. If it cannot be created the supervisor prints one warning to the
+console and `/tmp/.game.log` and still starts the menu; the power watcher gives
+up after three failed starts instead of retrying forever.
 
 ### Dispatcher
 
@@ -214,8 +222,8 @@ stock path and the menu stays resident.
 
 For `-b VF2` it copies the stock argv, minus `-d <fd>` (that descriptor belongs
 to the dispatcher process and means nothing once the menu is gone), to
-`/run/vf2-request`, then waits up to 5 s for the supervisor's
-`/run/vf2-menu-stopped` acknowledgement and exits 0. It never starts the
+`/tmp/vf2/vf2-request`, then waits up to 5 s for the supervisor's
+`/tmp/vf2/vf2-menu-stopped` acknowledgement and exits 0. It never starts the
 frontend itself.
 
 ### The `-d` protocol (reference, Phase 2)
@@ -292,9 +300,12 @@ Measured from the stock set:
   cap height, cap top at y=9 (baseline y=35). The stock row starts with a
   40 px red genre badge at x=3, y=2 and the name starts at x=46, so our text
   sits at x=46 and x=0..45 is transparent. The badge is **not shipped**: at
-  boot the supervisor copies it out of the unit's own
-  `lang/N/title_01.png` with `compose-icon` (the badge is identical in all
-  four language folders; measured alpha box 3,2–43,42).
+  boot `init` copies it out of the unit's own `lang/N/title_01.png` with
+  `compose-icon` (each row gets its own folder's badge; `lang/0` differs from
+  `lang/1`–`3` by a few pixels, measured alpha box 3,2–43,42). This runs in
+  `init`, while the overlay is
+  still writable; the stock read-only-rootfs hook remounts it read-only before
+  the menu starts, so a compose from the supervisor would fail with EROFS.
 - The typeface is **Source Han Sans JP Bold**
   (`usr/astro/datas/SourceHanSansJP-Bold.otf`, the font the menu itself
   loads). Rendered against stock `lang/1/title_01.png` it scores 0.81 IoU on
@@ -437,6 +448,11 @@ after them, so the first copy is the one to read if the boot later fails:
 [8.2] verify title.dat tail rc=0
 [8.2] verify title.dat blank lines rc=0 lines=38
 [8.2] install ID 50 art rc=0 files=20
+[8.2] compose title_50 lang=0 rc=0
+[8.2] compose title_50 lang=1 rc=0
+[8.2] compose title_50 lang=2 rc=0
+[8.2] compose title_50 lang=3 rc=0
+[8.2] compose title_50 ok=4 bad=0
 [8.2] generate fstab with /dev/root,noauto rc=0
 [8.2] verify fstab /dev/root noauto rc=0
 [8.2] create /fastboot to skip root fsck rc=0
@@ -483,12 +499,11 @@ start and one at the VF2 exit:
 [184.2] supervisor vf2 exit rc=0
 ```
 
-The full state machine log is `/run/vf2-supervisor.log` (tmpfs, gone on
+The full state machine log is `/tmp/vf2/vf2-supervisor.log` (tmpfs, gone on
 power-off):
 
 ```
-[121.5] supervisor start pid=524
-[121.6] art compose ok=4 bad=0
+[121.5] supervisor start pid=524 state=/tmp/vf2
 [121.6] power watcher pid=528
 [121.6] watchers started heartbeat=530 overcurrent=531
 [121.6] state MENU pid=533
@@ -527,7 +542,7 @@ executable could not be run. The `NNN - PLEASE SHUTDOWN` page is drawn by
 `show-error-msg`; only 1, 2, 3, 5, 6 and 7 have a specific reason string, and
 `004` is the generic page, so read the wrapper's number instead.
 
-`/run/vf2-supervisor.log` (tmpfs) has every state change and the frontend's
+`/tmp/vf2/vf2-supervisor.log` (tmpfs) has every state change and the frontend's
 own output goes to the stock menu's log at `/tmp/.game.log`, which is
 `/var/volatile/.game.log` on this root: `fb0: ...`, `vf2: stock argv: ...`,
 `stock: menu command fd N left open`, and the frame report.
@@ -555,7 +570,7 @@ opens exactly that node (and falls back to `/dev/input/event4`/`event5`, which
 do not exist) for the power switch.
 
 `S99vf2diag` runs after `S99first-startup`, waits 8 s for `astromenu`, and
-records `ps`, `/tmp/.game.log`, `/run/vf2-launch.log`, the heartbeat markers,
+records `ps`, `/tmp/.game.log`, `/tmp/vf2/vf2-launch.log`, the heartbeat markers,
 the poll and by-path state again, `read-misc status`, `title.dat`, the
 `shutdown-detection` wrapper pair, and the `astromenu` file descriptors. It
 then appends the whole diagnostic to `/boot/vf2-boot.log` with the same
@@ -623,13 +638,20 @@ that case out.
      block and the `--- ps ---` in `S99vf2diag` (the supervisor is a `sh`, the
      menu is `astromenu`).
    - No dispatcher entry in the wrapper report (or no `dispatcher start` line
-     in `/run/vf2-launch.log`) means the menu did not reach
+     in `/tmp/vf2/vf2-launch.log`) means the menu did not reach
      `/usr/astro/astro`; check that the dispatcher bind is still mounted
      (`--- mounts ---` in `S99vf2diag`) and that the entry's `-b` value is
      `VF2`.
+   - The menu never appears: `/tmp/.game.log` should name the supervisor's
+     problem. `vf2-supervisor: ... is not writable` means the state directory
+     could not be created; the supervisor still starts the menu by design, so
+     look further down the same file for a real error. `S99vf2diag` lists
+     `/tmp/vf2`. If the overlay block's `compose title_50 ... rc=` lines are
+     nonzero the badge was not composed (cosmetic; the title text is intact),
+     which is separate from the menu start.
    - A `supervisor vf2 start` line but no `supervisor vf2 exit` means the unit
      was powered off during VF2 (expected) or the supervisor died; the log in
-     `/run/vf2-supervisor.log` is gone after a power-off, so the frontend's
+     `/tmp/vf2/vf2-supervisor.log` is gone after a power-off, so the frontend's
      `/tmp/.game.log` output is the remaining evidence.
    - No `==== vf2 init start` block and no console marker means the nandc
      initramfs never loaded our squashfs; this is stick detection or timing,
@@ -724,5 +746,5 @@ problem; the console marker line gives the `rc` values.
   art.
 - The launch/exit lines assume a remount of `/boot` reaches the FAT superblock,
   which is the behaviour of this 3.4 kernel. If it does not, the line stays in
-  `/run/vf2-supervisor.log` and the `shutdown-detection` wrapper's block is the
+  `/tmp/vf2/vf2-supervisor.log` and the `shutdown-detection` wrapper's block is the
   remaining record.

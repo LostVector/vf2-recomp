@@ -73,7 +73,7 @@ done
 for d in "$runtime" "$stocklibs" "$src"; do
     [ -d "$d" ] || { echo "not a directory: $d" >&2; exit 2; }
 done
-for f in init run-vf2.sh env.sh asound.conf evlog.c compose-icon.c switchroot.c \
+for f in init run-vf2.sh env.sh asound.conf evlog.c compose-icon.c mqreset.c switchroot.c \
          vf2-supervisor stock/astro \
          stock/hooks/S94vf2diag stock/hooks/S99vf2diag \
          stock/hooks/gameapp stock/hooks/shutdown-detection; do
@@ -190,6 +190,14 @@ if arm-linux-gnueabihf-readelf -l "$stage/opt/vf2/compose-icon" | grep -q INTERP
     exit 1
 fi
 
+echo "== building vf2-mqreset"
+arm-linux-gnueabihf-gcc -O2 -static -mcpu=cortex-a7 "$src/mqreset.c" -o "$stage/opt/vf2/vf2-mqreset"
+file "$stage/opt/vf2/vf2-mqreset" | sed 's/^/   /'
+if arm-linux-gnueabihf-readelf -l "$stage/opt/vf2/vf2-mqreset" | grep -q INTERP; then
+    echo "vf2-mqreset is not static" >&2
+    exit 1
+fi
+
 echo "== writing squashfs"
 sq="$out/boot/batocera"
 mkdir -p "$out/boot"
@@ -211,6 +219,7 @@ echo "== checking squashfs contents"
 unsquashfs -ll "$sq" >/dev/null
 for f in sbin/init bin/busybox bin/sh lib/ld-linux-armhf.so.3 \
          opt/vf2/vf2-acm opt/vf2/evlog opt/vf2/compose-icon \
+         opt/vf2/vf2-mqreset \
          opt/vf2/switchroot \
          opt/vf2/run-vf2.sh opt/vf2/env.sh opt/vf2/asound.conf; do
     unsquashfs -ll "$sq" "$f" >/dev/null 2>&1 || { echo "missing $f" >&2; exit 1; }
@@ -318,8 +327,9 @@ cp "$src/asound.conf" "$tree/vf2/runtime/asound.conf"
 cp "$src/vf2-supervisor" "$tree/vf2/runtime/vf2-supervisor"
 cp "$stage/opt/vf2/evlog" "$tree/vf2/runtime/evlog"
 cp "$stage/opt/vf2/compose-icon" "$tree/vf2/runtime/compose-icon"
+cp "$stage/opt/vf2/vf2-mqreset" "$tree/vf2/runtime/vf2-mqreset"
 for f in ld-linux-armhf.so.3 libc.so.6 vf2-acm env.sh asound.conf \
-         vf2-supervisor evlog compose-icon; do
+         vf2-supervisor evlog compose-icon vf2-mqreset; do
     [ -f "$tree/vf2/runtime/$f" ] || { echo "missing vf2/runtime/$f" >&2; exit 1; }
 done
 for f in astro hooks/gameapp hooks/shutdown-detection \

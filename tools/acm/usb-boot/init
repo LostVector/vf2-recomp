@@ -498,11 +498,12 @@ stock_mode() {
                /newroot/usr/astro/vf2/vf2-acm \
                /newroot/usr/astro/vf2/compose-icon \
                /newroot/usr/astro/vf2/evlog \
+               /newroot/usr/astro/vf2/vf2-mqreset \
                /newroot/usr/astro/vf2/vf2-supervisor 2>/dev/null
     log "install runtime /usr/astro/vf2 rc=$rc"
     [ $rc -eq 0 ] || fail "runtime install failed rc=$rc"
-    for f in ld-linux-armhf.so.3 vf2-acm compose-icon evlog vf2-supervisor \
-             env.sh asound.conf; do
+    for f in ld-linux-armhf.so.3 vf2-acm compose-icon evlog vf2-mqreset \
+             vf2-supervisor env.sh asound.conf; do
         [ -f "/newroot/usr/astro/vf2/$f" ] || fail "runtime file $f missing"
     done
     [ -x /newroot/usr/astro/vf2/vf2-supervisor ] || fail "vf2-supervisor not executable"

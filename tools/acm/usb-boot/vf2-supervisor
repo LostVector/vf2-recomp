@@ -12,7 +12,7 @@
 #   MENU  - the stock watchers and astromenu run exactly as gameapp started
 #           them. The menu owns the power switch.
 #   SWITCH - astro (our dispatcher, still bound over /usr/astro/astro) wrote
-#           /run/vf2-request. Stop the watchers, stop the menu, clear its
+#           /tmp/vf2/vf2-request. Stop the watchers, stop the menu, clear its
 #           markers, acknowledge the dispatcher, start VF2.
 #   VF2   - VF2 runs at the standalone settings. The supervisor owns the power
 #           switch: on KEY_POWER release it stops VF2 and runs the stock
@@ -24,21 +24,33 @@
 # Stock games are untouched: the dispatcher execs astro.real and never asks the
 # supervisor for anything, so the menu stays resident.
 #
-# Nothing here writes NAND. State changes are logged to /run and flushed to the
-# stick only when VF2 starts and when it exits.
+# Nothing here writes NAND. State changes are logged under /tmp/vf2 and flushed
+# to the stick only when VF2 starts and when it exits.
+#
+# /tmp/vf2, not /run: the stock root's overlay is remounted read-only by
+# S29read-only-rootfs-hook and the stock root has no tmpfs on /run. A run-7
+# stick tried /run and every write failed with EROFS. Worse, `: >FILE` is a
+# special builtin, so its failed redirection makes busybox ash exit the whole
+# script -- that is why the menu never started. All state lives in /tmp/vf2
+# (the /var/volatile tmpfs) and marker writes use `printf`, never `: >`.
+# The ID 50 badge is composed in init, before the root goes read-only.
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
 
 home=/usr/astro
 rt=$home/vf2
-log=/run/vf2-supervisor.log
-req=/run/vf2-request
-ack=/run/vf2-menu-stopped
+st=/tmp/vf2
+log=$st/vf2-supervisor.log
+req=$st/vf2-request
+ack=$st/vf2-menu-stopped
+power=$st/vf2-power.log
 
 state=BOOT
 menu_pid=
 vf2_pid=
+ev_pid=
+ev_fail=0
 hb_pid=
 oc_pid=
 power_seen=0
@@ -49,6 +61,12 @@ stamp() {
 
 say() {
     echo "[$(stamp)] $*" >>"$log" 2>/dev/null
+}
+
+# Create an empty marker. `printf` is not a special builtin, so a failed
+# redirection only fails this command; `: >FILE` would exit the shell.
+mark() {
+    printf '' >"$1" 2>/dev/null
 }
 
 # One appended line on the stick, the same /boot-first form the bridge init
@@ -122,34 +140,9 @@ stop_watchers() {
     oc_pid=
 }
 
-# The ID 50 title row is our text only; the genre badge is the console's own
-# artwork, copied out of its stock title_01.png here at boot. No Sega art ships
-# on the stick. One compose per boot; 40x40 badge at x=3 y=2, text at x=46.
-compose_art() {
-    [ -e /run/vf2-art-composed ] && return 0
-    ok=0
-    bad=0
-    for lang in 0 1 2 3; do
-        title="$home/images/lang/$lang/title_50.png"
-        stock="$home/images/lang/$lang/title_01.png"
-        if [ ! -f "$title" ] || [ ! -f "$stock" ]; then
-            say "art compose lang=$lang skipped (title or stock image missing)"
-            bad=$((bad + 1))
-            continue
-        fi
-        if "$rt/compose-icon" "$title" "$stock" "$title" 3 2 40 40 \
-                >>"$log" 2>&1; then
-            say "art compose lang=$lang rc=0"
-            ok=$((ok + 1))
-        else
-            rc=$?
-            say "art compose lang=$lang rc=$rc"
-            bad=$((bad + 1))
-        fi
-    done
-    say "art compose ok=$ok bad=$bad"
-    : >/run/vf2-art-composed
-}
+# The ID 50 badge is composed in init, before the stock read-only-rootfs hook
+# remounts the overlay. Nothing is composed here: /usr/astro is read-only by the
+# time this runs, and the compose is a boot step, not a menu step.
 
 start_watchers() {
     /usr/bin/heartbeat-detect.sh astromenu >/dev/null 2>&1 &
@@ -165,6 +158,26 @@ start_menu() {
     menu_pid=$!
     state=MENU
     say "state MENU pid=$menu_pid"
+}
+
+# The power watcher is the only part that can fail without stopping the menu.
+# If evlog cannot start (no writable power log), record it and give up after
+# three tries so the loop cannot fork-storm. In MENU the stock menu still owns
+# the switch; only VF2 loses its supervisor-side power handling.
+start_power() {
+    [ "$ev_fail" -lt 3 ] || return 1
+    "$rt/evlog" -p >>"$power" 2>&1 &
+    ev_pid=$!
+    sleep 0.1
+    if alive "$ev_pid"; then
+        say "power watcher pid=$ev_pid"
+        return 0
+    fi
+    wait "$ev_pid" 2>/dev/null
+    ev_pid=
+    ev_fail=$((ev_fail + 1))
+    say "power watcher failed to start tries=$ev_fail"
+    return 1
 }
 
 start_vf2() {
@@ -199,7 +212,7 @@ transition_vf2() {
     menu_pid=
     rm -f /tmp/.heartbeat /tmp/.app_hangup
     say "menu markers cleared"
-    : >"$ack"
+    mark "$ack"
     if flush_to_stick "[$(stamp)] supervisor vf2 start argv=$req_args"; then
         say "vf2 start flushed to stick"
     else
@@ -213,12 +226,12 @@ transition_vf2() {
 # records the switch there and does not race it. In VF2 the supervisor owns it:
 # stop the game, then run the stock shutdown helper.
 power_check() {
-    [ -f /run/vf2-power.log ] || return 0
-    n=$(grep -c 'power code=116' /run/vf2-power.log 2>/dev/null)
+    [ -f "$power" ] || return 0
+    n=$(grep -c 'power code=116' "$power" 2>/dev/null)
     n=${n:-0}
     [ "$n" -gt "$power_seen" ] || return 0
     power_seen=$n
-    last=$(grep 'power code=116' /run/vf2-power.log 2>/dev/null | tail -n 1)
+    last=$(grep 'power code=116' "$power" 2>/dev/null | tail -n 1)
     case "$last" in
     *value=0)
         case "$state" in
@@ -242,26 +255,32 @@ power_check() {
     esac
 }
 
-say "supervisor start pid=$$"
-echo $$ >/run/vf2-supervisor.pid
-rm -f /run/vf2-power.log "$req" "$ack"
+mkdir -p "$st" 2>/dev/null
+if ! printf '' >>"$log" 2>/dev/null; then
+    echo "vf2-supervisor: $st is not writable; starting the menu anyway" >&2
+    echo "vf2-supervisor: $st is not writable; starting the menu anyway" \
+        >/dev/console 2>/dev/null
+    log=/dev/null
+fi
 
-compose_art
+say "supervisor start pid=$$ state=$st"
+echo $$ >"$st/vf2-supervisor.pid" 2>/dev/null
+rm -f "$power" "$req" "$ack" 2>/dev/null
 
-"$rt/evlog" -p >>/run/vf2-power.log 2>&1 &
-ev_pid=$!
-say "power watcher pid=$ev_pid"
+start_power
 
+# The menu is the reason this process exists; start it even if the power
+# watcher could not be set up.
 start_menu
 
 while :; do
     power_check
-    if ! alive "$ev_pid"; then
+    if [ -n "$ev_pid" ] && ! alive "$ev_pid"; then
         wait "$ev_pid" 2>/dev/null
-        say "power watcher died; restarting"
-        "$rt/evlog" -p >>/run/vf2-power.log 2>&1 &
-        ev_pid=$!
+        ev_pid=
+        say "power watcher died"
     fi
+    [ -n "$ev_pid" ] || start_power
     case "$state" in
     MENU)
         if [ -f "$req" ]; then

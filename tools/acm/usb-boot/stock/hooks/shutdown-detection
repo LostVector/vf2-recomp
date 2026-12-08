@@ -9,8 +9,10 @@
 
 real=/usr/bin/shutdown-detection.real
 code=$1
-log=/run/vf2-launch.log
-report=/run/vf2-shutdown.txt
+st=/tmp/vf2
+mkdir -p "$st" 2>/dev/null
+log=$st/vf2-launch.log
+report=$st/vf2-shutdown.txt
 
 stamp=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
 {

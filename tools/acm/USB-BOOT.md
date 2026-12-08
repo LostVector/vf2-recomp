@@ -85,10 +85,12 @@ so the frontend opens the ZIP but never deletes or rewrites it.
 | `bin/busybox`, `bin/sh` | stock ACM busybox 1.30.1, dynamically linked |
 | `lib/*` | glibc 2.36 runtime from `build/acm/runtime` |
 | `opt/vf2/vf2-acm` | archived known-good frontend, CRC32 `d40f78b7` |
-| `opt/vf2/evlog` | diagnostic input-event logger (not part of the release payload) |
+| `opt/vf2/evlog` | static input-event logger; `-p` is the supervisor's power watcher |
 | `opt/vf2/env.sh` | 106 environment variables from the archived run |
 | `opt/vf2/asound.conf` | private card-1 ALSA default |
 | `opt/vf2/run-vf2.sh` | loader + launch flags |
+| `opt/vf2/compose-icon` | static badge composer, run by init for ID 50 |
+| `opt/vf2/switchroot` | static `switch_root` helper used by the stock overlay path |
 | `boot`, `overlay`, `sys`, `proc`, `dev` | empty mount points required by the initramfs |
 
 `libMali.so`, `libasound.so.2`, and `mali.ko` are **not** in the payload. The

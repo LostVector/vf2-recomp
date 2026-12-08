@@ -10,8 +10,12 @@ images.
 Measured from the stock set (ID 1 and friends):
 
 * The list banner (lang/N/title_NN.png, 528x44) is cut-out art on a fully
-  transparent background. The name is black, its cap height is 26 px, the
-  first ink pixel sits at x=3 and the cap top at y=9 (baseline y=35).
+  transparent background. The name is black, its cap height is 26 px, and the
+  cap top sits at y=9 (baseline y=35). The stock row starts with a 40 px red
+  genre badge at x=3, y=2 and the name starts at x=46, so our text stays at
+  x=46 and x=0..45 stays transparent. The badge is not shipped: the device
+  copies the unit's own badge out of title_01.png into that gap at boot
+  (tools/acm/usb-boot/compose-icon.c).
 * The font is Source Han Sans JP Bold, the font the menu itself loads
   (usr/astro/datas/SourceHanSansJP-Bold.otf). Rendering "VIRTUA FIGHTER"
   with it and comparing the ink masks to stock title_01.png gives an IoU of
@@ -74,9 +78,12 @@ GLOW = (0, 90, 255, 255)
 
 LABEL = "VIRTUA FIGHTER 2"
 
-# Stock list-row metrics (see the module docstring).
+# Stock list-row metrics (see the module docstring). The stock row starts
+# with a 40 px genre badge at x=3, y=2; the name starts at x=46. The badge is
+# not shipped: the device composes the unit's own title_01.png badge into the
+# transparent gap at boot (tools/acm/usb-boot/compose-icon.c).
 ROW_CAP = 26
-ROW_LEFT = 3
+ROW_LEFT = 46
 ROW_TOP = 9
 ROW_CONDENSE = 0.91
 

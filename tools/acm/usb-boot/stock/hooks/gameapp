@@ -1,0 +1,62 @@
+#!/bin/sh
+# Overlay of the stock /etc/init.d/gameapp.
+#
+# It keeps the stock start sequence (the amixer lineout level and the gpio-keys
+# poll interval) and then starts the resident VF2 supervisor instead of the
+# stock StartGame shell. The supervisor runs the same heartbeat-detect and
+# overcurrent-detect watchers and the same astromenu binary; it also owns the
+# VF2 session and the power switch while VF2 runs. See vf2-supervisor.
+#
+# This script lives only in the overlay upper; the NAND copy is untouched.
+
+PROC=astromenu
+LOG_FILE=/tmp/.game.log
+SUP=/usr/astro/vf2/vf2-supervisor
+
+start() {
+    echo "start game supervisor" >>"${LOG_FILE}"
+    amixer -c 1 cset name='Lineout volume control' 40
+    echo 3 > /sys/devices/platform/gpio-keys-polled.0/input/input1/poll
+    if [ ! -x "${SUP}" ]; then
+        echo "vf2 supervisor missing: ${SUP}" >>"${LOG_FILE}"
+        return 1
+    fi
+    "${SUP}" >>"${LOG_FILE}" 2>&1 &
+    echo "vf2 supervisor started pid=$!" >>"${LOG_FILE}"
+}
+
+stop() {
+    echo "stop game supervisor" >>"${LOG_FILE}"
+    if [ -f /run/vf2-supervisor.pid ]; then
+        kill -TERM "$(cat /run/vf2-supervisor.pid)" 2>/dev/null
+    fi
+    # The supervisor is a shell script, so its comm is `sh`; the pid file is
+    # the primary handle and this pattern is the fallback.
+    for p in $(ps 2>/dev/null | awk '/[v]f2-supervisor/ {print $1}'); do
+        kill -TERM "$p" 2>/dev/null
+    done
+    killall -9 "${PROC}"
+    killall -9 vf2-acm
+    killall -9 ld-linux-armhf
+    killall -9 shutdown-detection
+    killall -9 evlog
+}
+
+case "$1" in
+start)
+    start
+    ;;
+stop)
+    stop
+    ;;
+restart | reload)
+    stop
+    start
+    ;;
+*)
+    echo "Usage: $0 {start|stop|restart}"
+    exit 1
+    ;;
+esac
+
+exit $?

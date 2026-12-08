@@ -1,9 +1,12 @@
 /*
  * evlog - log every input event from every /dev/input/event* device.
  *
- * Diagnostic helper for the AC Mini power switch. The release payload does
- * not ship this; it exists to find out which device carries KEY_POWER and
- * which value the switch actually sends.
+ * Diagnostic helper for the AC Mini power switch. Two modes:
+ *
+ *   evlog        every event, one line each (diagnostics)
+ *   evlog -p     only KEY_POWER, as "power code=116 value=N" (the resident
+ *                supervisor's power watcher; evdev delivers to every reader,
+ *                so this does not steal events from the menu or the frontend)
  *
  * Output is one line per event, flushed immediately:
  *
@@ -35,6 +38,7 @@ struct dev {
 
 static struct dev devs[MAX_DEV];
 static int ndev;
+static int power_only;
 
 static double monotonic(void)
 {
@@ -64,9 +68,11 @@ static void add_dev(const char *node)
         snprintf(d->name, sizeof(d->name), "?");
     ndev++;
 
-    fprintf(stdout, "[%12.6f] %s \"%s\" opened\n",
-            monotonic(), d->node, d->name);
-    fflush(stdout);
+    if (!power_only) {
+        fprintf(stdout, "[%12.6f] %s \"%s\" opened\n",
+                monotonic(), d->node, d->name);
+        fflush(stdout);
+    }
 }
 
 static void scan(void)
@@ -79,13 +85,16 @@ static void scan(void)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     struct pollfd pfd[MAX_DEV];
 
+    if (argc > 1 && strcmp(argv[1], "-p") == 0)
+        power_only = 1;
+
     setvbuf(stdout, NULL, _IOLBF, 0);
     scan();
-    if (ndev == 0)
+    if (ndev == 0 && !power_only)
         fprintf(stdout, "[%12.6f] no input devices yet\n", monotonic());
 
     for (;;) {
@@ -106,10 +115,16 @@ int main(void)
                 continue;
             struct input_event ev;
             while (read(devs[i].fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
-                fprintf(stdout,
-                        "[%12.6f] %s \"%s\" type=%u code=%u value=%d\n",
-                        monotonic(), devs[i].node, devs[i].name,
-                        ev.type, ev.code, ev.value);
+                if (power_only) {
+                    if (ev.type == EV_KEY && ev.code == KEY_POWER)
+                        fprintf(stdout, "power code=%u value=%d\n",
+                                ev.code, ev.value);
+                } else {
+                    fprintf(stdout,
+                            "[%12.6f] %s \"%s\" type=%u code=%u value=%d\n",
+                            monotonic(), devs[i].node, devs[i].name,
+                            ev.type, ev.code, ev.value);
+                }
             }
         }
         fflush(stdout);

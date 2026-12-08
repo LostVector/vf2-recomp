@@ -22,13 +22,16 @@ the end:
 `VIRTUA FIGHTER 2` is entry **No. 38**. Selecting it runs VF2. Holding Start
 and Coin together (the panel's **F1+F2**, the same pair the stock emulator uses
 for its in-game menu) for two seconds exits VF2 with status 0 and the stock menu
-returns to the list. Every other entry is handed to the untouched stock
-`astro` binary.
+comes back. Every other entry is handed to the untouched stock `astro` binary
+and keeps the menu resident.
 
-The stock menu still owns the power switch. Flipping it off during VF2 powers
-the console off exactly as it does during a stock game. The frontend does not
-read the power key, does not call `poweroff`, and does not touch the mixer,
-brightness, framebuffer, or disp sysfs.
+The menu is about 105 MB resident and VF2 needs about 135 MB, so the resident
+supervisor stops the menu (and its heartbeat/overcurrent watchers) while VF2
+runs and restarts it on exit; that is the stock startup path. The supervisor
+owns the power switch during VF2 and runs the stock `astro-shutdown`, so the
+normal "shutting down" screen and power-off still happen. The frontend itself
+does not read the power key, does not call `poweroff`, and does not touch the
+mixer, brightness, framebuffer, or disp sysfs.
 
 Boot without the stick for the untouched factory menu.
 
@@ -153,8 +156,12 @@ One FAT32 partition:
 /vf2/stock/images/                 ID 50 placeholder art (20 files)
 /vf2/stock/hooks/S94vf2diag        stock-side pre-mode diagnostic
 /vf2/stock/hooks/S99vf2diag        stock-side post-startup diagnostic
+/vf2/stock/hooks/gameapp           resident supervisor launcher
 /vf2/stock/hooks/shutdown-detection  stock error-handler status recorder
 /vf2/runtime/vf2-acm               frontend
+/vf2/runtime/vf2-supervisor        MENU/VF2 state machine + power owner
+/vf2/runtime/evlog                 static input watcher (evlog -p)
+/vf2/runtime/compose-icon          boot-time badge composer
 /vf2/runtime/ld-linux-armhf.so.3   glibc 2.36 loader
 /vf2/runtime/lib*.so*              glibc runtime (8 libraries)
 /vf2/runtime/env.sh                106 archived performance variables
@@ -165,57 +172,53 @@ Everything except `/roms/vf2.zip` is produced by
 `tools/acm/build-usb-boot.sh`. The ROM stays on the stick; the frontend opens
 it read-only and never rewrites it.
 
-## Dispatcher
+## Resident supervisor
 
-`tools/acm/usb-boot/stock/astro` replaces `/usr/astro/astro` in the overlay.
+Runs 4-6 all showed the same thing: the launch line reached the stick, then
+nothing — no `VF2 exit`, no wrapper report, and `004 - PLEASE SHUTDOWN` on the
+screen. `004` is `show-error-msg`'s generic page, so the status was outside
+1/2/3/5/6/7 (most likely a signal such as 137). The stock menu is about
+105 MB resident (it forks the game and stays alive) and the standalone VF2
+build peaked at about 135 MB. Keeping both alive is the difference from the
+standalone build that worked, so run 7 stops the menu instead of racing it.
 
-- It logs every launch (`rom=`, full argv) to `/run/vf2-launch.log`.
-- It writes a `dispatcher start argv=...` line to the stick for every launch,
-  and a `first VF2 launch` line once per boot. In the stock root both `/boot`
-  and `/mnt/vf2` are mounted read-only, so it tries `/boot` first, remounts the
-  explicit `/dev/sda1` form when the write fails, syncs, and restores
-  read-only. The outcome (`stick write ok ...` / `FAILED ...`) goes to
-  `/run/vf2-launch.log`.
-- For `-b VF2` (any case) it runs the bundled loader with
-  `--library-path /usr/astro/vf2:/usr/lib:/lib` (so the console's own
-  `libMali`/`libasound` are used), passes the stock argv through, sets
-  `VF2_STOCK_HOST=1` (no mixer writes), and **waits for the frontend as a
-  child**. It logs the child's exit status (`VF2 exit rc=N`) to `/run` and to
-  the stick, then copies the whole launch log to the stick and exits 0 so a
-  quit always returns to the menu: the stock error screen (the `NNN - PLEASE
-  SHUTDOWN` page) is never shown for our entry. The inherited `-d` fd is never
-  closed.
-- While the frontend runs it also keeps `/tmp/.heartbeat` fresh once a second
-  and, every two seconds, appends a `probe` line with the astromenu /
-  `show-error-msg` / `shutdown-detection` process counts and the
-  `.heartbeat` / `.app_hangup` markers.
-- For anything else it execs `/usr/astro/astro.real` unchanged.
+`tools/acm/usb-boot/stock/hooks/gameapp` replaces `/etc/init.d/gameapp` in the
+overlay. It keeps the stock start lines (the `amixer` lineout level and the
+gpio-keys poll interval of 3) and starts
+`/usr/astro/vf2/vf2-supervisor`, a small resident shell (plus the static
+`evlog` power watcher; about 1 MB together). The supervisor is the state
+machine:
 
-### Why the heartbeat touch is there
+- **MENU** — starts the stock watchers (`heartbeat-detect.sh astromenu`,
+  `overcurrent-detect.sh 34 astromenu`) and the stock `astromenu` exactly as
+  gameapp did. The menu owns the power switch here.
+- **SWITCH** — `astro` (the dispatcher) writes `/run/vf2-request` and waits.
+  The supervisor stops the watchers first, then the menu (SIGTERM, 2 s,
+  SIGKILL), clears `/tmp/.heartbeat` and `/tmp/.app_hangup`, writes
+  `/run/vf2-menu-stopped` so the dispatcher can exit, and starts VF2.
+- **VF2** — VF2 runs at the standalone settings (same loader, same env, 4x
+  MSAA, `--no-sound-board --detached-audio speaker`). The supervisor owns the
+  power switch here.
+- On a VF2 exit (the Start+Coin hold) the supervisor restarts the watchers and
+  the menu; a stock menu exit with a nonzero status still goes through the
+  stock `shutdown-detection`.
 
-`/usr/bin/heartbeat-detect.sh astromenu` (started by `gameapp`) reads
-`heartbeat-detect.conf` and kills astromenu with `SIGKILL` after five seconds
-without `/tmp/.heartbeat`, writing `/tmp/.app_hangup` first.
-`/tmp/.heartbeat` is written by `SdlGame::ThreadWatchDog`, a detached thread in
-`astromenu` that runs every second (fopen `/tmp/.heartbeat`, `fprintf("%d",
-SDL_GetTicks())`, fclose). Run 5 launched VF2 at 23.20 s and the stick never
-got a `VF2 exit` line: the menu died while the game kept running, which is
-the signature of a `killall astromenu` (a signal only the parent receives).
-The touch stops that kill in run 6.
+State changes are logged to `/run/vf2-supervisor.log` and flushed to
+`/boot/vf2-boot.log` only at a VF2 start and at a VF2 exit, one line each.
 
-### Run 5: `004` is the generic page
+### Dispatcher
 
-`gameapp` runs `./astromenu; shutdown-detection $?`, and the menu forks the
-game, so the status is the menu's own. In `show-error-msg` the strings are
-ordered `007`+`/tmp/.app_hangup`+`Watchdog triggered`, then `003`
-segmentation, `001` arithmetic, `002` chip ID, `005` security IC, `006`, then
-`004` and `[ERROR] Unknown error: %d.`; `004` is the fallback page. A
-heartbeat kill would normally print `007`, so run 5's `004` most likely came
-from a status outside 1/2/3/5/6/7 (a signal such as 137/139) with no marker
-file present. The probe lines and the wrapper's report exist to name it
-exactly.
+`tools/acm/usb-boot/stock/astro` replaces `/usr/astro/astro`. For anything but
+`-b VF2` it `exec`s `/usr/astro/astro.real` unchanged, so stock games keep the
+stock path and the menu stays resident.
 
-### The `-d` protocol
+For `-b VF2` it copies the stock argv, minus `-d <fd>` (that descriptor belongs
+to the dispatcher process and means nothing once the menu is gone), to
+`/run/vf2-request`, then waits up to 5 s for the supervisor's
+`/run/vf2-menu-stopped` acknowledgement and exits 0. It never starts the
+frontend itself.
+
+### The `-d` protocol (reference, Phase 2)
 
 The menu and the game exchange single bytes; the low nibble is the command and
 the high nibble an argument or reply status:
@@ -232,10 +235,24 @@ the high nibble an argument or reply status:
 
 `SdlGame::run` polls the fd with a 10 ms timeout and calls
 `astrocmd_recv_pause`, which reads one byte and treats `0x00` as "show the
-pause overlay"; it also sends `0x00` back when the menu asks the game to
-pause. The frontend now reads the fd non-blocking once per frame and logs any
-byte as `stock: menu command 0xNN`, so Phase 2 starts from the real wire
-format instead of a guess. Nothing is written back yet.
+pause overlay". The frontend still reads the inherited fd non-blocking once per
+frame and logs any byte as `stock: menu command 0xNN` when one is passed, but
+the supervisor launch has no menu socket, so Phase 2 starts from the decoded
+wire format rather than a guess.
+
+### Power switch
+
+`evlog -p` (the proven evlog watcher with a power-only filter) reports
+`KEY_POWER` (code 116) on the gpio-keys device. The supervisor reads its log
+every 200 ms:
+
+- **VF2**: on release (`value=0`) it stops VF2 (SIGTERM, 2 s, SIGKILL), then
+  runs `/usr/bin/astro-shutdown`, the stock helper, which shows
+  `images/shutting_down.png` and powers off.
+- **MENU**: it records the switch and leaves the shutdown to `astromenu`, which
+  already runs the same `astro-shutdown` path (run 5 proved it). That keeps
+  exactly one poweroff instead of two racing callers.
+
 
 ## Frontend changes
 
@@ -272,7 +289,12 @@ are cut-out artwork over the menu's light page.
 Measured from the stock set:
 
 - The list banner (`lang/N/title_NN.png`, 528x44) is black text with a 26 px
-  cap height, first ink pixel at x=3, cap top at y=9 (baseline y=35).
+  cap height, cap top at y=9 (baseline y=35). The stock row starts with a
+  40 px red genre badge at x=3, y=2 and the name starts at x=46, so our text
+  sits at x=46 and x=0..45 is transparent. The badge is **not shipped**: at
+  boot the supervisor copies it out of the unit's own
+  `lang/N/title_01.png` with `compose-icon` (the badge is identical in all
+  four language folders; measured alpha box 3,2–43,42).
 - The typeface is **Source Han Sans JP Bold**
   (`usr/astro/datas/SourceHanSansJP-Bold.otf`, the font the menu itself
   loads). Rendered against stock `lang/1/title_01.png` it scores 0.81 IoU on
@@ -329,7 +351,8 @@ docker exec acm-vf2-armv7 sh /tmp/build-usb-boot.sh \
   --stocklibs /work/vf2-recomp/build/acm/stock \
   --src /tmp/usb-src \
   --out /work/usb-boot-stock \
-  --kernel-config /work/usb-boot/diag/acm_config.txt
+  --kernel-config /work/usb-boot/diag/acm_config.txt \
+  --stb /work/vf2-recomp/third_party/stb
 ```
 
 The build refuses a kernel config without squashfs-xz, devtmpfs, tmpfs, ext4,
@@ -427,6 +450,7 @@ after them, so the first copy is the one to read if the boot later fails:
 [8.2] pre-switch nand nodes: /dev/nanda /dev/nandb ...
 [8.2] install stock diag hook S94vf2diag rc=0
 [8.2] install stock diag hook S99vf2diag rc=0
+[8.2] install gameapp supervisor rc=0
 [8.2] install shutdown-detection wrapper rc=0/0
 [8.2] flush before mount moves
 [8.2] flush boot log to /boot
@@ -451,26 +475,39 @@ cmdline=...
 ...
 ```
 
-After a launch the same file gets the dispatcher's own lines:
+After a launch the same file gets the supervisor's two lines, one at the VF2
+start and one at the VF2 exit:
 
 ```
-[123.0] dispatcher start argv=-b VF2 -o lcd -d 7 -e ...
-[123.0] stick write ok target=/boot
-[123.0] first VF2 launch argv=-b VF2 -o lcd -d 7 -e ...
-[125.0] probe astromenu=1 heartbeat=yes hangup=no error_msg=0 shutdown_detection=0
-[127.0] probe astromenu=1 heartbeat=yes hangup=no error_msg=0 shutdown_detection=0
-...
-[184.2] vf2 exit rc=0
-[184.2] stick write ok target=/boot
+[123.0] supervisor vf2 start argv=-b VF2 -o lcd -e none
+[184.2] supervisor vf2 exit rc=0
 ```
 
-The `probe` lines are the point of run 6: they say whether astromenu stayed
-alive while VF2 ran. `astromenu=0` means the menu died and the parent was
-killed; `error_msg=1` means the stock error page was started. If the menu
-dies, `shutdown_detection=1` follows and the wrapper appends its report.
+The full state machine log is `/run/vf2-supervisor.log` (tmpfs, gone on
+power-off):
 
-If the menu exits with a failure status, the `shutdown-detection` wrapper adds
-this before the stock error screen appears:
+```
+[121.5] supervisor start pid=524
+[121.6] art compose ok=4 bad=0
+[121.6] power watcher pid=528
+[121.6] watchers started heartbeat=530 overcurrent=531
+[121.6] state MENU pid=533
+[124.9] request argv=-b VF2 -o lcd -e none
+[124.9] watchers stopped
+[125.2] menu SIGTERM rc=0
+[125.3] menu markers cleared
+[125.3] vf2 start flushed to stick
+[125.3] state VF2 pid=545
+[184.1] vf2 exited rc=0
+[184.1] vf2 exit flushed to stick
+[184.2] watchers started heartbeat=560 overcurrent=561
+[184.2] state MENU pid=563
+```
+
+`stop_pid` logs SIGTERM/SIGKILL with the `kill` rc; a menu that ignores SIGTERM
+costs 2 s and escalates to SIGKILL. If the menu ever exits on its own with a
+failure status, the stock `shutdown-detection` path still runs, and the wrapper
+adds this before the stock error screen appears:
 
 ```
 [185.0] shutdown-detection code=139
@@ -490,10 +527,10 @@ executable could not be run. The `NNN - PLEASE SHUTDOWN` page is drawn by
 `show-error-msg`; only 1, 2, 3, 5, 6 and 7 have a specific reason string, and
 `004` is the generic page, so read the wrapper's number instead.
 
-`/run/vf2-launch.log` (tmpfs) has every launch line. The frontend's own log
-(`fb0: ...`, `vf2: stock argv: ...`, `stock: menu command fd N left open`,
-frame report) goes to the stock menu's log at `/tmp/.game.log`, which is
-`/var/volatile/.game.log` on this root.
+`/run/vf2-supervisor.log` (tmpfs) has every state change and the frontend's
+own output goes to the stock menu's log at `/tmp/.game.log`, which is
+`/var/volatile/.game.log` on this root: `fb0: ...`, `vf2: stock argv: ...`,
+`stock: menu command fd N left open`, and the frame report.
 
 ## Stock-side diagnostics
 
@@ -560,18 +597,18 @@ that case out.
    `==== vf2 stock diag` block must show `status:  user` and `astromenu` in
    `ps`.
 5. Boot again, select entry 38. VF2 must start upright at 480x800 with both
-   button rows, speaker audio, and the usual speed. The menu shows a short
-   blank/transition while VF2 initialises. The entry's tile should now sit on
-   the list background like the others (transparent art, dark text).
-6. Hold **F1+F2** for two seconds. VF2 must exit and the menu must return to
-   the list (no reboot, no power-off). A quick tap must not quit. If VF2
-   cannot start, the dispatcher still exits 0, so the menu returns to the list
-   instead of the `NNN - PLEASE SHUTDOWN` page; `vf2-boot.log` then has
-   `dispatcher start argv=...` and `VF2 exit rc=N`.
+   button rows, speaker audio, and the usual speed. The menu may show a short
+   blank/transition while the supervisor stops it and VF2 initialises. The
+   entry's tile should sit on the list background like the others, with the
+   stock red genre badge on the left and our text at the stock offset.
+6. Hold **F1+F2** for two seconds. VF2 must exit and the menu must come back
+   (no reboot, no power-off). A quick tap must not quit. If VF2 cannot start,
+   the supervisor logs the exit and restarts the menu; `vf2-boot.log` then has
+   `supervisor vf2 start argv=...` and `supervisor vf2 exit rc=N`.
 7. Launch a stock game (e.g. entry 1), play for a moment, and exit as usual.
    It must behave exactly as before; the dispatcher is only in the path.
-8. During VF2, flip the power switch off. The stock menu must power the unit
-   off cleanly. VF2 must not produce a `poweroff` call of its own.
+8. During VF2, flip the power switch off. The normal "shutting down" screen
+   must appear and the unit must power off. VF2 itself must not power off.
 9. Remove the stick and boot. The factory menu must come up with no VF2 entry
    and no overlay.
 10. Failure triage:
@@ -580,16 +617,20 @@ that case out.
      real status (`004` on screen is the generic label and does not identify
      it), and the `vf2 launch log` / `game log tail` above it say whether our
      dispatcher ran and what the frontend printed.
-   - No `dispatcher start` line at all means the menu did not reach
+   - `vf2-boot.log` has the two `supervisor ...` lines when the launch path was
+     reached. If the unit powers off before either line appears, the supervisor
+     never ran: check the `install gameapp supervisor rc=` line in the overlay
+     block and the `--- ps ---` in `S99vf2diag` (the supervisor is a `sh`, the
+     menu is `astromenu`).
+   - No dispatcher entry in the wrapper report (or no `dispatcher start` line
+     in `/run/vf2-launch.log`) means the menu did not reach
      `/usr/astro/astro`; check that the dispatcher bind is still mounted
      (`--- mounts ---` in `S99vf2diag`) and that the entry's `-b` value is
      `VF2`.
-   - `dispatcher start` but no `VF2 exit` means the dispatcher was killed
-     while the frontend ran (power-off, or `killall astro`). The `probe`
-     lines say whether the menu was still alive: `astromenu=1` throughout
-     means the menu survived; `astromenu=0` with `error_msg=1` means the
-     heartbeat or a crash took the menu down, and the wrapper report gives
-     the status.
+   - A `supervisor vf2 start` line but no `supervisor vf2 exit` means the unit
+     was powered off during VF2 (expected) or the supervisor died; the log in
+     `/run/vf2-supervisor.log` is gone after a power-off, so the frontend's
+     `/tmp/.game.log` output is the remaining evidence.
    - No `==== vf2 init start` block and no console marker means the nandc
      initramfs never loaded our squashfs; this is stick detection or timing,
      not the overlay.
@@ -618,7 +659,7 @@ that case out.
    - A log that stops after the pre-move flush means a mount move,
      `switchroot`, or the stock init failed.
 
-## Stock power switch
+## Power switch
 
 The switch is not a kernel power button. The stock path is:
 
@@ -630,19 +671,24 @@ The switch is not a kernel power button. The stock path is:
    `/sys/devices/platform/gpio-keys-polled.0/input/input1/poll` and starts
    `astromenu`.
 5. `astromenu`'s `KeyManager` opens
-   `/dev/input/by-path/platform-gpio-keys-polled.0-event` and calls
-   `/sbin/poweroff` when the switch is released.
+   `/dev/input/by-path/platform-gpio-keys-polled.0-event` and runs
+   `/usr/bin/astro-shutdown` (which calls `/sbin/poweroff`) when the switch is
+   released.
 
-Our overlay runs the stock `/sbin/init` unchanged. It does not modify
-`/etc/inittab`, `/etc/init.d`, `gameapp`, or `first-startup`; it only adds the
-two `S94vf2diag`/`S99vf2diag` hooks to `/etc/rcS.d` and the
-`shutdown-detection` wrapper in the overlay upper, and those do not touch the
-power path. It also creates the gpio by-path node early if udev has not. The
-nandc fallback also runs the stock init.
+Our overlay runs the stock `/sbin/init` unchanged. It replaces
+`/etc/init.d/gameapp` in the overlay upper with the supervisor launcher, adds
+the two `S94vf2diag`/`S99vf2diag` hooks and the `shutdown-detection` wrapper,
+and creates the gpio by-path node early if udev has not. The NAND copies are
+untouched and the nandc fallback runs the stock init.
+
+In **MENU** the menu still owns the switch exactly as above. In **VF2** the
+supervisor owns it: it stops VF2 and runs the same `/usr/bin/astro-shutdown`,
+so the user sees the normal screen and the Mini powers off. Only one of the two
+callers ever acts, so the unit cannot get two poweroff calls.
 
 If the console is in the **factory-test** menu (`read-misc status` is not
 `user`), `first-startup` starts `factory-test` and deliberately does not run
-`gameapp`, so the `astromenu` power-off handling is not active. That menu is
+`gameapp`, so neither the supervisor nor `astromenu` is running. That menu is
 not the stock game list. The ACM-CFW install's factory-menu power behavior was
 never confirmed; test it without the stick as the control.
 
@@ -665,14 +711,18 @@ problem; the console marker line gives the `rc` values.
 ## Known limitations (Phase 1)
 
 - The stock pause overlay (Resume/Save/Load/Exit) is not implemented. The
-  Start+Coin hold is a deliberate quit, not the stock pause menu. The
-  inherited `-d` fd is kept open, set non-blocking, and its bytes are logged
-  for Phase 2.
-- The dispatcher touching `/tmp/.heartbeat` is a stopgap: it keeps the stock
-  watchdog from killing the menu, but if the menu's own loop really is stuck,
-  the power switch handling stays stuck with it. The probe lines say which.
-- The art is placeholder text, not cabinet art.
-- The launch and exit log lines assume a remount of the `/boot` mount
-  reaches the FAT superblock, which is the behaviour of this 3.4 kernel. If it
-  does not, the line stays in `/run/vf2-launch.log` and the `shutdown-detection`
-  wrapper's block is the remaining record.
+  Start+Coin hold is a deliberate quit, not the stock pause menu. The `-d`
+  socket belongs to the menu process the supervisor stops, so Phase 2 needs a
+  supervisor-owned channel rather than the inherited fd.
+- Restarting the menu after VF2 reinitializes astromenu (audio, display, image
+  cache) every time. It is the stock startup path, but it costs a moment on
+  exit.
+- The overcurrent watcher is stopped for the whole VF2 session, so VF2 runs
+  without the stock overcurrent kill. `heartbeat-detect` is stopped too; with
+  no menu resident there is nothing for it to watch.
+- The art is placeholder text plus the console's own genre badge, not cabinet
+  art.
+- The launch/exit lines assume a remount of `/boot` reaches the FAT superblock,
+  which is the behaviour of this 3.4 kernel. If it does not, the line stays in
+  `/run/vf2-supervisor.log` and the `shutdown-detection` wrapper's block is the
+  remaining record.

@@ -190,6 +190,11 @@ public:
 class controls {
     std::vector<int> fds;
     bool keys[KEY_MAX+1]={};
+    // Stock astro requests its in-game menu when Start and Coin (the panel's
+    // F1 and F2) are held together; the menu then pauses the game. Use the
+    // same cabinet-reachable pair as a deliberate quit, but require a hold so
+    // a normal start/coin press during play cannot leave the game.
+    std::chrono::steady_clock::time_point quit_hold_start{};
 public:
     controls(){for(int n=0;n<32;n++){char p[64];std::snprintf(p,sizeof(p),"/dev/input/event%d",n);int fd=open(p,O_RDONLY|O_NONBLOCK);if(fd>=0){char name[128]={};ioctl(fd,EVIOCGNAME(sizeof(name)),name);std::fprintf(stderr,"Input %s: %s\n",p,name);fds.push_back(fd);}}}
     ~controls(){for(int fd:fds)close(fd);}
@@ -214,7 +219,14 @@ public:
         set(1,2,active(KEY_C)||active(KEY_Z)); // Kick
         set(1,0x10,active(KEY_DOWN));set(1,0x20,active(KEY_UP));set(1,0x40,active(KEY_RIGHT));set(1,0x80,active(KEY_LEFT));
 #endif
-        if(active(KEY_ESC)||active(KEY_POWER))stopping=1;
+        const bool quit_combo=active(KEY_F1)&&active(KEY_F2);
+        if(quit_combo){
+            if(quit_hold_start==std::chrono::steady_clock::time_point{})quit_hold_start=std::chrono::steady_clock::now();
+            else if(std::chrono::steady_clock::now()-quit_hold_start>=std::chrono::seconds(2))stopping=1;
+        }else quit_hold_start={};
+        // ESC stays as a development escape. The power switch belongs to the
+        // stock menu, so this frontend must not consume KEY_POWER.
+        if(active(KEY_ESC))stopping=1;
     }
 };
 class audio {
@@ -268,6 +280,9 @@ public:
             enqueued,played,(unsigned long long)played_samples,dropped);
     }
     bool open(){
+        // Stock mode: the stock boot scripts and the menu own the mixer. Never
+        // change volume or routing when the stock menu launched us.
+        if(!std::getenv("VF2_STOCK_HOST")){
         // Match the stock gameapp's analog-codec initialization. Preserve a
         // nonzero setting; the RAM kernel commonly starts with this muted.
         snd_ctl_t *ctl=nullptr;
@@ -309,6 +324,7 @@ public:
                 if(snd_ctl_elem_write(ctl,value)<0)std::fprintf(stderr,"ALSA route failed: %s\n",r.name);
             }
             snd_ctl_close(ctl);
+        }
         }
         const char *name=getenv("VF2_PCM");if(!name)name="default";
         int e=snd_pcm_open(&pcm,name,SND_PCM_STREAM_PLAYBACK,0);
@@ -619,9 +635,56 @@ private:
     std::thread worker;
 };
 }
+// The stock menu sets the panel up before launching a game; record what it
+// gave us. Read-only: this frontend never writes the framebuffer or disp sysfs.
+static void log_fb_mode(){
+    auto slurp=[](const char *path){
+        std::string text;
+        int fd=open(path,O_RDONLY);
+        if(fd>=0){
+            char buf[256];
+            const ssize_t n=read(fd,buf,sizeof buf-1);
+            close(fd);
+            if(n>0){
+                buf[n]=0;
+                for(ssize_t i=0;i<n;i++)if(buf[i]=='\n')buf[i]=' ';
+                text.assign(buf,size_t(n));
+            }
+        }
+        return text;
+    };
+    std::fprintf(stderr,"fb0: virtual_size=%s stride=%s mode=%s modes=%s\n",
+        slurp("/sys/class/graphics/fb0/virtual_size").c_str(),
+        slurp("/sys/class/graphics/fb0/stride").c_str(),
+        slurp("/sys/class/graphics/fb0/mode").c_str(),
+        slurp("/sys/class/graphics/fb0/modes").c_str());
+}
+// The stock menu and the game talk over the -d socket one byte at a time:
+// low nibble = command (0 pause, 1 reset, 2 save, 3 load, 8 display,
+// 15 none), high nibble = argument or reply status. 0x00 is the pause /
+// menu request from either side. Phase 1 only records what the menu sends,
+// so the pause overlay can be implemented without guessing at the wire
+// format; nothing is written back yet.
+static int stock_pause_fd=-1;
+static void poll_stock_menu(){
+    if(stock_pause_fd<0)return;
+    unsigned char cmd=0;
+    ssize_t n=read(stock_pause_fd,&cmd,1);
+    if(n==1)std::fprintf(stderr,"stock: menu command 0x%02x\n",cmd);
+    else if(n<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR)
+        std::fprintf(stderr,"stock: menu command read errno=%d\n",errno);
+}
 int main(int argc,char **argv){
+    // The stock menu execs this frontend with its own argv. Record it verbatim
+    // on stderr; gameapp sends that to /tmp/.game.log, which the diagnostic
+    // hooks copy to the stick.
+    std::fprintf(stderr,"vf2: stock argv:");
+    for(int a=1;a<argc;a++)std::fprintf(stderr," %s",argv[a]);
+    std::fputc('\n',stderr);
     arm_cpu_samples cpu_samples;
     std::string rom,capture,scriptpath,load_state_path,save_state_path,detached_audio;bool headless=false,mute=false,probe=false,uncapped=false,release_rom=false,release_state=false,no_sound_board=false,simulation_only=false,graphics_only=false;uint64_t frames=0,report_every=300;int rotate=0;unsigned draw_count=1,draw_period=1;
+    // The stock menu passes its own child-command socket as -d. Phase 1 keeps
+    // the inherited fd open and logs what arrives; see poll_stock_menu.
     std::vector<unsigned long long> capture_frames;
 #ifdef MODEL2_ORIGINAL
     std::string nvram_path;
@@ -654,7 +717,33 @@ int main(int argc,char **argv){
         else if(a=="--simulation-only"){simulation_only=true;mute=true;uncapped=true;}
         else if(a=="--graphics-only"){graphics_only=true;mute=true;uncapped=true;}
         else if(a=="--frames")frames=strtoull(next(),nullptr,10);else if(a=="--capture")capture=next();else if(a=="--capture-frames"){std::string v=next();size_t p=0;for(;;){size_t c=v.find(',',p);std::string tok=v.substr(p,c==std::string::npos?std::string::npos:c-p);if(!tok.empty())capture_frames.push_back(std::strtoull(tok.c_str(),nullptr,10));if(c==std::string::npos)break;p=c+1;}}else if(a=="--script")scriptpath=next();else if(a=="--rotate")rotate=atoi(next());
-        else if(rom.empty()&&a[0]!='-')rom=a;else{std::fprintf(stderr,"Unknown argument %s\n",a.c_str());return 2;}
+        // Stock astro argv: `-b <rom> -o lcd|hdmi -d <fd> -e <n> -w <n>`.
+        // The dispatcher supplies the ROM path as the first positional
+        // argument and passes the stock options through; absorb them so they
+        // cannot be mistaken for unknown frontend flags.
+        else if(a=="-b"||a=="--rom-name"){next();}
+        else if(a=="-o"||a=="--display"){const std::string v=next();
+            // The stock menu passes either the lcd_para word or its value.
+            if(v=="lcd"||v=="0")rotate=270;else if(v=="hdmi"||v=="1")rotate=0;}
+        else if(a=="-d"||a=="--socket-fd"){stock_pause_fd=std::atoi(next());}
+        else if(a=="-e"||a=="--effect"||a=="-w"||a=="--wallpaper"||a=="-s"||a=="--state"){next();}
+        else if(a=="-a"||a=="--angle"){rotate=std::atoi(next());}
+        else if(a=="-z"||a=="--freeze"||a=="-v"||a=="-h"||a=="--help"){}
+        // Any other stock option is ignored rather than fatal: the menu owns
+        // the command line and a new option must not stop the game from
+        // starting. Drop a following value too, so it is not mistaken for the
+        // ROM path.
+        else if(rom.empty()&&a[0]!='-')rom=a;
+        else{
+            std::fprintf(stderr,"vf2: ignoring stock argument %s\n",a.c_str());
+            if(i+1<argc&&argv[i+1][0]!='-')std::fprintf(stderr,"vf2: ignoring its value %s\n",argv[++i]);
+        }
+    }
+    log_fb_mode();
+    if(stock_pause_fd>=0){
+        int fl=fcntl(stock_pause_fd,F_GETFL,0);
+        if(fl>=0)fcntl(stock_pause_fd,F_SETFL,fl|O_NONBLOCK);
+        std::fprintf(stderr,"stock: menu command fd %d left open (non-blocking read)\n",stock_pause_fd);
     }
 #ifdef MODEL2_ORIGINAL
     if((rom.empty()&&!probe)||(rotate!=0&&rotate!=90&&rotate!=180&&rotate!=270)){
@@ -1112,6 +1201,7 @@ int main(int argc,char **argv){
     if(pipeline)std::fprintf(stderr,"Pipeline: next simulation overlaps current %s; CPU phase reports remaining wait\n",snapshot_render?"render preparation and presentation":"presentation");
     if(std::getenv("VF2_CPU_SAMPLES_RENDER")&&!cpu_samples.start_thread())return 1;
     for(;!stopping&&(!frames||f<frames);f++){
+        poll_stock_menu();
         timing.begin();
         auto phase=clock::now();
         const auto frame_start=phase;

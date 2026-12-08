@@ -1,0 +1,486 @@
+#!/bin/sh
+# Resident VF2 supervisor, installed as /usr/astro/vf2/vf2-supervisor and
+# started by the overlaid /etc/init.d/gameapp.
+#
+# Why: the stock menu keeps a 105 MB astromenu resident while a game runs, and
+# the VF2 frontend needs about 135 MB. Runs 4-6 died with the generic
+# "004 - PLEASE SHUTDOWN" page within two seconds of the launch, and keeping
+# both alive is the difference from the standalone build that worked. So this
+# one small shell (plus the static evlog watcher, about 1 MB together) owns the
+# game session instead of the stock gameapp shell:
+#
+#   MENU  - the stock watchers and astromenu run exactly as gameapp started
+#           them. The menu owns the power switch.
+#   SWITCH - astro (our dispatcher, still bound over /usr/astro/astro) wrote
+#           /tmp/vf2/vf2-request. Stop the watchers, stop the menu, clear its
+#           markers, acknowledge the dispatcher, start VF2.
+#   VF2   - VF2 runs at the standalone settings. The supervisor owns the power
+#           switch: on KEY_POWER release it stops VF2 and runs the stock
+#           /usr/bin/astro-shutdown, so the user sees the normal "shutting
+#           down" screen and the Mini powers off.
+#   On a VF2 exit (the Start+Coin hold) go back to MENU. The stock display
+#   daemon (disptrans) is reset first: astromenu's display thread blocks in
+#   request_msg() until disptrans answers, and a launch killed mid-handshake
+#   leaves the daemon waiting for a completion message VF2 never sends (run 8:
+#   the panel stayed on VF2's last frame). Then the watchers and astromenu are
+#   restarted the way gameapp does. Full state snapshots are flushed to the
+#   stick 3 s and 10 s after the menu restart so a hang there is visible.
+#
+# Stock games are untouched: the dispatcher execs astro.real and never asks the
+# supervisor for anything, so the menu stays resident.
+#
+# Nothing here writes NAND. State changes are logged under /tmp/vf2 and flushed
+# to the stick when VF2 starts, when it exits, and (as a full log copy) 3 s and
+# 10 s after the menu restart that follows a VF2 exit.
+#
+# /tmp/vf2, not /run: the stock root's overlay is remounted read-only by
+# S29read-only-rootfs-hook and the stock root has no tmpfs on /run. A run-7
+# stick tried /run and every write failed with EROFS. Worse, `: >FILE` is a
+# special builtin, so its failed redirection makes busybox ash exit the whole
+# script -- that is why the menu never started. All state lives in /tmp/vf2
+# (the /var/volatile tmpfs) and marker writes use `printf`, never `: >`.
+# The ID 50 badge is composed in init, before the root goes read-only.
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+home=/usr/astro
+rt=$home/vf2
+st=/tmp/vf2
+log=$st/vf2-supervisor.log
+req=$st/vf2-request
+ack=$st/vf2-menu-stopped
+power=$st/vf2-power.log
+
+state=BOOT
+menu_pid=
+vf2_pid=
+ev_pid=
+ev_fail=0
+hb_pid=
+oc_pid=
+power_seen=0
+snap_t0=
+snap_stage=0
+
+stamp() {
+    cut -d' ' -f1 /proc/uptime 2>/dev/null
+}
+
+# Whole seconds of uptime, for the post-VF2 snapshot deadlines.
+uptime_s() {
+    read up _ 2>/dev/null </proc/uptime
+    echo "${up%%.*}"
+}
+
+say() {
+    echo "[$(stamp)] $*" >>"$log" 2>/dev/null
+}
+
+# Create an empty marker. `printf` is not a special builtin, so a failed
+# redirection only fails this command; `: >FILE` would exit the shell.
+mark() {
+    printf '' >"$1" 2>/dev/null
+}
+
+# One appended line on the stick, the same /boot-first form the bridge init
+# uses. /boot is normally rw in the stock root; remount only if a write fails.
+flush_to_stick() {
+    for target in /boot /mnt/vf2; do
+        [ -d "$target" ] || continue
+        if echo "$1" >>"$target/vf2-boot.log" 2>/dev/null; then
+            sync
+            return 0
+        fi
+        mount -o remount,rw /dev/sda1 "$target" 2>/dev/null
+        if echo "$1" >>"$target/vf2-boot.log" 2>/dev/null; then
+            sync
+            mount -o remount,ro /dev/sda1 "$target" 2>/dev/null
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Copy the whole supervisor log to the stick. The one-line transition records
+# stay in vf2-boot.log; this file is overwritten at each snapshot so it always
+# holds the latest state.
+flush_log_copy() {
+    for target in /boot /mnt/vf2; do
+        [ -d "$target" ] || continue
+        if cp "$log" "$target/vf2-supervisor.log" 2>/dev/null; then
+            sync
+            return 0
+        fi
+        mount -o remount,rw /dev/sda1 "$target" 2>/dev/null
+        if cp "$log" "$target/vf2-supervisor.log" 2>/dev/null; then
+            sync
+            mount -o remount,ro /dev/sda1 "$target" 2>/dev/null
+            return 0
+        fi
+    done
+    return 1
+}
+
+# PIDs of the stock display daemon. Exact match, so disptrans-cli and the
+# supervisor are never hit.
+disptrans_pids() {
+    ps w 2>/dev/null | awk '$NF == "/usr/bin/disptrans" || $NF == "disptrans" {print $1}'
+}
+
+# astromenu keeps a display thread that sends a request to disptrans and waits
+# for the reply before it clears and presents the frame. disptrans answers, then
+# waits for a completion message (id 3) from the caller. Killing the menu mid
+# handshake leaves the daemon in that wait: the next astromenu blocks in
+# request_msg() and the panel keeps the last game frame. Reset the daemon and
+# its two message queues so the restarted menu starts from the boot state.
+reset_display() {
+    pids=$(disptrans_pids)
+    say "display reset: disptrans pids=${pids:-none}"
+    for pid in $pids; do
+        kill -TERM "$pid" 2>/dev/null
+    done
+    i=0
+    while [ -n "$(disptrans_pids)" ] && [ "$i" -lt 15 ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+    pids=$(disptrans_pids)
+    if [ -n "$pids" ]; then
+        for pid in $pids; do
+            kill -KILL "$pid" 2>/dev/null
+        done
+        say "display reset: disptrans SIGKILL sent"
+        sleep 0.3
+        pids=$(disptrans_pids)
+    fi
+    say "display reset: disptrans stopped pids=${pids:-none}"
+
+    "$rt/vf2-mqreset"
+    say "display reset: mqreset rc=$?"
+
+    if [ -f /etc/init.d/disptrans-start ]; then
+        sh /etc/init.d/disptrans-start
+    else
+        /usr/bin/disptrans
+    fi
+    say "display reset: disptrans-start rc=$?"
+
+    i=0
+    while [ -z "$(disptrans_pids)" ] && [ "$i" -lt 15 ]; do
+        sleep 0.2
+        i=$((i + 1))
+    done
+    pids=$(disptrans_pids)
+    if [ -n "$pids" ]; then
+        say "display reset: disptrans running pid=$pids"
+    else
+        say "display reset: disptrans NOT running"
+    fi
+}
+
+# Evidence for the next run if the menu does not come back. Appended to the
+# supervisor log only; snapshot() copies the log to the stick. Keep each
+# command non-fatal: this runs on the return path and must never wedge it.
+snap_data() {
+    tag=$1
+    say "=== snapshot $tag state=$state menu_pid=$menu_pid ==="
+    ps w >>"$log" 2>/dev/null
+    if alive "$menu_pid"; then
+        say "menu alive wchan=$(cat "/proc/$menu_pid/wchan" 2>/dev/null)"
+        say "menu syscall=$(cat "/proc/$menu_pid/syscall" 2>/dev/null)"
+        {
+            echo "--- menu status ---"
+            cat "/proc/$menu_pid/status"
+            echo "--- menu fd ---"
+            ls -l "/proc/$menu_pid/fd"
+        } >>"$log" 2>/dev/null
+    else
+        say "menu NOT alive"
+    fi
+    for pid in $(disptrans_pids); do
+        say "disptrans pid=$pid wchan=$(cat "/proc/$pid/wchan" 2>/dev/null) syscall=$(cat "/proc/$pid/syscall" 2>/dev/null)"
+    done
+    {
+        echo "--- game log tail ---"
+        tail -n 30 /tmp/.game.log
+        echo "--- dmesg tail ---"
+        dmesg | tail -n 40
+        echo "--- meminfo ---"
+        grep -E 'MemTotal|MemFree|MemAvailable|SwapTotal|SwapFree' /proc/meminfo
+        echo "--- vf2 state dir ---"
+        ls -l "$st"
+    } >>"$log" 2>/dev/null
+    for f in /sys/class/disp/disp/attr/* /sys/class/graphics/fb0/blank \
+             /sys/class/graphics/fb0/modes /sys/class/graphics/fb0/mode \
+             /sys/class/graphics/fb0/rotate /sys/class/graphics/fb0/name; do
+        [ -e "$f" ] || continue
+        say "$f=$(head -c 200 "$f" 2>/dev/null)"
+    done
+    say "=== end snapshot $tag ==="
+}
+
+snapshot() {
+    snap_data "$1"
+    if flush_log_copy; then
+        say "snapshot $1 log flushed to stick"
+    else
+        say "snapshot $1 log flush FAILED"
+    fi
+}
+
+# A zombie is not alive; /proc/PID/stat still lists it. The shell reaps it with
+# wait when it polls the state machine.
+alive() {
+    [ -n "$1" ] || return 1
+    [ -d "/proc/$1" ] || return 1
+    ! grep -q ') Z' "/proc/$1/stat" 2>/dev/null
+}
+
+stop_pid() {
+    pid=$1
+    name=$2
+    if alive "$pid"; then
+        kill -TERM "$pid" 2>/dev/null
+        say "$name SIGTERM rc=$?"
+        i=0
+        while alive "$pid" && [ "$i" -lt 10 ]; do
+            sleep 0.2
+            i=$((i + 1))
+        done
+        if alive "$pid"; then
+            kill -KILL "$pid" 2>/dev/null
+            say "$name SIGKILL rc=$?"
+            i=0
+            while alive "$pid" && [ "$i" -lt 10 ]; do
+                sleep 0.1
+                i=$((i + 1))
+            done
+        fi
+    fi
+    wait "$pid" 2>/dev/null
+}
+
+# The stock watchers are a shell script each; overcurrent-detect.sh also runs
+# the overcurrent-detect binary as a child. Kill the tracked shells and any
+# surviving overcurrent-detect by name so it cannot kill the menu behind us.
+stop_watchers() {
+    for pid in $hb_pid $oc_pid; do
+        kill -TERM "$pid" 2>/dev/null
+    done
+    for pid in $(ps 2>/dev/null | awk '/[o]vercurrent-detect/ {print $1}'); do
+        kill -TERM "$pid" 2>/dev/null
+    done
+    sleep 0.3
+    for pid in $hb_pid $oc_pid \
+               $(ps 2>/dev/null | awk '/[o]vercurrent-detect|[h]eartbeat-detect\.sh/ {print $1}'); do
+        kill -KILL "$pid" 2>/dev/null
+    done
+    say "watchers stopped"
+    hb_pid=
+    oc_pid=
+}
+
+# The ID 50 badge is composed in init, before the stock read-only-rootfs hook
+# remounts the overlay. Nothing is composed here: /usr/astro is read-only by the
+# time this runs, and the compose is a boot step, not a menu step.
+
+start_watchers() {
+    /usr/bin/heartbeat-detect.sh astromenu >/dev/null 2>&1 &
+    hb_pid=$!
+    /usr/bin/overcurrent-detect.sh 34 astromenu >/dev/null 2>&1 &
+    oc_pid=$!
+    say "watchers started heartbeat=$hb_pid overcurrent=$oc_pid"
+}
+
+start_menu() {
+    start_watchers
+    ( cd "$home" && exec ./astromenu ) >>/tmp/.game.log 2>&1 &
+    menu_pid=$!
+    state=MENU
+    say "state MENU pid=$menu_pid"
+}
+
+# The power watcher is the only part that can fail without stopping the menu.
+# If evlog cannot start (no writable power log), record it and give up after
+# three tries so the loop cannot fork-storm. In MENU the stock menu still owns
+# the switch; only VF2 loses its supervisor-side power handling.
+start_power() {
+    [ "$ev_fail" -lt 3 ] || return 1
+    "$rt/evlog" -p >>"$power" 2>&1 &
+    ev_pid=$!
+    sleep 0.1
+    if alive "$ev_pid"; then
+        say "power watcher pid=$ev_pid"
+        return 0
+    fi
+    wait "$ev_pid" 2>/dev/null
+    ev_pid=
+    ev_fail=$((ev_fail + 1))
+    say "power watcher failed to start tries=$ev_fail"
+    return 1
+}
+
+start_vf2() {
+    args=$1
+    (
+        cd /tmp || cd /
+        . "$rt/env.sh"
+        VF2_STOCK_HOST=1
+        ALSA_CONFIG_PATH="$rt/asound.conf"
+        HOME=/tmp
+        export VF2_STOCK_HOST ALSA_CONFIG_PATH HOME
+        # Same launch as the working standalone build (run 4/5): the stock
+        # `-o lcd` already maps to 270, and the explicit --rotate 270 after it
+        # pins the cabinet's upright panel even if the menu ever passes hdmi.
+        exec "$rt/ld-linux-armhf.so.3" \
+            --library-path "$rt:/usr/lib:/lib" \
+            "$rt/vf2-acm" /mnt/vf2/roms/vf2.zip $args \
+            --no-sound-board --detached-audio speaker --report-every 300 \
+            --rotate 270
+    ) >>/tmp/.game.log 2>&1 &
+    vf2_pid=$!
+    state=VF2
+    say "state VF2 pid=$vf2_pid argv=$args"
+}
+
+transition_vf2() {
+    req_args=$1
+    state=SWITCH
+    say "request argv=$req_args"
+    stop_watchers
+    stop_pid "$menu_pid" menu
+    menu_pid=
+    rm -f /tmp/.heartbeat /tmp/.app_hangup
+    say "menu markers cleared"
+    mark "$ack"
+    if flush_to_stick "[$(stamp)] supervisor vf2 start argv=$req_args"; then
+        say "vf2 start flushed to stick"
+    else
+        say "vf2 start flush FAILED"
+    fi
+    start_vf2 "$req_args"
+}
+
+# Only one poweroff on the console. In MENU the stock menu already runs
+# astro-shutdown itself (that is the path run 5 proved), so the supervisor only
+# records the switch there and does not race it. In VF2 the supervisor owns it:
+# stop the game, then run the stock shutdown helper.
+power_check() {
+    [ -f "$power" ] || return 0
+    n=$(grep -c 'power code=116' "$power" 2>/dev/null)
+    n=${n:-0}
+    [ "$n" -gt "$power_seen" ] || return 0
+    power_seen=$n
+    last=$(grep 'power code=116' "$power" 2>/dev/null | tail -n 1)
+    case "$last" in
+    *value=0)
+        case "$state" in
+        MENU)
+            say "power in MENU: stock menu owns the shutdown"
+            ;;
+        VF2|SWITCH|BOOT)
+            say "power in $state: supervisor owns the shutdown"
+            stop_pid "$vf2_pid" vf2
+            vf2_pid=
+            state=SHUTDOWN
+            /usr/bin/astro-shutdown
+            say "astro-shutdown returned rc=$?"
+            sleep 5
+            ;;
+        esac
+        ;;
+    *)
+        say "power press $last"
+        ;;
+    esac
+}
+
+mkdir -p "$st" 2>/dev/null
+if ! printf '' >>"$log" 2>/dev/null; then
+    echo "vf2-supervisor: $st is not writable; starting the menu anyway" >&2
+    echo "vf2-supervisor: $st is not writable; starting the menu anyway" \
+        >/dev/console 2>/dev/null
+    log=/dev/null
+fi
+
+say "supervisor start pid=$$ state=$st"
+echo $$ >"$st/vf2-supervisor.pid" 2>/dev/null
+rm -f "$power" "$req" "$ack" 2>/dev/null
+
+start_power
+
+# The menu is the reason this process exists; start it even if the power
+# watcher could not be set up.
+start_menu
+
+while :; do
+    power_check
+    if [ -n "$ev_pid" ] && ! alive "$ev_pid"; then
+        wait "$ev_pid" 2>/dev/null
+        ev_pid=
+        say "power watcher died"
+    fi
+    [ -n "$ev_pid" ] || start_power
+    case "$state" in
+    MENU)
+        if [ -f "$req" ]; then
+            req_args=$(head -n 1 "$req" 2>/dev/null)
+            rm -f "$req"
+            transition_vf2 "$req_args"
+        elif ! alive "$menu_pid"; then
+            wait "$menu_pid" 2>/dev/null
+            rc=$?
+            menu_pid=
+            say "menu exited rc=$rc"
+            stop_watchers
+            if [ "$rc" -ne 0 ]; then
+                flush_to_stick "[$(stamp)] supervisor menu exit rc=$rc"
+                /usr/bin/shutdown-detection "$rc"
+                say "shutdown-detection returned rc=$?"
+                sleep 5
+                start_menu
+            else
+                say "menu exit 0: supervisor stops"
+                kill "$ev_pid" 2>/dev/null
+                exit 0
+            fi
+        fi
+        ;;
+    VF2)
+        if ! alive "$vf2_pid"; then
+            wait "$vf2_pid" 2>/dev/null
+            rc=$?
+            vf2_pid=
+            say "vf2 exited rc=$rc"
+            if flush_to_stick "[$(stamp)] supervisor vf2 exit rc=$rc"; then
+                say "vf2 exit flushed to stick"
+            else
+                say "vf2 exit flush FAILED"
+            fi
+            rm -f "$ack"
+            # Capture the display state VF2 left before resetting anything.
+            snap_data vf2-exit
+            reset_display
+            start_menu
+            snap_t0=$(uptime_s)
+            snap_stage=0
+        fi
+        ;;
+    esac
+
+    # The menu must be visibly up within a few seconds; if it is not, these
+    # two snapshots are the only evidence after the unit is powered off.
+    if [ -n "$snap_t0" ] && [ "$state" = MENU ]; then
+        now=$(uptime_s)
+        if [ "$snap_stage" -eq 0 ] && [ "$now" -ge $((snap_t0 + 3)) ]; then
+            snapshot menu-3s
+            snap_stage=1
+        elif [ "$snap_stage" -eq 1 ] && [ "$now" -ge $((snap_t0 + 10)) ]; then
+            snapshot menu-10s
+            snap_stage=2
+            snap_t0=
+        fi
+    fi
+    sleep 0.2
+done

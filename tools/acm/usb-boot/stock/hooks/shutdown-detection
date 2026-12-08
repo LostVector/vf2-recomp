@@ -1,0 +1,60 @@
+#!/bin/sh
+# Diagnostic wrapper installed over the stock /usr/bin/shutdown-detection,
+# which gameapp runs as `shutdown-detection $?` after astromenu exits.
+#
+# It records the real exit status, the VF2 launch log and the tail of the
+# game log on the FAT stick, then hands over to the untouched stock script.
+# Nothing here changes what the stock handler does; it only adds a record that
+# survives a reboot, because /run and /tmp do not.
+
+real=/usr/bin/shutdown-detection.real
+code=$1
+st=/tmp/vf2
+mkdir -p "$st" 2>/dev/null
+log=$st/vf2-launch.log
+report=$st/vf2-shutdown.txt
+
+stamp=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
+{
+    echo "[${stamp:-?}] shutdown-detection code=${code:-?}"
+    echo "--- ps ---"
+    ps 2>&1
+    echo "--- vf2 launch log ---"
+    cat "$log" 2>/dev/null
+    echo "--- game log tail ---"
+    tail -n 40 /tmp/.game.log 2>/dev/null
+    echo "--- markers ---"
+    ls -l /tmp/.heartbeat /tmp/.app_hangup /tmp/.e005 /tmp/.e006 2>&1
+    echo "--- end ---"
+} >"$report" 2>/dev/null
+cat "$report" >>"$log" 2>/dev/null
+
+# In the stock root /boot is the sda1 mount; /mnt/vf2 is a read-only bind of
+# the same FAT. Try /boot first and record what happened, because the run-5
+# wrapper's write never appeared on the stick.
+if [ "${code:-0}" != 0 ] || grep -q 'VF2' "$log" 2>/dev/null; then
+    for target in /boot /mnt/vf2; do
+        [ -d "$target" ] || continue
+        if cat "$report" >>"$target/vf2-boot.log" 2>/dev/null; then
+            sync
+            echo "[${stamp:-?}] shutdown-detection report ok target=$target" \
+                >>"$log" 2>/dev/null
+            break
+        fi
+        mount -o remount,rw /dev/sda1 "$target" 2>/dev/null \
+            || mount -o remount,rw "$target" 2>/dev/null
+        rc=$?
+        if cat "$report" >>"$target/vf2-boot.log" 2>/dev/null; then
+            sync
+            echo "[${stamp:-?}] shutdown-detection report ok target=$target remount_rc=$rc" \
+                >>"$log" 2>/dev/null
+            mount -o remount,ro /dev/sda1 "$target" 2>/dev/null
+            break
+        fi
+        echo "[${stamp:-?}] shutdown-detection report FAILED target=$target remount_rc=$rc" \
+            >>"$log" 2>/dev/null
+    done
+fi
+
+[ -x "$real" ] || exit 0
+exec "$real" "$@"

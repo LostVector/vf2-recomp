@@ -1,0 +1,73 @@
+#!/bin/sh
+#
+# Diagnostic hook installed by the VF2 stick overlay into the overlay upper
+# only. It runs after S99first-startup, i.e. after the stock mode decision and
+# the gameapp start, waits for astromenu to settle, records what is running,
+# and then appends the whole diagnostic to the FAT stick with the same
+# remount/sync/remount-readonly discipline as the bridge init.
+#
+# Nothing here writes NAND.
+
+LOG=/tmp/vf2-diag.log
+
+sleep 8
+
+{
+    echo "==== vf2 stock diag (post-startup) uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null) ===="
+    echo "--- processes ---"
+    for p in astromenu gameapp button-detection factory-test udevd \
+             heartbeat-detect.sh overcurrent-detect.sh shutdown-detection \
+             vf2-supervisor evlog; do
+        echo "$p: $(pidof "$p" 2>/dev/null)"
+    done
+    ps w 2>&1 || ps 2>&1
+    echo "--- vf2 supervisor ---"
+    echo "pid file: $(cat /tmp/vf2/vf2-supervisor.pid 2>/dev/null)"
+    cat /tmp/vf2/vf2-supervisor.log 2>&1
+    echo "--- /tmp/vf2 ---"
+    ls -l /tmp/vf2 2>&1
+    echo "--- game log ---"
+    cat /tmp/.game.log 2>&1
+    echo "--- /tmp and /var/volatile (same file) ---"
+    readlink /tmp 2>&1
+    echo "--- vf2 launch log ---"
+    cat /tmp/vf2/vf2-launch.log 2>&1
+    echo "--- stock error handler ---"
+    ls -l /usr/bin/shutdown-detection /usr/bin/shutdown-detection.real 2>&1
+    echo "--- heartbeat/hangup markers ---"
+    ls -l /tmp/.heartbeat /tmp/.app_hangup /tmp/.over_current 2>&1
+    echo "--- gpio poll now ---"
+    cat /sys/devices/platform/gpio-keys-polled.0/input/input*/poll 2>&1
+    echo "--- by-path now ---"
+    ls -l /dev/input/by-path 2>&1
+    for d in /dev/input/by-path/*; do
+        [ -e "$d" ] && echo "$d resolves"
+    done
+    echo "--- read-misc status again ---"
+    read-misc status 2>&1
+    echo "--- title.dat tail now ---"
+    wc -l /usr/astro/datas/title.dat 2>&1
+    tail -4 /usr/astro/datas/title.dat 2>&1
+    echo "--- astromenu process ---"
+    for p in $(pidof astromenu 2>/dev/null); do
+        echo "pid $p comm=$(cat /proc/$p/comm 2>/dev/null)"
+        echo "cwd=$(readlink /proc/$p/cwd 2>/dev/null)"
+        ls -l /proc/$p/fd 2>&1
+    done
+    echo "--- fallback marker ---"
+    cat /overlay/FALLBACK 2>&1
+} >>"$LOG" 2>&1
+
+if mount -o remount,rw /boot 2>/dev/null; then
+    {
+        echo "==== vf2 stock diag flush uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null) ===="
+        cat "$LOG" 2>/dev/null
+        echo "--- mounts at diag flush ---"
+        cat /proc/mounts 2>&1
+    } >>/boot/vf2-boot.log 2>&1
+    sync
+    mount -o remount,ro /boot 2>/dev/null
+    echo "vf2diag: stock-side log appended to the stick"
+else
+    echo "vf2diag: could not remount /boot rw"
+fi >/dev/console 2>&1

@@ -1,0 +1,99 @@
+#!/bin/sh
+# Dispatcher installed over the stock menu's /usr/astro/astro.
+#
+# The stock astromenu starts a game with
+#   astro -b <romName> -o <lcd|hdmi> -d <fd> -e <n> -w <n>
+# from /usr/astro. For the VF2 entry this script hands the session to the
+# resident /usr/astro/vf2/vf2-supervisor and returns; every other ROM name is
+# handed unchanged to the stock binary, preserved as astro.real.
+#
+# The supervisor, not this script, runs VF2. It has to: the stock menu is about
+# 105 MB resident and VF2 needs about 135 MB, and runs 4-6 died with the generic
+# "004 - PLEASE SHUTDOWN" page within two seconds of the launch. The supervisor
+# stops the menu (and its heartbeat/overcurrent watchers) before it starts VF2,
+# then restarts the stock menu when VF2 exits.
+#
+# The request carries the stock argv minus `-d <fd>`: that descriptor belongs to
+# this process and is meaningless once the menu is gone. The supervisor starts
+# VF2 at the standalone settings that worked.
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin:$PATH
+export PATH
+
+# State lives in /tmp/vf2, not /run: the stock root's overlay is remounted
+# read-only and has no tmpfs on /run (run 7), while /tmp (the /var/volatile
+# tmpfs) is writable. The supervisor uses the same directory.
+st=/tmp/vf2
+mkdir -p "$st" 2>/dev/null
+log=$st/vf2-launch.log
+req=$st/vf2-request
+ack=$st/vf2-menu-stopped
+
+uptime_s() {
+    read up _ 2>/dev/null </proc/uptime
+    echo "${up:-?}"
+}
+
+say() {
+    echo "[$(uptime_s)] $*" >>"$log" 2>/dev/null
+}
+
+say "dispatcher start argv=$*"
+
+rom=
+prev=
+for a in "$@"; do
+    [ "$prev" = "-b" ] && rom=$a
+    prev=$a
+done
+
+say "launch rom=${rom:-?} argv=$*"
+
+case "$rom" in
+[Vv][Ff]2)
+    # Drop -d and its value. Keep everything else; the supervisor passes the
+    # line back to the frontend unquoted, so this assumes the stock values
+    # (lcd/hdmi, none, numbers) contain no whitespace.
+    req_args=
+    skip=
+    for a in "$@"; do
+        if [ "$skip" = 1 ]; then
+            skip=
+            continue
+        fi
+        case "$a" in
+        -d) skip=1 ;;
+        *) req_args="$req_args $a" ;;
+        esac
+    done
+    req_args=${req_args# }
+
+    tmp="$st/.vf2-request.$$"
+    if printf '%s\n' "$req_args" >"$tmp" 2>/dev/null &&
+            mv "$tmp" "$req" 2>/dev/null; then
+        say "request written argv=$req_args"
+    else
+        rm -f "$tmp" 2>/dev/null
+        say "request write FAILED; leaving the menu in place"
+        exit 0
+    fi
+
+    # The supervisor acknowledges only after the menu is dead, so this script
+    # can stay alive (as an orphan) long enough for the screen to be handed
+    # over without the menu drawing over VF2. Give up after 5 s; the supervisor
+    # owns the launch either way.
+    i=0
+    while [ ! -e "$ack" ] && [ "$i" -lt 50 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if [ -e "$ack" ]; then
+        say "supervisor acknowledged; dispatcher done"
+    else
+        say "no supervisor acknowledgement after 5 s"
+    fi
+    exit 0
+    ;;
+esac
+
+exec /usr/astro/astro.real "$@"

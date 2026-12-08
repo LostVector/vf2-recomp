@@ -90,6 +90,7 @@ so the frontend opens the ZIP but never deletes or rewrites it.
 | `opt/vf2/asound.conf` | private card-1 ALSA default |
 | `opt/vf2/run-vf2.sh` | loader + launch flags |
 | `opt/vf2/compose-icon` | static badge composer, run by init for ID 50 |
+| `opt/vf2/vf2-mqreset` | static helper that unlinks the display daemon's two message queues |
 | `opt/vf2/switchroot` | static `switch_root` helper used by the stock overlay path |
 | `boot`, `overlay`, `sys`, `proc`, `dev` | empty mount points required by the initramfs |
 
@@ -161,10 +162,10 @@ docker exec acm-vf2-armv7 sh /tmp/build-usb-boot.sh \
 ```
 
 The source copy is now the whole `tools/acm/usb-boot/` directory: the build
-also needs `compose-icon.c`, `evlog.c`, `switchroot.c`, the supervisor, the
-dispatcher and the stock hooks for the stock-menu payload. `--stb` points at
-`stb_image.h`; the default only works when the script is run from the repo
-checkout, not from `/tmp`.
+also needs `compose-icon.c`, `evlog.c`, `mqreset.c`, `switchroot.c`, the
+supervisor, the dispatcher and the stock hooks for the stock-menu payload.
+`--stb` points at `stb_image.h`; the default only works when the script is run
+from the repo checkout, not from `/tmp`.
 
 `--kernel-config` is the `.config` embedded in the ACM-CFW uImage. The build
 refuses to run unless that config enables squashfs xz, devtmpfs, tmpfs, ext4,

@@ -1,0 +1,307 @@
+#!/bin/sh
+# Resident VF2 supervisor, installed as /usr/astro/vf2/vf2-supervisor and
+# started by the overlaid /etc/init.d/gameapp.
+#
+# Why: the stock menu keeps a 105 MB astromenu resident while a game runs, and
+# the VF2 frontend needs about 135 MB. Runs 4-6 died with the generic
+# "004 - PLEASE SHUTDOWN" page within two seconds of the launch, and keeping
+# both alive is the difference from the standalone build that worked. So this
+# one small shell (plus the static evlog watcher, about 1 MB together) owns the
+# game session instead of the stock gameapp shell:
+#
+#   MENU  - the stock watchers and astromenu run exactly as gameapp started
+#           them. The menu owns the power switch.
+#   SWITCH - astro (our dispatcher, still bound over /usr/astro/astro) wrote
+#           /run/vf2-request. Stop the watchers, stop the menu, clear its
+#           markers, acknowledge the dispatcher, start VF2.
+#   VF2   - VF2 runs at the standalone settings. The supervisor owns the power
+#           switch: on KEY_POWER release it stops VF2 and runs the stock
+#           /usr/bin/astro-shutdown, so the user sees the normal "shutting
+#           down" screen and the Mini powers off.
+#   On a VF2 exit (the Start+Coin hold) go back to MENU, restarting the
+#   watchers and astromenu the way gameapp does.
+#
+# Stock games are untouched: the dispatcher execs astro.real and never asks the
+# supervisor for anything, so the menu stays resident.
+#
+# Nothing here writes NAND. State changes are logged to /run and flushed to the
+# stick only when VF2 starts and when it exits.
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+home=/usr/astro
+rt=$home/vf2
+log=/run/vf2-supervisor.log
+req=/run/vf2-request
+ack=/run/vf2-menu-stopped
+
+state=BOOT
+menu_pid=
+vf2_pid=
+hb_pid=
+oc_pid=
+power_seen=0
+
+stamp() {
+    cut -d' ' -f1 /proc/uptime 2>/dev/null
+}
+
+say() {
+    echo "[$(stamp)] $*" >>"$log" 2>/dev/null
+}
+
+# One appended line on the stick, the same /boot-first form the bridge init
+# uses. /boot is normally rw in the stock root; remount only if a write fails.
+flush_to_stick() {
+    for target in /boot /mnt/vf2; do
+        [ -d "$target" ] || continue
+        if echo "$1" >>"$target/vf2-boot.log" 2>/dev/null; then
+            sync
+            return 0
+        fi
+        mount -o remount,rw /dev/sda1 "$target" 2>/dev/null
+        if echo "$1" >>"$target/vf2-boot.log" 2>/dev/null; then
+            sync
+            mount -o remount,ro /dev/sda1 "$target" 2>/dev/null
+            return 0
+        fi
+    done
+    return 1
+}
+
+# A zombie is not alive; /proc/PID/stat still lists it. The shell reaps it with
+# wait when it polls the state machine.
+alive() {
+    [ -n "$1" ] || return 1
+    [ -d "/proc/$1" ] || return 1
+    ! grep -q ') Z' "/proc/$1/stat" 2>/dev/null
+}
+
+stop_pid() {
+    pid=$1
+    name=$2
+    if alive "$pid"; then
+        kill -TERM "$pid" 2>/dev/null
+        say "$name SIGTERM rc=$?"
+        i=0
+        while alive "$pid" && [ "$i" -lt 10 ]; do
+            sleep 0.2
+            i=$((i + 1))
+        done
+        if alive "$pid"; then
+            kill -KILL "$pid" 2>/dev/null
+            say "$name SIGKILL rc=$?"
+            i=0
+            while alive "$pid" && [ "$i" -lt 10 ]; do
+                sleep 0.1
+                i=$((i + 1))
+            done
+        fi
+    fi
+    wait "$pid" 2>/dev/null
+}
+
+# The stock watchers are a shell script each; overcurrent-detect.sh also runs
+# the overcurrent-detect binary as a child. Kill the tracked shells and any
+# surviving overcurrent-detect by name so it cannot kill the menu behind us.
+stop_watchers() {
+    for pid in $hb_pid $oc_pid; do
+        kill -TERM "$pid" 2>/dev/null
+    done
+    for pid in $(ps 2>/dev/null | awk '/[o]vercurrent-detect/ {print $1}'); do
+        kill -TERM "$pid" 2>/dev/null
+    done
+    sleep 0.3
+    for pid in $hb_pid $oc_pid \
+               $(ps 2>/dev/null | awk '/[o]vercurrent-detect|[h]eartbeat-detect\.sh/ {print $1}'); do
+        kill -KILL "$pid" 2>/dev/null
+    done
+    say "watchers stopped"
+    hb_pid=
+    oc_pid=
+}
+
+# The ID 50 title row is our text only; the genre badge is the console's own
+# artwork, copied out of its stock title_01.png here at boot. No Sega art ships
+# on the stick. One compose per boot; 40x40 badge at x=3 y=2, text at x=46.
+compose_art() {
+    [ -e /run/vf2-art-composed ] && return 0
+    ok=0
+    bad=0
+    for lang in 0 1 2 3; do
+        title="$home/images/lang/$lang/title_50.png"
+        stock="$home/images/lang/$lang/title_01.png"
+        if [ ! -f "$title" ] || [ ! -f "$stock" ]; then
+            say "art compose lang=$lang skipped (title or stock image missing)"
+            bad=$((bad + 1))
+            continue
+        fi
+        if "$rt/compose-icon" "$title" "$stock" "$title" 3 2 40 40 \
+                >>"$log" 2>&1; then
+            say "art compose lang=$lang rc=0"
+            ok=$((ok + 1))
+        else
+            rc=$?
+            say "art compose lang=$lang rc=$rc"
+            bad=$((bad + 1))
+        fi
+    done
+    say "art compose ok=$ok bad=$bad"
+    : >/run/vf2-art-composed
+}
+
+start_watchers() {
+    /usr/bin/heartbeat-detect.sh astromenu >/dev/null 2>&1 &
+    hb_pid=$!
+    /usr/bin/overcurrent-detect.sh 34 astromenu >/dev/null 2>&1 &
+    oc_pid=$!
+    say "watchers started heartbeat=$hb_pid overcurrent=$oc_pid"
+}
+
+start_menu() {
+    start_watchers
+    ( cd "$home" && exec ./astromenu ) >>/tmp/.game.log 2>&1 &
+    menu_pid=$!
+    state=MENU
+    say "state MENU pid=$menu_pid"
+}
+
+start_vf2() {
+    args=$1
+    (
+        cd /tmp || cd /
+        . "$rt/env.sh"
+        VF2_STOCK_HOST=1
+        ALSA_CONFIG_PATH="$rt/asound.conf"
+        HOME=/tmp
+        export VF2_STOCK_HOST ALSA_CONFIG_PATH HOME
+        # Same launch as the working standalone build (run 4/5): the stock
+        # `-o lcd` already maps to 270, and the explicit --rotate 270 after it
+        # pins the cabinet's upright panel even if the menu ever passes hdmi.
+        exec "$rt/ld-linux-armhf.so.3" \
+            --library-path "$rt:/usr/lib:/lib" \
+            "$rt/vf2-acm" /mnt/vf2/roms/vf2.zip $args \
+            --no-sound-board --detached-audio speaker --report-every 300 \
+            --rotate 270
+    ) >>/tmp/.game.log 2>&1 &
+    vf2_pid=$!
+    state=VF2
+    say "state VF2 pid=$vf2_pid argv=$args"
+}
+
+transition_vf2() {
+    req_args=$1
+    state=SWITCH
+    say "request argv=$req_args"
+    stop_watchers
+    stop_pid "$menu_pid" menu
+    menu_pid=
+    rm -f /tmp/.heartbeat /tmp/.app_hangup
+    say "menu markers cleared"
+    : >"$ack"
+    if flush_to_stick "[$(stamp)] supervisor vf2 start argv=$req_args"; then
+        say "vf2 start flushed to stick"
+    else
+        say "vf2 start flush FAILED"
+    fi
+    start_vf2 "$req_args"
+}
+
+# Only one poweroff on the console. In MENU the stock menu already runs
+# astro-shutdown itself (that is the path run 5 proved), so the supervisor only
+# records the switch there and does not race it. In VF2 the supervisor owns it:
+# stop the game, then run the stock shutdown helper.
+power_check() {
+    [ -f /run/vf2-power.log ] || return 0
+    n=$(grep -c 'power code=116' /run/vf2-power.log 2>/dev/null)
+    n=${n:-0}
+    [ "$n" -gt "$power_seen" ] || return 0
+    power_seen=$n
+    last=$(grep 'power code=116' /run/vf2-power.log 2>/dev/null | tail -n 1)
+    case "$last" in
+    *value=0)
+        case "$state" in
+        MENU)
+            say "power in MENU: stock menu owns the shutdown"
+            ;;
+        VF2|SWITCH|BOOT)
+            say "power in $state: supervisor owns the shutdown"
+            stop_pid "$vf2_pid" vf2
+            vf2_pid=
+            state=SHUTDOWN
+            /usr/bin/astro-shutdown
+            say "astro-shutdown returned rc=$?"
+            sleep 5
+            ;;
+        esac
+        ;;
+    *)
+        say "power press $last"
+        ;;
+    esac
+}
+
+say "supervisor start pid=$$"
+echo $$ >/run/vf2-supervisor.pid
+rm -f /run/vf2-power.log "$req" "$ack"
+
+compose_art
+
+"$rt/evlog" -p >>/run/vf2-power.log 2>&1 &
+ev_pid=$!
+say "power watcher pid=$ev_pid"
+
+start_menu
+
+while :; do
+    power_check
+    if ! alive "$ev_pid"; then
+        wait "$ev_pid" 2>/dev/null
+        say "power watcher died; restarting"
+        "$rt/evlog" -p >>/run/vf2-power.log 2>&1 &
+        ev_pid=$!
+    fi
+    case "$state" in
+    MENU)
+        if [ -f "$req" ]; then
+            req_args=$(head -n 1 "$req" 2>/dev/null)
+            rm -f "$req"
+            transition_vf2 "$req_args"
+        elif ! alive "$menu_pid"; then
+            wait "$menu_pid" 2>/dev/null
+            rc=$?
+            menu_pid=
+            say "menu exited rc=$rc"
+            stop_watchers
+            if [ "$rc" -ne 0 ]; then
+                flush_to_stick "[$(stamp)] supervisor menu exit rc=$rc"
+                /usr/bin/shutdown-detection "$rc"
+                say "shutdown-detection returned rc=$?"
+                sleep 5
+                start_menu
+            else
+                say "menu exit 0: supervisor stops"
+                kill "$ev_pid" 2>/dev/null
+                exit 0
+            fi
+        fi
+        ;;
+    VF2)
+        if ! alive "$vf2_pid"; then
+            wait "$vf2_pid" 2>/dev/null
+            rc=$?
+            vf2_pid=
+            say "vf2 exited rc=$rc"
+            if flush_to_stick "[$(stamp)] supervisor vf2 exit rc=$rc"; then
+                say "vf2 exit flushed to stick"
+            else
+                say "vf2 exit flush FAILED"
+            fi
+            rm -f "$ack"
+            start_menu
+        fi
+        ;;
+    esac
+    sleep 0.2
+done

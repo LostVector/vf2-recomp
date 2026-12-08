@@ -457,9 +457,17 @@ stock_mode() {
     $BB cp -f /boot/vf2/runtime/* /newroot/usr/astro/vf2/
     rc=$?
     $BB chmod 0755 /newroot/usr/astro/vf2/ld-linux-armhf.so.3 \
-               /newroot/usr/astro/vf2/vf2-acm 2>/dev/null
+               /newroot/usr/astro/vf2/vf2-acm \
+               /newroot/usr/astro/vf2/compose-icon \
+               /newroot/usr/astro/vf2/evlog \
+               /newroot/usr/astro/vf2/vf2-supervisor 2>/dev/null
     log "install runtime /usr/astro/vf2 rc=$rc"
     [ $rc -eq 0 ] || fail "runtime install failed rc=$rc"
+    for f in ld-linux-armhf.so.3 vf2-acm compose-icon evlog vf2-supervisor \
+             env.sh asound.conf; do
+        [ -f "/newroot/usr/astro/vf2/$f" ] || fail "runtime file $f missing"
+    done
+    [ -x /newroot/usr/astro/vf2/vf2-supervisor ] || fail "vf2-supervisor not executable"
 
     # Expose the stick (ROM and logs) at /mnt/vf2 in the stock root.
     $BB mount --bind /boot /newroot/mnt/vf2
@@ -525,6 +533,24 @@ stock_mode() {
             log "install stock diag hook $h rc=$rc"
         fi
     done
+
+    # Resident supervisor over the stock gameapp. first-startup runs
+    # /etc/init.d/gameapp start, so this replaces the stock StartGame shell with
+    # the supervisor (MENU/VF2 state machine, power switch, menu restart). The
+    # entry cannot work without it, so a missing source or a failed copy is an
+    # overlay failure and takes the stock-root fallback rather than booting a
+    # menu whose VF2 entry would do nothing.
+    ga_src=/boot/vf2/stock/hooks/gameapp
+    ga_bin=/newroot/etc/init.d/gameapp
+    [ -f "$ga_src" ] || fail "gameapp supervisor source missing"
+    [ -f "$ga_bin" ] || fail "stock /etc/init.d/gameapp missing"
+    $BB cp -f "$ga_src" "$ga_bin"
+    ga_rc=$?
+    $BB chmod 0755 "$ga_bin" 2>/dev/null
+    ga_chmod=$?
+    log "install gameapp supervisor rc=$ga_rc/$ga_chmod"
+    [ $ga_rc -eq 0 ] && [ $ga_chmod -eq 0 ] || fail "gameapp supervisor install failed"
+    [ -x "$ga_bin" ] || fail "gameapp supervisor is not executable"
 
     # Diagnostic wrapper over the stock error handler. gameapp runs
     # `shutdown-detection $?` after astromenu exits; the wrapper records that

@@ -1015,36 +1015,49 @@ comes up after a short `LOADING` instead of the previous ~30 s; with the stick
 inserted, VF2 boots normally. The early exit is confirmed. The same boot's
 power switch still did not power off; see the diagnostic payload above.
 
-## Boot-status screen (built, not installed)
+## Boot-status screen (rotation/countdown fix built, not installed)
 
 The nandc init can draw a small status screen while it waits for the USB disk,
 so the ~5 s fallback no longer looks like a dark panel. It is optional: if the
 tool, the framebuffer or the LCD routing writes fail, the boot follows exactly
 the same path as before.
 
+The title is `VF2 USB BOOT`; no product name is drawn. The first installed
+build was rotated 90 degrees and read `ASTER CITY MINI`. This build draws in
+800x480 panel space, maps every pixel into the 480x800 framebuffer the same
+way VF2's `--rotate 270` does, and drops the name. The mapping was checked
+against a raw `/dev/fb0` capture: rotating that buffer 90 degrees
+counter-clockwise is the upright panel image.
+
 `/bootstatus` reads the two-word state file `/bootstatus.state`:
 
 | Phase | Shown |
 | --- | --- |
-| `wait` | `USB STICK: NOT FOUND`, `STARTING STOCK SYSTEM IN N`, live countdown and bar |
-| `disk` | `USB STICK: FOUND`, `WAITING FOR THE USB DISK`, countdown to the 30-attempt limit and bar |
+| `wait` | `USB STICK: NOT FOUND`, `STARTING STOCK SYSTEM IN`, countdown in 0.1 s steps and bar |
+| `disk` | `USB STICK: FOUND`, `WAITING FOR THE USB DISK`, countdown in 0.1 s steps and bar |
 | `usb` | `USB STICK: FOUND`, `STARTING VF2 MENU FROM USB` |
 | `stock` | `USB STICK: NOT FOUND`, `STARTING STOCK SYSTEM` |
 | `stock-disk` | `USB STICK: FOUND`, `STARTING STOCK SYSTEM`, `USB DISK WAS NOT READY` |
 
-`status_start` runs after devtmpfs is mounted. It performs the stock
-`change_output.sh` LCD routing writes (`lcd_para=0`, reload, `lcd` 0->1) and
-starts the daemon with `wait 5`. The polling loop only rewrites the state file
-when the phase changes; the daemon computes the countdown from `/proc/uptime`.
-`status_stop` kills the daemon immediately before every `switch_root` (both the
-stock and the USB path) and on the `do_root` failure path. A 45 s internal
-backstop also exits the daemon if it is ever orphaned.
+`status_start` first runs before the init's own devtmpfs mount and again after
+it. This kernel already has devtmpfs mounted at `/dev` when init runs, so the
+first call starts the daemon before the redundant mount (about 10 ms); on a
+kernel without that, the first call is a no-op and the second starts it. It
+performs the stock `change_output.sh` LCD routing writes (`lcd_para=0`,
+reload, `lcd` 0->1) and starts the daemon with `wait 5`. The polling loop only
+rewrites the state file when the phase changes; the daemon computes the
+remaining tenths from `/proc/uptime` and logs `bootstatus: first draw at N.N s`
+to `/dev/kmsg` after its first frame. `status_stop` kills the daemon
+immediately before every `switch_root` (both the stock and the USB path) and on
+the `do_root` failure path. A 45 s internal backstop also exits the daemon if
+it is ever orphaned.
 
 The ARM binary is freestanding (raw syscalls, `-nostdlib`) so it fits the
-40 KiB of free space in the 8 MiB nandc FAT image: 5,516 bytes (gzip 3,354).
+40 KiB of free space in the 8 MiB nandc FAT image: 5,884 bytes (gzip 3,603).
 It sets `/dev/fb0` to 480x800, 32 bpp with the same `FBIOPUT_VSCREENINFO`
 geometry as `fbset -g 480 800 480 1600 32`, clears the visible page and draws
-an 8x8 public-domain font (`acm-bootstatus-font.h`). No Sega artwork is used.
+an 8x8 public-domain font (`acm-bootstatus-font.h`). The font table is
+byte-identical to `dhepper/font8x8` `font8x8_basic`. No Sega artwork is used.
 
 ### Build
 
@@ -1072,14 +1085,15 @@ Artifacts (in `<tools>/usb-boot/nandc-bootstatus/`, outside git):
 
 | Artifact | Size | SHA256 |
 | --- | --- | --- |
-| `nandc.img` | 8,388,608 | `c2e145c52276a2b36df7984c0f63661a54fbdb6d77530d895d629b4ca1a7fb23` |
-| `install_nandc_uRamdisk` | 6,476,676 | `a0230b0ed8fff0ee52456f959bfe9aca514eef3b5bd4352f3100fc447a54850b` |
-| `/bootstatus` | 5,516 | `6307e2aadcb2fd1e98ab35788438018c8f6f11f2e32f204f7495faf4277224af` |
-| `/init` | 6,728 | `63f1b8f809929b100752bc4dce5f8e753cc576308f7619a1d67f38972b1933a3` |
+| `nandc.img` | 8,388,608 | `0ab1d2cbdd6c9bfb31308955f4971cde9bec1f7f333d7aca613f1c813c4bfa87` |
+| `install_nandc_uRamdisk` | 6,474,937 | `8a21aee9b195a553d4a3144b6566415e6ce4cb17ea4205b80f4aa565cbd14d18` |
+| `/bootstatus` | 5,884 | `f776f82bc56eb358d9bc530b37143bab2b5751e949b3fd188143319e72670e2e` |
+| `/init` | 7,260 | `725c92be7d302b420c2e3d99e9a87f5c65ba0171d535db60d6dcc57c17c34f91` |
 | `/init` in the installed early nandc | 4,634 | `18fbe274e1a4412477b6d8200678219fc9c18de689a4fd0e83f766b109bd2774` |
 
 `UIMAGE` stays `13286c3651b26ea2baad885ad7e6f56d748f117e8bb4aeee35556256c3f3dc60`;
-`URAMDISK` grows from 516,099 to 520,164 bytes.
+`URAMDISK` grows from 516,099 to 520,625 bytes
+(`a1ddd5b79e83b7f50c54faa13198dc540092f9c1c0feef9819f260f5c21ff161`).
 
 ### Install (user approval required)
 
@@ -1113,6 +1127,20 @@ and `Updating NAND partition C (boot)`.
 
 ### Timing
 
+The countdown still uses the same absolute `/proc/uptime` deadline (`wait 5`,
+or `loop_start + 30` for `disk`) and the 0.1 s polling loop, so it adds no boot
+time. It now displays the remaining tenths (`1.9`, `1.8`, ...) instead of a
+whole second and redraws about ten times per second.
+
+First draw: the first installed build drew at about 3.0 s uptime, so the
+integer countdown opened at 2 of the 5 s deadline. The init now calls
+`status_start` before its own devtmpfs mount as well as after it; this kernel
+already has devtmpfs at `/dev`, and a second devtmpfs mount measured about
+10 ms, so the first draw moves earlier by only that mount. The first draw is
+therefore still kernel-bound at about 3.0 s; the screen opens at about 2.0 s
+and counts down in 0.1 s steps. The exact value is logged to dmesg as
+`bootstatus: first draw at N.N s`.
+
 Before the screen, the USB loop polled once a second and, on the first poll
 where `uptime_seconds >= 5` with no class-08 interface, ran `boot_internal`
 (`sleep 3`, then `switch_root`). After, the deadline and the `sleep 3` are the
@@ -1132,22 +1160,26 @@ to the loop.
 
 ### Verification
 
-- Host render of every screen (wait 5/1, disk 30/1, usb, stock, stock-disk)
-  from the same drawing code.
-- `sh -n` with the host `sh`, the stick payload busybox and the nandc busybox;
-  `shellcheck -s sh -S error` clean.
-- Function test with the nandc busybox: start/set/stop, no duplicate state
-  writes, kill, no-op after stop, and the `read`-based class-08 scan including
-  a negative case.
+- Host render of every screen (wait 4.9/1.2, disk 29.0, usb, stock,
+  stock-disk) from the same drawing code, in 800x480 panel orientation.
+- Font table byte-compared with `dhepper/font8x8` `font8x8_basic`: all 1,024
+  glyph bytes are identical.
+- `sh -n` with the host `sh` and the nandc busybox; `shellcheck -s sh
+  -S error` clean.
+- Function test: no start and no state without `/dev/fb0`; start writes
+  `wait 5`; a second start keeps the same PID; `status_set` rewrites only when
+  the phase changes; `status_stop` kills the daemon and a second stop is a
+  no-op. The `read`-based class-08 scan is unchanged from the previously
+  verified build.
 - CPIO read-back: 77 entries, `init` and `bootstatus` match the sources, every
   other entry is unchanged, `UIMAGE` is byte-identical, `fsck.vfat -n` is
-  clean, and the image has 38,912 bytes free.
+  clean with 73,728 bytes free.
 - Installer read-back: uImage header/data CRCs pass, the embedded `nandc.img`
   and `init` match, and `data/nandb.img` is absent.
 
-Not run on the device. The first on-device check is whether the panel leaves
-the u-boot HDMI default when `status_start` runs; if it does not, the screen is
-blank but the boot is unchanged.
+Not run on the device. The first installed build is still what is on the
+nandc; this build awaits user approval. After install, `dmesg` reports the
+first-draw uptime and the panel shows the text upright.
 
 ## Risks and fallbacks
 
@@ -1216,9 +1248,13 @@ blank but the boot is unchanged.
   (boot)`. On December 7, 2026 the supervisor confirmed the factory menu boots
   with no stick after a short `LOADING`, and VF2 still boots with the stick.
   Early exit is confirmed.
-- The boot-status nandc (`e93bf81e...`) and its installer (`a93d8aae...`) are
-  built and verified offline, but not installed. The user must approve the
-  nandc write; see "Boot-status screen (built, not installed)".
+- The first boot-status nandc (`c2e145c5...`, installer `a0230b0e...`) was
+  installed on December 8, 2026 with all six FEL commands at rc=0; it works
+  with and without the stick. The user reported sideways text, `ASTER CITY
+  MINI`, and a countdown that opened at 2 s.
+- The rotation/countdown fix (`0ab1d2cb...`, installer `8a21aee9...`) is built
+  and verified offline, not installed. The user must approve the nandc write;
+  see "Boot-status screen (rotation/countdown fix built, not installed)".
 - Power switch: the December 7 boot with `1e2c68f9...` still did not power off
   because the `dd|od` watcher never fired. The stock firmware shows the switch
   sends `EV_KEY/KEY_POWER` with `value 0`. Diagnostic payload `f434ee5c...`

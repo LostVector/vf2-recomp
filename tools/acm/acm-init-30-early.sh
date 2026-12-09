@@ -6,12 +6,12 @@
 # /proc/uptime reaches USB_FALLBACK_UPTIME (5 s) it boots the internal NAND root
 # immediately if no interface with bInterfaceClass 08 (mass storage) exists.
 #
-# Boot-status screen: a small static /bootstatus daemon is started after
-# devtmpfs is mounted and killed just before either switch_root. It draws the
-# USB-found state, the live countdown and the boot target on /dev/fb0. The loop
-# only writes /bootstatus.state when the phase changes (wait -> disk/usb/stock),
-# so the USB fallback timing is unchanged. If the daemon or the framebuffer
-# fails, boot proceeds exactly as without it.
+# Boot-status screen: a small static /bootstatus daemon is started as early as
+# the framebuffer is available and killed just before either switch_root. It
+# draws the USB-found state, the live countdown and the boot target on /dev/fb0.
+# The loop only writes /bootstatus.state when the phase changes (wait ->
+# disk/usb/stock), so the USB fallback timing is unchanged. If the daemon or
+# the framebuffer fails, boot proceeds exactly as without it.
 #
 # Evidence from the December 7, 2026 NAND boot, with kernel timestamps:
 #   2.28 s  internal 4-port hub 1-1 (14cd:8601) appears
@@ -58,6 +58,11 @@ status_set() {
 
 status_start() {
     [ -x "$BOOTSTATUS" ] || return 0
+    [ -n "$BOOTSTATUS_PID" ] && return 0
+    # The daemon opens /dev/fb0 itself.  When the kernel has already mounted
+    # devtmpfs this succeeds before our own mount below; otherwise the call is
+    # a no-op and status_start runs again after the mount.
+    [ -e /dev/fb0 ] || return 0
     # Same LCD routing switch as the stock change_output.sh, minus the
     # disptrans-cli scaler call (the framebuffer is set to 480x800 directly).
     # Every write is best effort: the stock rootfs repeats this after
@@ -108,8 +113,11 @@ do_root() {
     mount -t proc  -o nodev,noexec,nosuid proc  /proc  	|| return 1
     mount -t sysfs -o nodev,noexec,nosuid sysfs /sys 	|| return 1
 
+    # Earliest possible start: if the kernel already mounted devtmpfs, the
+    # framebuffer node exists now and the daemon runs before our own devtmpfs
+    # mount below.  Otherwise status_start is a no-op here.
+    status_start
     mount -t devtmpfs none /dev
-
     status_start
     loop_start=$(uptime_seconds)
 

@@ -4,11 +4,17 @@
  * The nandc init starts this once, before it polls for /dev/sda1, and kills it
  * just before switch_root.  The init writes a two-word state file
  * ("wait 5", "disk 29", "usb 0", ...); this process polls it and redraws when
- * the phase or the countdown second changes.
+ * the phase or the remaining tenth of a second changes.
+ *
+ * Drawing is done in panel space (800x480 landscape).  The LCD is a 480x800
+ * portrait framebuffer that the disp block scans rotated 90 degrees
+ * counter-clockwise; put_px maps every panel pixel into that buffer the same
+ * way VF2's --rotate 270 does, so text is upright on the panel.
  *
  * Everything here is best effort: a missing framebuffer, a failed mode set or
  * a bad state file only means nothing is drawn.  The tool never writes outside
- * /dev/fb0, never calls the init, and exits after 45 s if it is not killed.
+ * /dev/fb0 and /dev/kmsg, never calls the init, and exits after 45 s if it is
+ * not killed.
  *
  * The ARM build is freestanding (raw syscalls, -nostdlib) so it fits in the
  * 40 KiB of free space in the 8 MiB nandc FAT image.  A host build with
@@ -25,8 +31,10 @@
 
 #include <linux/fb.h>
 
-#define SCREEN_W 480
-#define SCREEN_H 800
+#define PANEL_W 800
+#define PANEL_H 480
+#define FB_W    480
+#define FB_H    800
 
 #define BG     0x0a0e14u
 #define FG     0xffffffu
@@ -34,8 +42,8 @@
 #define LINE   0x2a3342u
 #define GREEN  0x46d17au
 #define AMBER  0xffb547u
-#define ACCENT   0x2f81f7u
-#define BARBG    0x1a2230u
+#define ACCENT 0x2f81f7u
+#define BARBG  0x1a2230u
 
 typedef unsigned int u32;
 typedef unsigned char u8;
@@ -43,8 +51,8 @@ typedef unsigned char u8;
 static unsigned char *fb;
 static unsigned fb_len;
 static unsigned fb_stride;
-static int fb_w = SCREEN_W;
-static int fb_h = SCREEN_H;
+static int fb_w = FB_W;
+static int fb_h = FB_H;
 static int fb_yoff;
 static int swap_rb;
 
@@ -83,6 +91,15 @@ static unsigned u_dec(int v, char *out)
     return n;
 }
 
+/* Format non-negative tenths as "N.N". */
+static unsigned u_tenths(int t, char *out)
+{
+    unsigned n = u_dec(t / 10, out);
+    out[n++] = '.';
+    out[n++] = (char)('0' + t % 10);
+    return n;
+}
+
 static u32 native_color(u32 c)
 {
     if (!swap_rb)
@@ -90,13 +107,23 @@ static u32 native_color(u32 c)
     return ((c & 0x0000ffu) << 16) | (c & 0x00ff00u) | ((c >> 16) & 0xffu);
 }
 
+/*
+ * Panel pixel (x, y) -> portrait framebuffer pixel (fb_w - 1 - y, x).
+ * The panel scans the buffer rotated 90 degrees counter-clockwise, which is
+ * the orientation VF2 produces with --rotate 270.
+ */
 static void put_px(int x, int y, u32 color)
 {
+    int px, py;
     unsigned off;
 
-    if (x < 0 || x >= fb_w || y < 0 || y >= fb_h)
+    if (x < 0 || x >= PANEL_W || y < 0 || y >= PANEL_H)
         return;
-    off = (unsigned)(fb_yoff + y) * fb_stride + (unsigned)x * 4u;
+    px = fb_w - 1 - y;
+    py = x;
+    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h)
+        return;
+    off = (unsigned)(fb_yoff + py) * fb_stride + (unsigned)px * 4u;
     if (off + 4u > fb_len)
         return;
     *(u32 *)(fb + off) = native_color(color);
@@ -160,7 +187,7 @@ static void draw_text(int x, int y, int scale, const char *s, u32 color)
 static void draw_center(int y, int scale, const char *s, u32 color)
 {
     int w = (int)s_len(s) * 8 * scale;
-    int x = (fb_w - w) / 2;
+    int x = (PANEL_W - w) / 2;
 
     if (x < 0)
         x = 0;
@@ -169,7 +196,7 @@ static void draw_center(int y, int scale, const char *s, u32 color)
 
 static void draw_bar(int remain, int total)
 {
-    const int x = 60, y = 500, w = SCREEN_W - 120, h = 8;
+    const int x = 100, y = 300, w = 600, h = 10;
     int done = total - remain;
     int fill;
 
@@ -183,15 +210,15 @@ static void draw_bar(int remain, int total)
         fill_rect(x, y, fill, h, ACCENT);
 }
 
-static void draw_screen(const char *phase, int deadline, int up)
+static void draw_screen(const char *phase, int deadline, int up_tenths)
 {
     int wait = s_eq(phase, "wait");
     int disk = s_eq(phase, "disk");
     int usb = s_eq(phase, "usb");
     int stock = s_eq(phase, "stock");
     int stock_disk = s_eq(phase, "stock-disk");
-    int total = wait ? 5 : 30;
-    int remain = deadline - up;
+    int total = (wait ? 5 : 30) * 10;
+    int remain = deadline * 10 - up_tenths;
     char num[12];
     unsigned n;
 
@@ -199,43 +226,42 @@ static void draw_screen(const char *phase, int deadline, int up)
         remain = 0;
 
     clear_screen(BG);
-    fill_rect(0, 0, fb_w, 6, ACCENT);
-    draw_center(44, 3, "ASTER CITY MINI", FG);
-    draw_center(88, 2, "BOOT STATUS", DIM);
-    fill_rect(60, 126, fb_w - 120, 2, LINE);
+    fill_rect(0, 0, PANEL_W, 6, ACCENT);
+    draw_center(28, 4, "VF2 USB BOOT", FG);
+    draw_center(72, 2, "BOOT STATUS", DIM);
+    fill_rect(80, 104, PANEL_W - 160, 2, LINE);
 
     if (wait || disk) {
         if (remain > total)
             remain = total;
-        draw_center(178, 2, disk ? "USB STICK: FOUND" : "USB STICK: NOT FOUND",
+        draw_center(128, 2, disk ? "USB STICK: FOUND" : "USB STICK: NOT FOUND",
                     disk ? GREEN : AMBER);
-        draw_center(246, 2, disk ? "WAITING FOR THE USB DISK"
+        draw_center(168, 2, disk ? "WAITING FOR THE USB DISK"
                                  : "STARTING STOCK SYSTEM IN", DIM);
-        n = u_dec(remain, num);
+        n = u_tenths(remain, num);
         num[n] = 0;
-        draw_center(290, 8, num, FG);
-        draw_center(382, 2, remain == 1 ? "SECOND" : "SECONDS", DIM);
+        draw_center(196, 7, num, FG);
+        draw_center(264, 2, remain <= 10 ? "SECOND" : "SECONDS", DIM);
         draw_bar(remain, total);
-        draw_center(560, 2, disk ? "USB DISK NOT READY"
+        draw_center(400, 2, disk ? "USB DISK NOT READY"
                                  : "NO USB STICK INSERTED", DIM);
     } else if (usb) {
-        draw_center(178, 2, "USB STICK: FOUND", GREEN);
-        draw_center(280, 2, "STARTING", DIM);
-        draw_center(326, 3, "VF2 MENU", FG);
-        draw_center(392, 2, "FROM USB", DIM);
-        draw_center(560, 2, "DO NOT REMOVE THE STICK", DIM);
+        draw_center(128, 2, "USB STICK: FOUND", GREEN);
+        draw_center(190, 2, "STARTING", DIM);
+        draw_center(230, 4, "VF2 MENU", FG);
+        draw_center(280, 2, "FROM USB", DIM);
+        draw_center(400, 2, "DO NOT REMOVE THE STICK", DIM);
     } else if (stock || stock_disk) {
-        draw_center(178, 2, stock_disk ? "USB STICK: FOUND" : "USB STICK: NOT FOUND",
+        draw_center(128, 2, stock_disk ? "USB STICK: FOUND" : "USB STICK: NOT FOUND",
                     stock_disk ? AMBER : DIM);
-        draw_center(280, 2, "STARTING", DIM);
-        draw_center(326, 4, "STOCK SYSTEM", FG);
+        draw_center(200, 2, "STARTING", DIM);
+        draw_center(240, 4, "STOCK SYSTEM", FG);
         if (stock_disk)
-            draw_center(560, 2, "USB DISK WAS NOT READY", AMBER);
+            draw_center(400, 2, "USB DISK WAS NOT READY", AMBER);
     } else {
-        draw_center(178, 2, "BOOT DECISION", DIM);
-        draw_center(300, 3, "PLEASE WAIT", FG);
+        draw_center(128, 2, "BOOT DECISION", DIM);
+        draw_center(230, 3, "PLEASE WAIT", FG);
     }
-    draw_center(700, 2, "PLEASE WAIT", DIM);
 }
 
 #ifdef BOOTSTATUS_HOST_TEST
@@ -246,17 +272,20 @@ static void draw_screen(const char *phase, int deadline, int up)
 static void write_ppm(const char *path)
 {
     FILE *f = fopen(path, "wb");
-    int i;
+    int x, y;
 
     if (!f)
         return;
-    fprintf(f, "P6\n%d %d\n255\n", SCREEN_W, SCREEN_H);
-    for (i = 0; i < SCREEN_W * SCREEN_H; i++) {
-        u32 c = ((u32 *)fb)[i];
-        unsigned char rgb[3] = {(unsigned char)(c >> 16),
-                                (unsigned char)(c >> 8),
-                                (unsigned char)c};
-        fwrite(rgb, 1, 3, f);
+    fprintf(f, "P6\n%d %d\n255\n", PANEL_W, PANEL_H);
+    for (y = 0; y < PANEL_H; y++) {
+        for (x = 0; x < PANEL_W; x++) {
+            unsigned u = (unsigned)(FB_W - 1 - y);
+            u32 c = ((u32 *)fb)[(unsigned)x * FB_W + u];
+            unsigned char rgb[3] = {(unsigned char)(c >> 16),
+                                    (unsigned char)(c >> 8),
+                                    (unsigned char)c};
+            fwrite(rgb, 1, 3, f);
+        }
     }
     fclose(f);
 }
@@ -266,13 +295,15 @@ int main(int argc, char **argv)
     if (argc == 6 && s_eq(argv[1], "--host-render")) {
         int deadline = atoi(argv[3]);
         int remain = atoi(argv[4]);
-        int up = deadline - remain + 0;
+        int up = deadline * 10 - remain;
 
-        fb_len = (unsigned)SCREEN_W * SCREEN_H * 4u;
+        if (up < 0)
+            up = 0;
+        fb_len = (unsigned)FB_W * FB_H * 4u;
         fb = calloc(1, fb_len);
-        fb_stride = SCREEN_W * 4;
-        fb_w = SCREEN_W;
-        fb_h = SCREEN_H;
+        fb_stride = FB_W * 4;
+        fb_w = FB_W;
+        fb_h = FB_H;
         fb_yoff = 0;
         if (!fb)
             return 1;
@@ -287,8 +318,8 @@ int main(int argc, char **argv)
 
 #else
 
-#define SYS_read 3
 #define SYS_write 4
+#define SYS_read 3
 #define SYS_open 5
 #define SYS_close 6
 #define SYS_ioctl 54
@@ -297,6 +328,7 @@ int main(int argc, char **argv)
 #define SYS_exit_group 248
 
 #define O_RDONLY 0
+#define O_WRONLY 1
 #define O_RDWR 2
 #define PROT_READ 1
 #define PROT_WRITE 2
@@ -340,6 +372,11 @@ static int k_read(int fd, void *buf, int n)
     return sys_call(SYS_read, fd, (int)buf, n, 0, 0, 0);
 }
 
+static int k_write(int fd, const void *buf, int n)
+{
+    return sys_call(SYS_write, fd, (int)buf, n, 0, 0, 0);
+}
+
 static int k_ioctl(int fd, unsigned request, void *arg)
 {
     return sys_call(SYS_ioctl, fd, (int)request, (int)arg, 0, 0, 0);
@@ -380,10 +417,11 @@ static int read_file(const char *path, char *buf, int cap)
     return n;
 }
 
-static int uptime_floor(void)
+/* /proc/uptime in tenths of a second, floor. */
+static int uptime_tenths(void)
 {
     char buf[64];
-    int n, i = 0, v = 0;
+    int n, i = 0, v = 0, frac = 0;
 
     n = read_file("/proc/uptime", buf, (int)sizeof buf);
     if (n <= 0)
@@ -392,7 +430,32 @@ static int uptime_floor(void)
         v = v * 10 + (buf[i] - '0');
         i++;
     }
-    return v;
+    if (i < n && buf[i] == '.' && i + 1 < n && buf[i + 1] >= '0' &&
+        buf[i + 1] <= '9')
+        frac = buf[i + 1] - '0';
+    return v * 10 + frac;
+}
+
+static void kmsg_first_draw(int tenths)
+{
+    static const char prefix[] = "bootstatus: first draw at ";
+    char buf[96];
+    unsigned n = 0, i;
+    int fd;
+
+    if (tenths < 0)
+        return;
+    for (i = 0; i + 1 < sizeof prefix; i++)
+        buf[n++] = prefix[i];
+    n += u_tenths(tenths, buf + n);
+    buf[n++] = ' ';
+    buf[n++] = 's';
+    buf[n++] = '\n';
+    fd = k_open("/dev/kmsg", O_WRONLY);
+    if (fd < 0)
+        return;
+    k_write(fd, buf, (int)n);
+    k_close(fd);
 }
 
 static int parse_state(const char *buf, char *phase, int plen, int *deadline)
@@ -435,12 +498,12 @@ static int fb_open(void)
     if (k_ioctl(fd, FBIOGET_VSCREENINFO, &var) < 0)
         goto fail;
 
-    if (var.xres != SCREEN_W || var.yres != SCREEN_H ||
-        var.bits_per_pixel != 32 || var.yres_virtual < SCREEN_H) {
-        var.xres = SCREEN_W;
-        var.yres = SCREEN_H;
-        var.xres_virtual = SCREEN_W;
-        var.yres_virtual = SCREEN_H * 2;
+    if (var.xres != FB_W || var.yres != FB_H ||
+        var.bits_per_pixel != 32 || var.yres_virtual < FB_H) {
+        var.xres = FB_W;
+        var.yres = FB_H;
+        var.xres_virtual = FB_W;
+        var.yres_virtual = FB_H * 2;
         var.xoffset = 0;
         var.yoffset = 0;
         var.bits_per_pixel = 32;
@@ -453,7 +516,7 @@ static int fb_open(void)
         goto fail;
     if (k_ioctl(fd, FBIOGET_FSCREENINFO, &fix) < 0)
         goto fail;
-    if (var.xres != SCREEN_W || var.yres != SCREEN_H ||
+    if (var.xres != FB_W || var.yres != FB_H ||
         var.bits_per_pixel != 32)
         goto fail;
 
@@ -489,6 +552,7 @@ static int run(const char *state_path)
     char last_phase[32] = "";
     int deadline = 5;
     int last_remain = -1;
+    int drawn = 0;
     int iter;
 
     if (!fb_open())
@@ -512,10 +576,10 @@ static int run(const char *state_path)
                 deadline = d;
             }
         }
-        up = uptime_floor();
+        up = uptime_tenths();
         if (up < 0)
             up = 0;
-        remain = deadline - up;
+        remain = deadline * 10 - up;
         if (remain < 0)
             remain = 0;
         if (!s_eq(phase, last_phase) || remain != last_remain) {
@@ -529,6 +593,10 @@ static int run(const char *state_path)
                 last_phase[i] = 0;
             }
             last_remain = remain;
+            if (!drawn) {
+                drawn = 1;
+                kmsg_first_draw(uptime_tenths());
+            }
         }
         k_sleep_ms(100);
     }

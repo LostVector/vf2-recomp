@@ -1015,6 +1015,140 @@ comes up after a short `LOADING` instead of the previous ~30 s; with the stick
 inserted, VF2 boots normally. The early exit is confirmed. The same boot's
 power switch still did not power off; see the diagnostic payload above.
 
+## Boot-status screen (built, not installed)
+
+The nandc init can draw a small status screen while it waits for the USB disk,
+so the ~5 s fallback no longer looks like a dark panel. It is optional: if the
+tool, the framebuffer or the LCD routing writes fail, the boot follows exactly
+the same path as before.
+
+`/bootstatus` reads the two-word state file `/bootstatus.state`:
+
+| Phase | Shown |
+| --- | --- |
+| `wait` | `USB STICK: NOT FOUND`, `STARTING STOCK SYSTEM IN N`, live countdown and bar |
+| `disk` | `USB STICK: FOUND`, `WAITING FOR THE USB DISK`, countdown to the 30-attempt limit and bar |
+| `usb` | `USB STICK: FOUND`, `STARTING VF2 MENU FROM USB` |
+| `stock` | `USB STICK: NOT FOUND`, `STARTING STOCK SYSTEM` |
+| `stock-disk` | `USB STICK: FOUND`, `STARTING STOCK SYSTEM`, `USB DISK WAS NOT READY` |
+
+`status_start` runs after devtmpfs is mounted. It performs the stock
+`change_output.sh` LCD routing writes (`lcd_para=0`, reload, `lcd` 0->1) and
+starts the daemon with `wait 5`. The polling loop only rewrites the state file
+when the phase changes; the daemon computes the countdown from `/proc/uptime`.
+`status_stop` kills the daemon immediately before every `switch_root` (both the
+stock and the USB path) and on the `do_root` failure path. A 45 s internal
+backstop also exits the daemon if it is ever orphaned.
+
+The ARM binary is freestanding (raw syscalls, `-nostdlib`) so it fits the
+40 KiB of free space in the 8 MiB nandc FAT image: 5,516 bytes (gzip 3,354).
+It sets `/dev/fb0` to 480x800, 32 bpp with the same `FBIOPUT_VSCREENINFO`
+geometry as `fbset -g 480 800 480 1600 32`, clears the visible page and draws
+an 8x8 public-domain font (`acm-bootstatus-font.h`). No Sega artwork is used.
+
+### Build
+
+```
+arm-linux-gnueabihf-gcc -Os -marm -ffreestanding -fno-builtin \
+    -fno-stack-protector -nostdlib -static -Wl,--gc-sections -s \
+    -mcpu=cortex-a7 acm-bootstatus.c -lgcc -o bootstatus
+```
+
+```
+python tools/acm/build-acm-nandc.py \
+  --nandc <tools>/usb-boot/nandc-early/nandc.img \
+  --init tools/acm/acm-init-30-early.sh \
+  --bootstatus <build>/bootstatus \
+  --out <tools>/usb-boot/nandc-bootstatus
+
+python tools/acm/build-acm-nandc-installer.py \
+  --install-uramdisk <tools>/package/acm-install_20221203/data/install_uRamdisk \
+  --nandc <tools>/usb-boot/nandc-bootstatus/nandc.img \
+  --init tools/acm/acm-install-nandc-init.sh \
+  --out <tools>/usb-boot/nandc-bootstatus
+```
+
+Artifacts (in `<tools>/usb-boot/nandc-bootstatus/`, outside git):
+
+| Artifact | Size | SHA256 |
+| --- | --- | --- |
+| `nandc.img` | 8,388,608 | `c2e145c52276a2b36df7984c0f63661a54fbdb6d77530d895d629b4ca1a7fb23` |
+| `install_nandc_uRamdisk` | 6,476,676 | `a0230b0ed8fff0ee52456f959bfe9aca514eef3b5bd4352f3100fc447a54850b` |
+| `/bootstatus` | 5,516 | `6307e2aadcb2fd1e98ab35788438018c8f6f11f2e32f204f7495faf4277224af` |
+| `/init` | 6,728 | `63f1b8f809929b100752bc4dce5f8e753cc576308f7619a1d67f38972b1933a3` |
+| `/init` in the installed early nandc | 4,634 | `18fbe274e1a4412477b6d8200678219fc9c18de689a4fd0e83f766b109bd2774` |
+
+`UIMAGE` stays `13286c3651b26ea2baad885ad7e6f56d748f117e8bb4aeee35556256c3f3dc60`;
+`URAMDISK` grows from 516,099 to 520,164 bytes.
+
+### Install (user approval required)
+
+Do not run this until the user approves the nandc write. Start the console's
+continuous FEL handshake loop first and do not start a second handshake. Run
+from the installer package so `data\fes1.bin` resolves; stop at the first
+failure:
+
+```
+cd <tools>\package\acm-install_20221203
+data\sunxi-fel.exe -v -p write 0x2000 data\fes1.bin
+data\sunxi-fel.exe -v -p exe 0x2000
+data\sunxi-fel.exe -v -p write 0x43800000 data\uImage
+data\sunxi-fel.exe -v -p write 0x48000000 <tools>\usb-boot\nandc-bootstatus\install_nandc_uRamdisk
+data\sunxi-fel.exe -v -p write 0x47000000 <tools>\vf2-recomp\build\acm\u-boot-acm-lcd.bin
+data\sunxi-fel.exe -v -p exe 0x47000000
+```
+
+This installer writes only `/dev/nandc`; it contains no `data/nandb.img`.
+Success is `install.log` containing `NAND partition B (env) left unchanged`
+and `Updating NAND partition C (boot)`.
+
+### Rollback
+
+- To the currently installed early-exit nandc (5 s fallback, no status screen):
+  run the same six commands with
+  `<tools>\usb-boot\nandc-early\install_nandc_uRamdisk`
+  (SHA256 `d9ecd07a3e2c5ecb85ab621b5315fd89adc46d457b96ec93a807b310eef111dd`).
+- To the stock boot environment: restore `nandb` and `nandc` from
+  `backups/20261116-164406` with the package `acm-restore.bat`/`.sh`.
+
+### Timing
+
+Before the screen, the USB loop polled once a second and, on the first poll
+where `uptime_seconds >= 5` with no class-08 interface, ran `boot_internal`
+(`sleep 3`, then `switch_root`). After, the deadline and the `sleep 3` are the
+same. The daemon is started once before the loop; the loop adds only
+
+- a `status_set` function call and string compare per iteration, plus one small
+  state-file write when the phase changes; and
+- the class-08 scan every iteration instead of only after 5 s, but the scan now
+  uses the shell `read` builtin instead of `cat`. With the payload busybox
+  under qemu-arm, 1,000 scans over 10 `bInterfaceClass` files take 0.33 s with
+  `read` and 4.21 s with `cat`, so the new per-second scan is cheaper than the
+  old scan it replaces.
+
+The stock fallback therefore stays at 5.0 s and `switch_root` at about 8.0 s,
+to the 0.1 s resolution. The display work is in the background and adds nothing
+to the loop.
+
+### Verification
+
+- Host render of every screen (wait 5/1, disk 30/1, usb, stock, stock-disk)
+  from the same drawing code.
+- `sh -n` with the host `sh`, the stick payload busybox and the nandc busybox;
+  `shellcheck -s sh -S error` clean.
+- Function test with the nandc busybox: start/set/stop, no duplicate state
+  writes, kill, no-op after stop, and the `read`-based class-08 scan including
+  a negative case.
+- CPIO read-back: 77 entries, `init` and `bootstatus` match the sources, every
+  other entry is unchanged, `UIMAGE` is byte-identical, `fsck.vfat -n` is
+  clean, and the image has 38,912 bytes free.
+- Installer read-back: uImage header/data CRCs pass, the embedded `nandc.img`
+  and `init` match, and `data/nandb.img` is absent.
+
+Not run on the device. The first on-device check is whether the panel leaves
+the u-boot HDMI default when `status_start` runs; if it does not, the screen is
+blank but the boot is unchanged.
+
 ## Risks and fallbacks
 
 - **Display path.** Fixed as described above by switching the panel to LCD
@@ -1082,6 +1216,9 @@ power switch still did not power off; see the diagnostic payload above.
   (boot)`. On December 7, 2026 the supervisor confirmed the factory menu boots
   with no stick after a short `LOADING`, and VF2 still boots with the stick.
   Early exit is confirmed.
+- The boot-status nandc (`e93bf81e...`) and its installer (`a93d8aae...`) are
+  built and verified offline, but not installed. The user must approve the
+  nandc write; see "Boot-status screen (built, not installed)".
 - Power switch: the December 7 boot with `1e2c68f9...` still did not power off
   because the `dd|od` watcher never fired. The stock firmware shows the switch
   sends `EV_KEY/KEY_POWER` with `value 0`. Diagnostic payload `f434ee5c...`

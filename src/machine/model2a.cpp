@@ -1943,6 +1943,7 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
 		const atime initial_target=m_timer[head].expire;
         clock_type target=clock(initial_target);
         auto absolute_target=[&]()->atime{if constexpr(Modular)return vf2::frame_clock::restore(initial_target,target);else return target;};   // (MAME's 1/60 s quantum never comes first here)
+        const bool suspension_pending=m_suspend_changes;
 		if (m_suspend_changes) apply_suspend_changes();
         clock_type quantum_deadline=target;
         bool quantum_cap=false;
@@ -1961,7 +1962,10 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
                 const auto &c=m_sched[id];
                 return std::bit_cast<int64_t>(target-uint64_t(c.local))<int64_t(uint64_t(c.period));
             };
-            if(new_head&&target==clock(initial_target)&&short_of_cycle(CPU_I960)&&short_of_cycle(CPU_TGP)&&short_of_cycle(CPU_Z80)){
+            // With no suspension change, the same proof also applies to
+            // a pass at the existing timer head.
+            if((new_head||!suspension_pending)&&target==clock(initial_target)&&
+                short_of_cycle(CPU_I960)&&short_of_cycle(CPU_TGP)&&short_of_cycle(CPU_Z80)){
                 m_base=initial_target;
                 break;
             }

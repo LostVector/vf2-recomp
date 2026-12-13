@@ -55,8 +55,10 @@ sh tools/acm/merge-pgo-daytona.sh expert
 sh tools/acm/build-pgo-daytona.sh use
 ~~~
 
-Train on a RAM development session with the release game launcher staged.
-Beginner and Intermediate can also be trained, one at a time, and merged
+Train on a RAM development session with the runtime staged. The trainer
+uses a scratch launcher with an 8 MiB atlas to fit the instrumented
+binary in memory. Qualify the resulting build with the 16 MiB release
+atlas. Beginner and Intermediate can also be trained, one at a time, and merged
 with Expert. Generation and profile use have separate object trees.
 The staged release binary 38a2c159 was assembled from several profiled
 object groups. Clean retraining can change its checksum. The Expert

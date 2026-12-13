@@ -31,6 +31,11 @@ def main():
     if output.exists():
         parser.error(f"move the existing training directory before retrying: {output}")
     files = [args.binary, args.rom, ROOT / "tools/acm" / script]
+    launcher = ROOT / "tools/acm/run-daytona-on-device.sh"
+    atlas = "export VF2_ATLAS_LIMIT_MB=16"
+    layout = launcher.read_text(encoding="utf-8")
+    if layout.count(atlas) != 1:
+        parser.error("expected one atlas limit in the Daytona launcher")
     for file in files:
         if not file.is_file():
             parser.error(f"missing input: {file}")
@@ -38,6 +43,9 @@ def main():
     device = Client(timeout=8000)
     home = f"{DAYTONA}/trial/pgo-stage"
     output.mkdir(parents=True)
+    training_launcher = output / "run-game"
+    training_launcher.write_text(layout.replace(atlas, "export VF2_ATLAS_LIMIT_MB=8"),
+                                 encoding="utf-8", newline="\n")
     scratch = []
     started = False
     completed = False
@@ -58,20 +66,21 @@ def main():
             device.chmod(remote)
 
     try:
-        command(f"test -x {DAYTONA}/run-game && test ! -e {PROFILE} && test ! -e {home}")
+        command(f"test ! -e {PROFILE} && test ! -e {home}")
         command(f"{BUSYBOX} mkdir {PROFILE} {home}")
         for local, name in zip(files, ("daytona-acm", "daytona.zip", "replay"), strict=True):
             upload(local, f"{home}/{name}", name == "daytona-acm")
+        upload(training_launcher, f"{home}/run-game", executable=True)
         log, status, nvram = (f"{home}/{name}" for name in ("run.log", "exit", "cabinet.nv"))
         scratch.extend((log, status, nvram))
         launch = (
             f"DAYTONA_HOME={home} DAYTONA_FULL_DRAW=1 DAYTONA_RMP_FIFO=1 "
-            f"{DAYTONA}/run-game --frames {frames} --script {home}/replay --release-rom"
+            f"{home}/run-game --frames {frames} --script {home}/replay --release-rom"
         )
         (output / "command.txt").write_text(launch + "\n", encoding="utf-8")
         command(f"( {launch} >{log} 2>&1; echo $? >{status} ) </dev/null >/dev/null 2>&1 &")
         started = True
-        deadline = time.monotonic() + 300
+        deadline = time.monotonic() + 600
         while time.monotonic() < deadline:
             rc, value = device.execute(f"cat {status} 2>/dev/null")
             if rc == 0:

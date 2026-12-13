@@ -107,6 +107,9 @@ inline bool use_axis_ties() {
 
 template<class Material>
 unsigned selected(const Material &p, int band) {
+#ifndef MODEL2_ORIGINAL
+    return 0;
+#else
     if (!enabled() || (p.renderer & 3) != 2 || !p.wrapx || !p.wrapy ||
         (band < 0 && p.utex) || p.texh > 256) return false;
     if constexpr (requires { p.mirrorx; p.mirrory; })
@@ -139,6 +142,7 @@ unsigned selected(const Material &p, int band) {
     case 2: return matches(expert_materials);
     default: return matches(materials);
     }
+#endif
 }
 
 }

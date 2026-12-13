@@ -2478,6 +2478,7 @@ public:
         direct_tiles=(precision==0||std::getenv("VF2_GLES_TILES")||std::getenv("VF2_GLES_BATCHED"))&&!std::getenv("VF2_GLES_MANUAL");
         use_batches=direct_tiles&&std::getenv("VF2_GLES_BATCHED");
         indexed_batches=use_batches&&std::getenv("VF2_GLES_INDEXED");
+#ifdef MODEL2_ORIGINAL
         if(std::getenv("VF2_REPEAT_MIPCHAIN")){
             const char *extensions=reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
             repeat_mipchain=indexed_batches&&!mesh_render&&extensions&&
@@ -2486,6 +2487,7 @@ public:
         }
         repeat_mipchain_alpha=repeat_mipchain&&std::getenv("VF2_REPEAT_MIPCHAIN_ALPHA");
         if(repeat_mipchain_alpha)std::fprintf(stderr,"R16b alpha chains: trilinear\n");
+#endif
         stack_packets=use_batches&&std::getenv("VF2_GLES_STACK_PACKETS");
         GLuint vs=shader(GL_VERTEX_SHADER,direct_tiles?vf2_tiles::vertex_shader:vertex_source,precision>0,low_coordinates),fs=shader(GL_FRAGMENT_SHADER,direct_tiles?vf2_tiles::fragment_shader:fragment_source,precision>0,low_coordinates);
         if(!vs||!fs){if(vs)glDeleteShader(vs);if(fs)glDeleteShader(fs);return false;}

@@ -461,6 +461,7 @@ inline bool native_repeat_material(const Polygon &p,int band){
     // get_pair and DROP the draw. The band is capped so the per-level tile stays
     // >=2x2 (a 1x1 repeat page is degenerate). Subsumes the (832,384) route.
     static const bool all=std::getenv("VF2_NATIVE_REPEAT_ALL")!=nullptr;
+#ifdef MODEL2_ORIGINAL
     // R7: the non-wrapping mass. Model 2's wrap-off mode still tiles the same
     // texel period in every cell; only the bilinear filter clamps at the tile
     // edge (2026-11-17 native-wrap trial). Routing these materials to the
@@ -511,6 +512,20 @@ inline bool native_repeat_material(const Polygon &p,int band){
     const bool alpha_route=clamped_alpha&&alpha_band_ok&&(band>=0||!p.utex)&&alpha_pot&&tile_ok_each&&
         (p.renderer&3)==3&&!(p.wrapx&&p.wrapy)&&!p.mirrorx&&!p.mirrory;
     return vf2||daytona||broad||clamp_route||alpha_route;
+#else
+    // The full broad set broke the image with a whole-screen bbox (mean |delta| ~1),
+    // which points at a large-area material (the 128x128 ground/wall, 2nd-most-split
+    // at 379 cells) rather than the byte-exact 64x64 road. VF2_NATIVE_REPEAT_CAP64
+    // restricts the broad route to <=64x64 tiles to test whether excluding the large
+    // material keeps most of the win while holding the image.
+    static const int cap=std::getenv("VF2_NATIVE_REPEAT_CAP64")?64:0;
+    const bool size_ok=!cap||p.texw<=cap;
+    const bool square_pot=p.texw==p.texh&&p.texw&&!(p.texw&(p.texw-1));
+    const bool tile_ok=(p.texw>>(band>0?band:0))>=2;
+    const bool broad=all&&size_ok&&band>=-1&&(band>=0||!p.utex)&&square_pot&&tile_ok&&
+        (p.renderer&3)==2&&wrap_nmirror;
+    return vf2||daytona||broad;
+#endif
 }
 // A band covers one adjacent mip pair, or base+microtexture (band -1).
 // Splits at repeat boundaries preserve Model 2's independent mirror/wrap flags.
@@ -672,6 +687,17 @@ struct retained_fan {
     size_t index_count()const{return (n-2)*3;}
 };
 
+// Optional VF2 comparison keeps the original cell bounds on near-edge values.
+#ifndef MODEL2_ORIGINAL
+inline bool fan_cell_contains(float numerator,float denominator,float base){
+    const float lower=base*denominator,upper=(base+1)*denominator;
+    return numerator>=lower&&numerator<=upper&&
+        (numerator!=lower||double(numerator)>=double(base)*denominator)&&
+        (numerator!=upper||double(numerator)<double(base+1)*denominator);
+}
+
+#endif
+
 template<class Polygon>
 inline bool retain_fan(retained_fan &out,const Polygon &p,int max_level,
                        float x0,float y0,float x1,float y1,bool use_cell_index,bool use_cell_bounds=false,
@@ -703,6 +729,9 @@ inline bool retain_fan(retained_fan &out,const Polygon &p,int max_level,
         steps[0]=std::min(1.,128/(p.texw*s));steps[1]=std::min(1.,128/(p.texh*s));
     }
     int cell[2];
+#ifndef MODEL2_ORIGINAL
+    static const bool fast_cells=std::getenv("VF2_FAST_FAN_CELL_COMPARE")!=nullptr;
+#endif
     if(fused_uv_bounds&&(!use_cell_bounds||micro)){
         if(!(steps[0]>0&&steps[1]>0))return false;
         double low[2]={INFINITY,INFINITY},high[2]={-INFINITY,-INFINITY};
@@ -741,8 +770,16 @@ inline bool retain_fan(retained_fan &out,const Polygon &p,int max_level,
             for(unsigned i=1;i<p.n;++i){
                 const auto &v=projected_point(p,i);
                 const float denominator=v.q*dim;
+#ifdef MODEL2_ORIGINAL
                 if(!(denominator>0&&denominator<INFINITY&&
                      numerator(v)>=base*denominator&&numerator(v)<(base+1)*denominator))return false;
+#else
+                if(!(denominator>0&&denominator<INFINITY))return false;
+                const float value=numerator(v);
+                if(fast_cells){
+                    if(!fan_cell_contains(value,denominator,float(base)))return false;
+                }else if(!(value>=base*denominator&&value<(base+1)*denominator))return false;
+#endif
             }
         }else{
             double lo=INFINITY,hi=-INFINITY;
@@ -875,11 +912,16 @@ inline void clip_packet_into(Packet &out,
         double uv[2]={double(v.u)/(v.q*p.texw),double(v.v)/(v.q*p.texh)};
         for(int a=0;a<2;a++){lo[a]=std::min(lo[a],uv[a]);hi[a]=std::max(hi[a],uv[a]);}
     }
+#ifdef MODEL2_ORIGINAL
     static const bool keep_cells=std::getenv("DAYTONA_ATLAS_SPAN_KEEP_CELLS")!=nullptr;
     const auto span=Indexed&&Stack&&force_cells&&use_cell_index&&compact_cells&&!uniform_axes&&!keep_cells&&!mip_chain?
         daytona_vertical_atlas::selected(p,band):0u;
     const int repeats_u=daytona_vertical_atlas::repeat_u(span),repeats_v=daytona_vertical_atlas::repeat_v(span);
     double step[2]={double(repeats_u),double(repeats_v)};
+#else
+    constexpr int repeats_u=1,repeats_v=1;
+    double step[2]={1,1};
+#endif
     // Daytona diagnostic (VF2_CELL_MERGE): the indexed path force-splits every
     // axis, but a texture that wraps and does not mirror on an axis samples the
     // same tile in every cell along it, so the reference (non-indexed) path does
@@ -895,6 +937,7 @@ inline void clip_packet_into(Packet &out,
     }
     int first[2]={},last[2]={};
     for(int a=0;a<2;a++)if(split[a]){first[a]=int(std::floor(lo[a]/step[a]));last[a]=int(std::floor(hi[a]/step[a]));}
+#ifdef MODEL2_ORIGINAL
     // R7/R7b semantics probe: dump one non-wrapping polygon's tile-unit span
     // and the cells it splits into, plus the split path's sample map for the
     // first cell. The map (scale 1, bias -cell) takes each cell back to tile
@@ -921,12 +964,16 @@ inline void clip_packet_into(Packet &out,
         if(probe_opaque){static std::atomic<int> traced{0};if(traced.fetch_add(1)<4)dump();}
         if(probe_alpha){static std::atomic<int> traced{0};if(traced.fetch_add(1)<6)dump();}
     }
+#endif
     if constexpr(Indexed){
+#ifdef MODEL2_ORIGINAL
         if(mip_chain){
             out.native_repeat=true;
             split[0]=split[1]=false;
             first[0]=last[0]=first[1]=last[1]=0;
-        }else if((first[0]!=last[0]||first[1]!=last[1])&&force_cells){
+        }else
+#endif
+        if((first[0]!=last[0]||first[1]!=last[1])&&force_cells){
             if(stats)++clip_stats().nr_guard;
             const bool probe=stats&&p.texx==832&&p.texy==384&&p.texw==64&&p.texh==64;
             if(probe){auto&s=clip_stats();++s.nr_tguard;if(band>=-1&&band<=6)++s.nr_tband[band+1];}
@@ -938,6 +985,7 @@ inline void clip_packet_into(Packet &out,
                 split[0]=split[1]=false;
                 first[0]=last[0]=first[1]=last[1]=0;
                 if(stats)++clip_stats().nr_fire;
+#ifdef MODEL2_ORIGINAL
                 // Probe only (VF2_REPEAT_TRACE): the span that the merged
                 // polygon covers in tiles, before the indices are forced to 0.
                 static const bool repeat_trace=std::getenv("VF2_REPEAT_TRACE")!=nullptr;
@@ -949,6 +997,7 @@ inline void clip_packet_into(Packet &out,
                             unsigned(p.texw),unsigned(p.texh),unsigned(p.texx),unsigned(p.texy),
                             unsigned(p.sheet),band,span0,span1,step[0],step[1],lo[0],lo[1],hi[0],hi[1]);
                 }
+#endif
             }
         }
     }
@@ -981,7 +1030,11 @@ inline void clip_packet_into(Packet &out,
     const bool micro=band<0&&p.utex;
     const bool ordinary_cells=use_cell_index&&!micro&&split[0]&&split[1];
     const bool use_ordinary=compact_cells&&ordinary_cells&&!p.mirrorx&&!p.mirrory&&
+#ifdef MODEL2_ORIGINAL
         first[0]*step[0]>=INT16_MIN&&last[0]*step[0]<=INT16_MAX&&first[1]*step[1]>=INT16_MIN&&last[1]*step[1]<=INT16_MAX;
+#else
+        first[0]>=INT16_MIN&&last[0]<=INT16_MAX&&first[1]>=INT16_MIN&&last[1]<=INT16_MAX;
+#endif
     const int level=std::max(0,band),next_level=band<0?0:std::min(level+1,max_level);
     // Hierarchical column clip: the per-cell u-band clip depends only on the
     // column, but the (cy,cx) loop recomputes it for every row. Precompute each
@@ -1011,8 +1064,12 @@ inline void clip_packet_into(Packet &out,
         columns=wide_columns.data();
         col_ok=true;
     }
+#ifdef MODEL2_ORIGINAL
     static const bool slab_cells=std::getenv("DAYTONA_CLIP_SLAB")!=nullptr;
     static const bool slab_columns=std::getenv("DAYTONA_CLIP_SLAB_U")!=nullptr;
+#else
+    constexpr bool slab_cells=false,slab_columns=false;
+#endif
     if constexpr(Stack)if(col_ok)for(int cx=first[0];cx<=last[0];cx++){
         stack_polygon col;
         if(borrow_cells)col.borrow(polygon.data(),polygon.size());

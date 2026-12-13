@@ -1,6 +1,5 @@
 # Intermediate, automatic transmission, from a cold cabinet.
-# A short right press selects the second course at the confirm.
-# With the 256 us DSP quantum, tick 2250 shows canyon traffic after the gate.
+# Steering and pedal replay for the standard chase camera at a 400 us DSP quantum.
 
 at 350
 press coin1 8
@@ -14,8 +13,349 @@ at 510
 press accelerator 12
 at 690
 hold accelerator
-
 at 1960
 press steerright 11
 at 2010
 press steerleft 7
+at 2055
+press steerright 11
+at 2110
+press steerleft 6
+at 2200
+release accelerator
+hold brake
+press steerright 3
+at 2207
+press steerright 4
+at 2215
+press steerright 4
+at 2223
+press steerright 2
+at 2247
+release brake
+press steerleft 2
+at 2255
+hold accelerator
+press steerleft 3
+at 2263
+press steerleft 4
+at 2271
+press steerleft 3
+at 2279
+press steerleft 3
+at 2287
+press steerright 3
+at 2295
+press steerright 3
+at 2303
+press steerright 3
+at 2311
+press steerright 3
+at 2319
+press steerright 3
+at 2327
+press steerright 3
+at 2335
+press steerright 3
+at 2343
+press steerright 3
+at 2351
+press steerright 3
+at 2359
+press steerright 3
+at 2367
+press steerright 3
+at 2375
+press steerright 3
+at 2383
+press steerright 3
+at 2391
+release accelerator
+hold brake
+press steerleft 2
+at 2399
+press steerright 2
+at 2407
+release brake
+press steerleft 2
+at 2415
+hold accelerator
+press steerleft 2
+at 2423
+press steerleft 2
+at 2439
+release accelerator
+press steerright 5
+at 2447
+press steerright 5
+at 2455
+press steerright 5
+at 2463
+press steerright 5
+at 2471
+press steerright 5
+at 2479
+hold accelerator
+press steerright 3
+at 2495
+press steerleft 2
+at 2503
+press steerleft 2
+at 2511
+press steerleft 2
+at 2519
+press steerleft 2
+at 2527
+press steerleft 2
+at 2535
+press steerleft 2
+at 2543
+press steerleft 2
+at 2551
+press steerleft 2
+at 2559
+release accelerator
+press steerleft 2
+at 2575
+hold accelerator
+at 2583
+press steerright 3
+at 2591
+release accelerator
+press steerright 5
+at 2599
+press steerright 5
+at 2607
+press steerright 5
+at 2615
+press steerright 5
+at 2623
+press steerright 5
+at 2631
+hold accelerator
+press steerright 3
+at 2639
+press steerright 2
+at 2671
+press steerright 2
+at 2679
+press steerright 2
+at 2687
+press steerright 2
+at 2695
+press steerright 2
+at 2703
+press steerright 2
+at 2711
+release accelerator
+press steerright 2
+at 2719
+press steerright 2
+at 2727
+press steerright 3
+at 2735
+press steerright 4
+at 2743
+press steerright 5
+at 2751
+press steerright 5
+at 2759
+press steerright 5
+at 2767
+hold accelerator
+press steerright 5
+at 2775
+press steerright 5
+at 2783
+press steerright 4
+at 2791
+press steerright 4
+at 2799
+press steerright 4
+at 2807
+press steerright 4
+at 2815
+press steerright 4
+at 2823
+press steerright 4
+at 2831
+press steerright 4
+at 2839
+press steerright 4
+at 2847
+press steerleft 2
+at 2855
+release accelerator
+hold brake
+press steerleft 4
+at 2863
+press steerleft 5
+at 2871
+press steerleft 5
+at 2879
+press steerleft 5
+at 2887
+release brake
+hold accelerator
+press steerleft 4
+at 2895
+release accelerator
+press steerleft 5
+at 2903
+press steerleft 5
+at 2911
+press steerleft 5
+at 2919
+press steerleft 5
+at 2927
+press steerleft 5
+at 2935
+hold accelerator
+press steerleft 5
+at 2943
+press steerleft 5
+at 2951
+press steerleft 3
+at 2967
+press steerright 4
+at 2975
+press steerright 5
+at 2983
+press steerright 5
+at 2991
+press steerright 5
+at 2999
+press steerright 5
+at 3007
+press steerright 5
+at 3015
+press steerright 5
+at 3023
+press steerright 5
+at 3031
+press steerright 5
+at 3039
+press steerright 5
+at 3047
+press steerright 5
+at 3055
+press steerright 5
+at 3063
+press steerright 5
+at 3071
+press steerright 5
+at 3079
+press steerright 3
+at 3087
+press steerright 2
+at 3095
+press steerleft 2
+at 3103
+press steerleft 4
+at 3111
+press steerleft 5
+at 3119
+press steerleft 5
+at 3127
+press steerleft 5
+at 3135
+press steerleft 5
+at 3143
+press steerleft 5
+at 3151
+press steerleft 5
+at 3159
+press steerleft 5
+at 3167
+press steerleft 5
+at 3175
+press steerleft 5
+at 3183
+press steerleft 4
+at 3191
+press steerleft 3
+at 3207
+press steerleft 2
+at 3247
+press steerleft 2
+at 3255
+press steerleft 2
+at 3263
+press steerleft 2
+at 3287
+press steerleft 6
+at 3295
+release accelerator
+press steerright 3
+at 3303
+press steerleft 4
+at 3311
+hold accelerator
+press steerleft 2
+at 3319
+press steerleft 3
+at 3327
+release accelerator
+press steerleft 5
+at 3335
+press steerleft 5
+at 3343
+press steerleft 5
+at 3351
+press steerleft 5
+at 3359
+press steerleft 5
+at 3367
+press steerleft 5
+at 3375
+hold accelerator
+press steerleft 2
+at 3383
+press steerright 4
+at 3399
+release accelerator
+press steerright 4
+at 3407
+hold accelerator
+press steerright 3
+at 3415
+press steerright 3
+at 3423
+release accelerator
+press steerright 5
+at 3431
+press steerright 5
+at 3439
+press steerright 5
+at 3447
+press steerright 5
+at 3455
+hold accelerator
+press steerright 5
+
+at 3463
+press steerleft 10
+at 3505
+press steerleft 4
+at 3510
+release accelerator
+at 3550
+hold accelerator
+at 3555
+press steerleft 4
+at 3630
+press steerleft 3
+at 3730
+press steerleft 3
+at 3830
+press steerleft 3
+at 3910
+release accelerator
+at 3930
+hold accelerator
+at 3980
+press steerleft 4
+at 4140
+press steerright 7
+at 4205
+press steerright 7

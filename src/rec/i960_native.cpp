@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <algorithm>
+#include <iterator>
 #include <map>
 #include <unordered_map>
 #include <utility>
@@ -240,23 +241,34 @@ struct gen
 
 	sljit_sw o_ip = 0, o_pip = 0, o_icount = 0, o_stalled = 0;
 	std::map<uint32_t, sljit_sw> spun;   // a spin loop's head -> its flag on the stack: it has run since the code was entered
-    static constexpr uint32_t timer_poll_head=0x4cb7c,timer_poll_branch=0x4cba0,timer_poll_exit=0x4cba4;
-    bool timer_poll=false;
-    bool matches_timer_poll()const{
-        struct instruction {uint32_t address,opcode,disp;};
+    // The texture routines contain two copies of the same timer wait.
+    static constexpr uint32_t timer_poll_heads[]={0x4cb7c,0x4cd30};
+    static constexpr uint32_t timer_poll_branch_offset=0x24,timer_poll_exit_offset=0x28;
+    bool timer_poll_enabled[std::size(timer_poll_heads)]{};
+
+    uint32_t timer_poll_at(uint32_t address,uint32_t offset)const{
+        for(size_t i=0;i<std::size(timer_poll_heads);++i)
+            if(timer_poll_enabled[i]&&address==timer_poll_heads[i]+offset)return timer_poll_heads[i];
+        return 0;
+    }
+
+    bool matches_timer_poll(uint32_t head)const{
+        struct instruction {uint32_t offset,opcode,disp;unsigned length;};
         constexpr instruction expected[]={
-            {timer_poll_head,0x80703000,0x500000},{0x4cb84,0x3503a020,0},
-            {0x4cb88,0x98703000,0xf00008},{0x4cb90,0x8c703000,0xfffff},
-            {0x4cb98,0x587b808f,0},{0x4cb9c,0x327b8008,0},
-            {timer_poll_branch,0x317b5fdc,0}
+            {0x00,0x80703000,0x500000,8},{0x08,0x3503a020,0,4},
+            {0x0c,0x98703000,0xf00008,8},{0x14,0x8c703000,0xfffff,8},
+            {0x1c,0x587b808f,0,4},{0x20,0x327b8008,0,4},
+            {timer_poll_branch_offset,0x317b5fdc,0,4}
         };
         for(const auto &i:expected){
-            if(!compiled(i.address))return false;
-            const auto &d=p.insns.at(i.address);
-            if(d.op!=i.opcode||(d.len==8&&d.disp!=i.disp))return false;
+            const auto address=head+i.offset;
+            if(!compiled(address))return false;
+            const auto &d=p.insns.at(address);
+            if(d.op!=i.opcode||d.len!=i.length||(i.length==8&&d.disp!=i.disp))return false;
         }
-        return compiled(timer_poll_exit);
+        return compiled(head+timer_poll_exit_offset);
     }
+
 
 	sljit_sw off(const void *field) const { return reinterpret_cast<const char *>(field) - reinterpret_cast<const char *>(&cpu); }
 
@@ -480,7 +492,7 @@ struct gen
             return true;
         }
         if(d.k!=kind::branch || !d.has_target || p.spins.count(d.addr) ||
-           (timer_poll && d.addr==timer_poll_branch))return false;
+           timer_poll_at(d.addr,timer_poll_branch_offset))return false;
 
         sljit_jump *not_taken;
         if(op>=0x10 && op<=0x17){
@@ -844,8 +856,8 @@ struct gen
 			sljit_emit_op1(C_, SLJIT_MOV_U32, SLJIT_MEM0(), counter, SLJIT_R0, 0);
 		}
 		if (auto h = spun.find(a); h != spun.end()) sljit_emit_op1(C_, SLJIT_MOV, SLJIT_MEM1(SLJIT_SP), h->second, SLJIT_IMM, 1);
-        if(timer_poll&&a==timer_poll_exit)
-            sljit_emit_op1(C_,SLJIT_MOV,SLJIT_MEM1(SLJIT_SP),spun.at(timer_poll_head),SLJIT_IMM,0);
+        if(const auto head=timer_poll_at(a,timer_poll_exit_offset))
+            sljit_emit_op1(C_,SLJIT_MOV,SLJIT_MEM1(SLJIT_SP),spun.at(head),SLJIT_IMM,0);
         if(direct_branches && native_ok && emit_direct_branch(d,next_emitted)){
             if(!rt.native_inline.empty())rt.native_inline[a>>2]=1;
             ++st.native;
@@ -886,7 +898,7 @@ struct gen
 		case kind::branch: {
 			load_ip();
 			auto sp = p.spins.find(a);
-            const bool timer=timer_poll&&a==timer_poll_branch;
+            const bool timer=timer_poll_at(a,timer_poll_branch_offset)!=0;
 			if ((timer||sp != p.spins.end()) && compiled(d.target)) {
 				sljit_jump *no = sljit_emit_cmp(C_, SLJIT_NOT_EQUAL | SLJIT_32, SLJIT_R0, 0, SLJIT_IMM, d.target);
 				// (only when the last time round all ran since the code was entered: in this slice)
@@ -947,8 +959,13 @@ struct gen
 		wpage = rt.wpage.data();
 		for (auto &[br, sp] : p.spins)
 			if (compiled(sp.head) && !spun.count(sp.head)) { const sljit_sw at = sljit_sw(spun.size() * sizeof(sljit_sw)); spun[sp.head] = at; }
-        timer_poll=rt.collapse_timer_poll&&rt.native_pc.empty()&&matches_timer_poll();
-        if(timer_poll&&!spun.count(timer_poll_head))spun[timer_poll_head]=sljit_sw(spun.size()*sizeof(sljit_sw));
+        if(rt.collapse_timer_poll&&rt.native_pc.empty()){
+            for(size_t i=0;i<std::size(timer_poll_heads);++i){
+                const auto head=timer_poll_heads[i];
+                timer_poll_enabled[i]=matches_timer_poll(head);
+                if(timer_poll_enabled[i]&&!spun.count(head))spun[head]=sljit_sw(spun.size()*sizeof(sljit_sw));
+            }
+        }
 		// entry(c, label): the spin loops' flags cleared, then straight to the instruction's code
         stub_return_slot=sljit_sw(spun.size()*sizeof(sljit_sw));
         const sljit_sw locals=stub_return_slot+((cold_memory&&bus_address)||shared_calls||shared_ports?sizeof(sljit_sw):0);

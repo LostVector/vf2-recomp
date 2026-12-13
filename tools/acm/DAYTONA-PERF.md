@@ -10,7 +10,8 @@ policy activates after startup and uses the single-slot GPU fence.
 
 ## Measured release
 
-Three capture-free status runs per course and build. The interval counts
+R231a measured 1200 MHz and R224 measured 1344 MHz. Each value is the
+mean of three capture-free status runs per course and build. The interval counts
 measure excess over the 17.384 ms arcade cadence, and the severe column
 is included in the moderate column. Separate matched runs measured
 evdev p50/p99 at each clock.
@@ -19,18 +20,34 @@ evdev p50/p99 at each clock.
 |---|---|---:|---:|---:|---:|---:|
 | Beginner | Batch 9, 1200 MHz | 57.336 | 10.00 | 1.67 | 1.67 | 44.034/58.950 |
 | Beginner | RMP, 1200 MHz | 57.449 | 0.00 | 0.00 | 0.00 | 43.000/56.489 |
+| Beginner | Batch 9, 1344 MHz | 57.455 | 16.33 | 0.33 | 0.67 | 42.918/57.262 |
 | Beginner | RMP, 1344 MHz | 57.447 | 4.67 | 1.67 | 0.67 | 42.042/54.868 |
 | Intermediate | Batch 9, 1200 MHz | 57.533 | 11.33 | 0.67 | 0.67 | 45.707/56.948 |
 | Intermediate | RMP, 1200 MHz | 57.533 | 8.00 | 0.00 | 0.00 | 43.971/53.643 |
+| Intermediate | Batch 9, 1344 MHz | 57.534 | 21.00 | 1.00 | 0.00 | 44.233/54.175 |
 | Intermediate | RMP, 1344 MHz | 57.532 | 8.67 | 0.00 | 0.00 | 42.618/51.945 |
 | Expert | Batch 9, 1200 MHz | 57.039 | 20.33 | 0.67 | 4.33 | 47.364/62.695 |
 | Expert | RMP, 1200 MHz | 57.196 | 11.00 | 0.33 | 2.33 | 45.834/59.623 |
+| Expert | Batch 9, 1344 MHz | 57.226 | 19.67 | 0.33 | 2.33 | 45.735/59.675 |
 | Expert | RMP, 1344 MHz | 57.366 | 6.00 | 0.00 | 1.00 | 44.336/57.312 |
 
 All qualification races delivered their visible ticks and all 26
 reference images matched without a pixel shift. Expert still exceeds the
 strict limit of one moderate miss per race. The five severe Beginner
 misses at 1344 MHz occurred in one of the three runs.
+
+## Curated build check
+
+The fresh profile-use build matched all 26 captures, the Expert state,
+geometry, projected stream and timed MIDI endpoints, and the eight-task
+RMP policy. VF2 attract and scripted versus matched fork/main pixels
+and state payloads on the Mini.
+
+At 1344 MHz, three capture-free Expert runs delivered 57.277 FPS on
+average, with 8.67 moderate gaps (6, 8 and 12), zero severe gaps, and
+2.00 race audio underruns. The mean moderate count exceeded the R224
+acceptance range of 5?7. The existing RMP release remains the Mini's
+interactive default.
 
 ## Build
 
@@ -92,7 +109,7 @@ on the PC. Use --release-rom only with a disposable copy.
 
 - Two render-target slots lowered fence wait but failed repeatable cadence qualification.
 - Texture preload reduced upload bursts but changed pixels and missed the cadence gate.
-- Additional clip bounds and UV quotient reuse could clear zero recurring Expert misses at the measured costs.
+- Additional clip bounds and UV quotient reuse left the recurring Expert misses in place.
 - Opaque ordering was pixel-exact but lowered delivered FPS in the 1344 MHz crossover.
 - Overlapping geometry prep was byte-exact but increased normal-queue misses and audio underruns.
 - Mali ran at 384 MHz. The rare severe drains did not recur in the IRQ windows, leaving the GPU versus queue and notification split unresolved.

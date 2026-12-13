@@ -31,6 +31,8 @@
 #ifndef YMFM_OPN_H
 #define YMFM_OPN_H
 
+#include <span>
+
 #pragma once
 
 #include "ymfm.h"
@@ -170,6 +172,8 @@ public:
 
 	// clock the noise and LFO, if present, returning LFO PM value
 	int32_t clock_noise_and_lfo();
+
+	void r131_advance_lfo(uint32_t n);
 
 	// reset the LFO
 	void reset_lfo() { m_lfo_counter = 0; }
@@ -780,8 +784,31 @@ class ym3438 : public ym2612
 public:
 	ym3438(ymfm_interface &intf) : ym2612(intf) { }
 
+	struct timed_event {
+		uint64_t sample;
+		uint16_t address; // 0..0x1ff data write, 0x200..0x201 timer overflow
+		uint8_t data;
+	};
+	void set_timer_sample_count(uint64_t samples) { m_fm.set_timer_sample_count(samples); }
+
+#ifdef DAYTONA_R131_AUDIT
+    void r131_snapshot(ymfm_saved_state &state,bool include_cache) {
+        state.save_restore(m_address);
+        state.save_restore(m_dac_data);
+        state.save_restore(m_dac_enable);
+        m_fm.r131_snapshot(state,include_cache);
+    }
+#endif
+	void generate_timed(output_data *output, uint32_t count, uint64_t first,
+		std::span<const timed_event> events);
+
+
+
 	// generate one sample of sound
 	void generate(output_data *output, uint32_t numsamples = 1);
+
+private:
+	void generate_sample(output_data *output);
 };
 
 

@@ -23,13 +23,17 @@ public:
     // Thread CPU for the same stages: a stage that is mostly wall but not CPU
     // is the thread waiting or being preempted, not doing work.
     double frame_cpu[count]{};
-    void begin(){if(!enabled)return;for(auto &v:frame)v=0;for(auto &v:frame_cpu)v=0;wall_start=clock::now();cpu_start=cpu();}
+    unsigned long long measured=0;
+    void begin(){if(!enabled)return;for(auto &v:frame)v=0;for(auto &v:frame_cpu)v=0;wall_start=clock::now();cpu_start=cpu();++measured;}
     void mark(stage s){if(!enabled)return;auto now=clock::now();double c=cpu();const double wall=std::chrono::duration<double,std::milli>(now-wall_start).count();auto &t=totals[s];t.wall+=wall;t.cpu+=c-cpu_start;++t.calls;frame[s]=wall;frame_cpu[s]=c-cpu_start;wall_start=now;cpu_start=c;}
     void fence(unsigned phase,int state){if(enabled&&phase<3&&state>=-1&&state<=1)++fences[phase][state+1];}
-    void report(unsigned long long frames)const{
+    void report()const{
         if(!enabled)return;
+        // Divide by the frames that were actually measured. A checkpoint run
+        // starts at frame 3603, so the absolute frame index is not a count.
+        const unsigned long long frames=measured?measured:1;
         const char *names[]={"simulation wait","picture capture","camera preparation","packet/material preparation","prior GPU drain","tile upload","3D submit","serialized 3D drain","composition submit","serialized composition drain","fence/flush","EGL swap","input/pace"};
-        std::fprintf(stderr,"Render stages: wall/thread CPU ms per frame; serialized GPU passes %d\n",serialized);
+        std::fprintf(stderr,"Render stages: wall/thread CPU ms per frame over %llu frames; serialized GPU passes %d\n",frames,serialized);
         for(unsigned i=0;i<count;++i)std::fprintf(stderr,"Stage %-29s %.4f %.4f (%llu calls)\n",names[i],totals[i].wall/(frames?frames:1),totals[i].cpu/(frames?frames:1),totals[i].calls);
         for(unsigned i=0;i<3;++i)std::fprintf(stderr,"Prior fence at %s: absent %llu pending %llu complete %llu\n",i==0?"capture":i==1?"camera":"packets",fences[i][0],fences[i][1],fences[i][2]);
     }

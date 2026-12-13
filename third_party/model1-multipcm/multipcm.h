@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace snd {
 
@@ -20,9 +21,13 @@ public:
 
     double sample_rate() const { return double(rate_); }
     void write(unsigned offset, uint8_t data); // 0 data, 1 slot, 2 register
-    void set_bank(unsigned bank) { bank_ = bank & 3; }
+    void set_bank(unsigned bank);
     // Renders n stereo samples, each channel as MAME's put_int_clamp(v, 32768).
     void generate(float *left, float *right, int n);
+    // A data write is applied before the sample at its absolute chip index.
+    bool deferred_queue_full() const { return deferred_count_ == 256; }
+    void defer_write(unsigned offset, uint8_t data, uint64_t sample);
+    void generate_deferred(float *left, float *right, int n, uint64_t first_sample);
     // The launcher's music and effects volumes (0..1; both 1: MAME's output,
     // bit for bit). The sound board marks the selected slot at each key-on
     // with whose voice it is (SoundBoard::voice_channel).
@@ -69,13 +74,25 @@ private:
         uint8_t vibrato = 0;
         Lfo amplitude_lfo;
         uint8_t tremolo = 0;
+        const uint8_t *direct_span = nullptr;
         bool effect = false; // an effect's voice, else music's
     };
 
     static constexpr uint32_t TL_SHIFT = 12, EG_SHIFT = 16, LFO_SHIFT = 8;
     static constexpr int kVoices = 28;
 
+    struct TimedWrite {
+        uint64_t sample;
+        uint8_t reg, data;
+    };
+    std::vector<TimedWrite> deferred_[kVoices];
+    unsigned deferred_count_ = 0;
+
+    void render_voice(Slot &slot, int32_t (*mix)[2], int count);
+    template<bool Deferred>
+    void generate_span(float *left, float *right, int n, uint64_t first_sample);
     uint8_t read_byte(uint32_t addr) const;
+    void refresh_direct_span(Slot &slot);
     void init_sample(Sample &s, uint32_t index);
     void write_slot(Slot &slot, int32_t reg, uint8_t data);
     void retrigger_sample(Slot &slot);

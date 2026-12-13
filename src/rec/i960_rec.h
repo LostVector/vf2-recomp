@@ -90,6 +90,12 @@ struct runtime
 	static void stop(i960_device &);   // a dropped function: back to the loop (the interpreter)
     void *timer_poll_context=nullptr;
     void (*collapse_timer_poll)(void *,uint32_t,uint32_t &,int &)=nullptr;
+#ifdef MODEL2_ORIGINAL
+    void *daytona_port_board=nullptr;
+    void (*daytona_port_write)(void *,uint32_t,uint32_t)=nullptr;
+    uint32_t (*daytona_port_read)(void *)=nullptr;
+    uint64_t daytona_port_writes[4]{},daytona_fifo_reads=0;
+#endif
 };
 
 // Goes on at IP: the function there, or back to the loop

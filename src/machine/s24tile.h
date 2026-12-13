@@ -29,7 +29,10 @@ public:
 	{
 		o &= 0x7fff;
 		const uint16_t v = (tile_ram[o] & ~m) | (d & m);
-		if (o < 0x4000 && v != tile_ram[o]) { m_entry_dirty[o] = 1; m_entries_dirty = true; }
+		if (v != tile_ram[o]) {
+			if (o < 0x4000) { m_entry_dirty[o] = 1; m_entries_dirty = true; }
+			++map_version;
+		}
 		tile_ram[o] = v;
 	}
 	void char_w(offs_t o, uint16_t d, uint16_t m)
@@ -40,16 +43,19 @@ public:
 		char_ram[o] = v;
 	}
 	uint64_t char_version = 0;          // (counts the tile graphics' writes: a copy of them is still good while it's the same)
-	void mark_dirty() { m_dirty = true; }
+	uint64_t map_version = 0;           // (counts the map's writes that change a word, the scroll tables too)
+	uint64_t draw_version = 0;          // (counts drawing-only changes: hidden cursor frames, substituted tiles)
+	void mark_dirty() { m_dirty = true; ++draw_version; }
 	// (VF2's player select, drawing only: a player's cursor frame on the fighters' icons not drawn, bit 0 player 1's
 	// (tiles af80-af8d on map 0, rows 34-44), bit 1 player 2's (af8e-af9b): a random player's, whose slot isn't its own)
-	void hide_frames(uint8_t h) { if (h != m_hide_frames) { m_hide_frames = h; m_dirty = true; } }
+	void hide_frames(uint8_t h) { if (h != m_hide_frames) { m_hide_frames = h; m_dirty = true; ++draw_version; } }
 	uint8_t hidden_frames() const { return m_hide_frames; }
 	// (drawing only: map entries drawn as other tiles, entry index -> its tile word: VF2's ranking's random fighters'
 	// names)
 	void substitute(std::map<uint16_t, uint16_t> &&s)
 	{
 		if (s == m_subst) return;
+		++draw_version;
 		for (const auto &[e, v] : m_subst) if (e < 0x4000) { m_entry_dirty[e] = 1; m_entries_dirty = true; }
 		m_subst = std::move(s);
 		for (const auto &[e, v] : m_subst) if (e < 0x4000) { m_entry_dirty[e] = 1; m_entries_dirty = true; }

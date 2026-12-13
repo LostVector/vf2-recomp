@@ -4,6 +4,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#ifdef MODEL2_ORIGINAL
+#include "acm_mali_realtime.h"
+#endif
 #ifdef __linux__
 #include <linux/fb.h>
 #include <sys/ioctl.h>
@@ -30,7 +33,12 @@ public:
     bool open(bool headless=false){
         display=eglGetDisplay(EGL_DEFAULT_DISPLAY);
         EGLint major,minor;
-        if(!eglInitialize(display,&major,&minor)||!eglBindAPI(EGL_OPENGL_ES_API))return false;
+#ifdef MODEL2_ORIGINAL
+        const auto initialized=acm_initialize_egl(display,&major,&minor);
+#else
+        const auto initialized=eglInitialize(display,&major,&minor);
+#endif
+        if(!initialized||!eglBindAPI(EGL_OPENGL_ES_API))return false;
         EGLint attributes[]={EGL_SURFACE_TYPE,headless?EGL_PBUFFER_BIT:EGL_WINDOW_BIT,EGL_RENDERABLE_TYPE,EGL_OPENGL_ES2_BIT,
             EGL_RED_SIZE,8,EGL_GREEN_SIZE,8,EGL_BLUE_SIZE,8,EGL_ALPHA_SIZE,8,EGL_NONE};
         EGLConfig config;EGLint count;
@@ -57,6 +65,14 @@ public:
             eglGetConfigAttrib(display,config,EGL_MIN_SWAP_INTERVAL,&minimum);
             eglGetConfigAttrib(display,config,EGL_MAX_SWAP_INTERVAL,&maximum);
             std::fprintf(stderr,"EGL swap interval requested %d, config range %d..%d\n",interval,minimum,maximum);
+        }
+        if(std::getenv("VF2_EGL_INFO")){
+            EGLint behavior=-1;
+            if(eglQuerySurface(display,surface,EGL_SWAP_BEHAVIOR,&behavior))
+                std::fprintf(stderr,"EGL swap behavior: %d (%s)\n",behavior,
+                    behavior==EGL_BUFFER_PRESERVED?"preserved":behavior==EGL_BUFFER_DESTROYED?"destroyed":"other");
+            else
+                std::fprintf(stderr,"EGL swap behavior query failed: %x\n",eglGetError());
         }
         return true;
     }

@@ -101,10 +101,17 @@ public:
 	int run_mapped(int cycles, std::span<const u32,4096> program, const uint64_t &revision)
 	{
 		m_icount = m_cycles_running = cycles;
+		++m_stable_program_runs;
 		execute_run(program.data(), &revision);
 		return m_cycles_running - m_icount;
 	}
 	int cycles_used() const { return m_cycles_running - m_icount; }
+    // Empty-FIFO retries charge one instruction and one cycle before the
+    // next FIFO read restarts execution. A batched run omits that boundary.
+    void account_batched_fifo_retries(size_t retries,int last_input_cycle){
+        m_compiled_instructions+=retries;
+        m_cycles_running-=last_input_cycle;
+    }
 	// MAME's abort_timeslice: the run ends after this instruction, the rest isn't spent.
 	void abort_timeslice() { const int left = m_icount; m_cycles_running -= left; m_icount -= left; }
 	// An input FIFO was empty: the instruction is retried (MAME's stall()).
@@ -118,6 +125,15 @@ public:
 	uint64_t compiled_blocks_run()const{return m_blocks_run;}
 	uint64_t block_instructions()const{return m_block_instructions;}
 	uint64_t native_matrices()const{return m_native_matrices;}
+    uint64_t extended_matrices()const{return m_extended_matrices;}
+    uint64_t private_4a_resumes()const{return m_private_4a_resumes;}
+    uint64_t command32_regions()const{return m_command32_regions;}
+    uint64_t native_command37s()const{return m_native_command37s;}
+    uint64_t fused_intakes()const{return m_fused_intakes;}
+    uint64_t resume_dispatches()const{return m_resume_dispatches;}
+    uint64_t packed_slices()const{return m_packed_slices;}
+    uint64_t stable_program_runs()const{return m_stable_program_runs;}
+    uint64_t read_window_slices()const{return m_read_window_slices;}
     uint64_t resumed_matrices()const{return m_resumed_matrices;}
     uint64_t native_instructions()const{return m_native_instructions;}
     uint64_t native_entries()const{return m_native_entries;}
@@ -229,10 +245,13 @@ private:
 	uint8_t m_sample_command=255; // diagnostic only, excluded from architectural state
 	bool m_native_matrix_allowed=false;
 	uint64_t m_native_matrices=0;
+    // Engagement counters, filled only under VF2_TGP_ENGAGE so a qualification
+    // run pays no stores. They prove a selected flag actually took its path.
+    uint64_t m_extended_matrices=0,m_private_4a_resumes=0,m_command32_regions=0;
+    uint64_t m_native_command37s=0,m_fused_intakes=0,m_resume_dispatches=0;
+    uint64_t m_packed_slices=0,m_stable_program_runs=0,m_read_window_slices=0;
 	uint64_t m_checked_revision=0;
 	const u32 *m_checked_program=nullptr;
-    const compiled_entry *m_cached_daytona_dispatch=nullptr;
-    bool m_cached_daytona_reported=false;
 	bool m_block_program_matches=false;
     // Keep the original hot DSP registers at their compact ARM load offsets.
     // Deferred execution bookkeeping belongs after the architectural fields.
@@ -266,7 +285,7 @@ private:
 	template<bool Private> void write_mem_internal_1(u32 r, u32 v, bool bank);
 	void write_mem_external_1(u32 r, u32 v);
 	void write_mem_io_1(u32 r, u32 v);
-    template<u32 Opcode,bool TrustedRepeat=false> static void compiled_repeat_move(mb86233_device *cpu);
+    template<u32 Opcode> static void compiled_repeat_move(mb86233_device *cpu);
     template<unsigned FirstColumn,unsigned SecondColumn,u32 Opcode> static void rotation_entry(mb86233_device *cpu);
     template<unsigned FirstColumn,unsigned SecondColumn> bool native_rotation();
     template<unsigned FirstColumn,unsigned SecondColumn> bool start_native_rotation_pending();

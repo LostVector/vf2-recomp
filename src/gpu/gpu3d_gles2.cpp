@@ -1,3 +1,5 @@
+#include "r106_clip_gate.h"
+#include <deque>
 // GLES2 has no compute shaders, integer textures or shader bit operations.
 // Unpack Model 2's texture sheets once per RAM generation on the CPU, then
 // preserve its indexed filtering/luma/colour tables in a GLSL ES 1.00 shader.
@@ -24,8 +26,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <memory>
-#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -40,6 +42,37 @@ template<class Polygon>
 int max_texture_mip(const Polygon &p){
     if(limited_mip_scan)return vf2_packet_math::texture_mip_limit(p.texw,p.texh);
     return std::max(0,int(std::log2(std::min(p.texw,p.texh)))-1);
+}
+// Probe only (VF2_CLIP_OCCUPANCY; not the tiles' VF2_CLIP_STATS, whose plain
+// counters race under the row pool): what the clip phase costs and who runs it.
+int64_t clip_thread_cpu_ns()
+{
+	timespec t{};clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);
+	return int64_t(t.tv_sec)*1000000000+t.tv_nsec;
+}
+int64_t clip_mono_ns()
+{
+	timespec t{};clock_gettime(CLOCK_MONOTONIC,&t);
+	return int64_t(t.tv_sec)*1000000000+t.tv_nsec;
+}
+// Idle (idle+iowait) jiffies per core from /proc/stat. The counter ticks at
+// 10 ms, so it is only meaningful summed over a window of frames.
+bool clip_idle_jiffies(int64_t out[4])
+{
+	std::FILE *f=std::fopen("/proc/stat","r");
+	if(!f)return false;
+	char line[256];bool any=false;
+	for(int i=0;i<4;i++)out[i]=0;
+	while(std::fgets(line,sizeof line,f)){
+		if(line[0]!='c'||line[1]!='p'||line[2]!='u')continue;
+		if(line[3]<'0'||line[3]>'3'||line[4]!=' ')continue;
+		unsigned long long user,nice,system,idle,iowait,irq,softirq;
+		if(std::sscanf(line,"cpu%*d %llu %llu %llu %llu %llu %llu %llu",
+			&user,&nice,&system,&idle,&iowait,&irq,&softirq)==7){
+			out[line[3]-'0']=int64_t(idle+iowait);any=true;
+		}
+	}
+	std::fclose(f);return any;
 }
 const char *vertex_source=R"(
 attribute vec2 aPosition;
@@ -186,7 +219,7 @@ void main() {
     gl_FragColor=uOwnerMode>0.5?uOwner:colour;
 }
 )";
-GLuint shader(GLenum type,const char *body,bool highp,bool low_coordinates,bool mesh=false,unsigned batch_mode=0,bool compact_meta=false) {
+GLuint shader(GLenum type,const char *body,bool highp,bool low_coordinates,bool mesh=false,unsigned batch_mode=0,bool compact_meta=false,bool chain28=false) {
     GLuint s=glCreateShader(type);
     std::string prefix=highp?"#define VF2_PREC highp\n":"#define VF2_PREC mediump\n";
     prefix+=low_coordinates?"#define VF2_LOW_PREC 1\n":"#define VF2_LOW_PREC 0\n";
@@ -195,6 +228,7 @@ GLuint shader(GLenum type,const char *body,bool highp,bool low_coordinates,bool 
     else prefix+=std::getenv("VF2_GLES_MEDIUMP_VARYINGS")?"#define VF2_VARY_PREC mediump\n":"#define VF2_VARY_PREC VF2_PREC\n";
     prefix+="#define VF2_BATCH_MODE "+std::to_string(batch_mode)+"\n";
     if(compact_meta)prefix+="#define VF2_PROBE_COMPACT_META 1\n";
+    if(chain28)prefix+="#define VF2_CHAIN28 1\n";
     if(mesh)prefix+="#define VF2_MESH_VERTEX 1\n";
     prefix+=wide_palette_atlas?"#define VF2_PALETTE_X_RANGE 1024.0\n":"#define VF2_PALETTE_X_RANGE 512.0\n";
     const char *sources[]={prefix.c_str(),body};
@@ -218,6 +252,7 @@ struct material_hash {
 class gles2 final:public gpu3d {
     GLuint program=0,fbo=0,depth_buffer=0,vbo=0,tile_vbo=0,palette_atlas=0,palette_spare=0,sheets[4]={};
     PFNGLDISCARDFRAMEBUFFEREXTPROC discard_framebuffer=nullptr;
+#ifndef MODEL2_ORIGINAL
     PFNGLFRAMEBUFFERTEXTURE2DMULTISAMPLEEXTPROC attach_msaa = nullptr;
     PFNGLRENDERBUFFERSTORAGEMULTISAMPLEEXTPROC depth_msaa = nullptr;
     const bool edge_aa = std::getenv("VF2_GLES_EDGE_AA") != nullptr;
@@ -248,10 +283,22 @@ class gles2 final:public gpu3d {
         std::fprintf(stderr, "VF2 GLES edge AA: %dx MSAA, %dx%d\n", samples, width, height);
         return true;
     }
+#else
+    static constexpr bool edge_aa=false;
+    bool verify_edge_target() const { return true; }
+    void attach_color(int target) {
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,targets[target],0);
+    }
+#endif
     bool direct_tiles=false;
     bool use_batches=false,indexed_batches=false,frame_indexed=false,index_overflow=false,stack_packets=false;
     GLuint tile_ibo=0;
     const bool client_arrays=std::getenv("VF2_CLIENT_ARRAYS")!=nullptr;
+    // R15 self-test: prove the driver consumes client arrays during the draw
+    // call rather than at flush, by scribbling over them once every draw of
+    // the frame has been issued. The rendered frame must not change.
+    const bool overwrite_after_submit=std::getenv("VF2_R15_OVERWRITE_AFTER_SUBMIT")!=nullptr;
+    bool overwrite_reported=false;
     const bool mesh_render=std::getenv("VF2_MESH_RENDER")!=nullptr;
     const bool compact_meta=std::getenv("DAYTONA_COMPACT40")&&!mesh_render&&
         !std::getenv("VF2_DRAW_STREAM_HASH")&&!std::getenv("VF2_CHECK_DIRECT_PACK");
@@ -298,6 +345,15 @@ class gles2 final:public gpu3d {
             uint8_t(m.info1[1]+1+16*m.info1[2]+64*m.info1[3]),
             {m.colour[0],m.colour[1],m.colour[2]}};
     }
+    struct chain_vertex {
+        float position_q[3],uv0[2],depth;
+        int16_t texlod;
+        uint16_t palette_mip;
+    };
+    static_assert(sizeof(chain_vertex)==28 && offsetof(chain_vertex,palette_mip)==26);
+    const bool request_chain28=client_arrays&&compact_meta&&std::getenv("DAYTONA_R144_CHAIN28");
+    std::vector<chain_vertex> chain_vertices;
+    std::vector<uint8_t> chain_layout;
     std::vector<batch_vertex> batch_vertices;
     std::vector<compact_vertex> compact_vertices;
     bool compact_ready=false;
@@ -309,7 +365,7 @@ class gles2 final:public gpu3d {
     size_t batch_vertex_count=0,batch_index_count=0;
     struct batch_bucket {std::vector<batch_vertex> vertices;std::vector<uint32_t> indices;};
     std::unordered_map<uint64_t,batch_bucket,vf2_batch::tile_hash> batch_buckets;
-    struct direct_bucket {size_t vertices=0,indices=0,first_vertex=0,first_index=0;unsigned features=0;};
+    struct direct_bucket {size_t vertices=0,indices=0,first_vertex=0,first_index=0;unsigned features=0;bool chain28=false;};
     std::unordered_map<uint64_t,direct_bucket,vf2_batch::tile_hash> direct_buckets;
     struct draw_work {
         direct_bucket *bucket=nullptr;
@@ -371,17 +427,39 @@ class gles2 final:public gpu3d {
         texture_material texture;
         int8_t band,max_level;
         bool native_repeat;
-        size_t map_slot;
+        // The atlas placements do not move while the atlas lives: it never
+        // evicts a single entry, and a clear (the only thing that re-places
+        // pages) bumps `clears`. The entry carries the epoch it was made in,
+        // so the pair survives frames instead of being rebuilt by every plan.
+        uint64_t epoch;
         uint64_t page_key;
+        vf2_batch::tile a,b;
         direct_bucket *cached_bucket=nullptr;
     };
+    static constexpr size_t pair_cache_size=512;
     std::vector<atlas_pair_entry> atlas_pair_cache;
+    // Probe only (VF2_CLIP_OCCUPANCY): per-frame clip occupancy, printed as a
+    // running window every 300 prepared frames.
+    static bool clip_stats_on(){static const bool v=std::getenv("VF2_CLIP_OCCUPANCY")!=nullptr;return v;}
+    std::vector<int64_t> clip_chunk_cpu;
+    int64_t clip_idle_acc[4]={},clip_idle_t0[4]={};
+    double clip_wall_acc=0,clip_cpu_acc=0,clip_max_acc=0,clip_med_acc=0;
+    uint64_t clip_frames_acc=0,clip_spread_frames=0;
+    bool clip_idle_valid=false;
     struct prepared_draw {
         draw_work work;
         texture_material texture;
         size_t polygon;
         int8_t band,max_level;
         bool native_repeat;
+        bool mip_chain=false;
+#ifdef MODEL2_ORIGINAL
+        uint64_t resident_object=0,resident_face=0;
+        unsigned resident_kind=0;
+#else
+        static constexpr uint64_t resident_object=0,resident_face=0;
+        static constexpr unsigned resident_kind=0;
+#endif
 
         prepared_draw(size_t at,size_t count,texture_material source,const auto &p,int level,int max):
             texture(source),polygon(at),band(level),max_level(max),native_repeat(false)
@@ -411,7 +489,7 @@ class gles2 final:public gpu3d {
         }
     };
     struct packet_location {
-        enum kind { full, ordinary, fan };
+        enum kind { full, ordinary, fan, chain_fan };
         size_t vertex,index;
         kind source;
     };
@@ -419,6 +497,10 @@ class gles2 final:public gpu3d {
         std::vector<prepared_draw> draws;
         vf2_tiles::packet_storage storage;
         std::vector<vf2_tiles::retained_fan> fans;
+        std::vector<vf2_tiles::point> chain_points;
+        std::vector<std::array<float,8>> chain_transforms;
+        std::deque<std::array<gpu3d_projected_point,8>> owned_points;
+        size_t survivors=0;
         std::vector<packet_location> locations;
         size_t first_job=0;
         size_t spare_bytes=0;
@@ -427,6 +509,8 @@ class gles2 final:public gpu3d {
         unsigned sampleless=0;
     };
     std::vector<prepared_draw_range> prepared_draws;
+    struct palette_request {uint16_t pal,lumabase,luma;uint8_t n,renderer;};
+    std::vector<palette_request> fused_palettes;
     bool draw_lists_ready=false;
     uint64_t retained_fans=0;
     uint64_t prepared_draw_frames=0,prepared_draw_jobs=0;
@@ -458,6 +542,13 @@ class gles2 final:public gpu3d {
     std::vector<GLuint> retired_tiles;
     double staged_cpu_ms=0,staged_cpu_total=0;
     uint64_t staged_frames=0;
+    // VF2_PACKET_READY_STATS: where packet preparation runs. prepare_staged
+    // calls prepare_packets on the GL thread every planned frame; these
+    // counters record that, and whether prepare_batch ever enters with the
+    // packets already built.
+    const bool packet_ready_stats=std::getenv("VF2_PACKET_READY_STATS")!=nullptr;
+    uint64_t prs_staged=0,prs_ready_entry=0,prs_prepared=0,prs_shared_prepared=0,
+        prs_worker_plans=0,prs_serial_plans=0;
 
     struct batch_program {
         GLuint name=0;
@@ -465,6 +556,12 @@ class gles2 final:public gpu3d {
         int configured_width=0,configured_height=0,configured_owner=-1;
     };
     std::array<batch_program,4> batch_programs{},compact_programs{};
+    std::array<std::array<batch_program,3>,2> chain_programs{};
+    bool repeat_mipchain=false;
+    bool repeat_mipchain_alpha=false;
+    const bool mipchain_stats=std::getenv("VF2_REPEAT_MIPCHAIN_STATS")!=nullptr;
+    size_t mipchain_cells=0;
+    uint64_t mipchain_draws=0;
     std::unordered_map<uint64_t,GLuint,material_hash> tiles;
     size_t tile_bytes=0;
     uint64_t tile_hits=0,tile_misses=0,tile_uploads=0,tile_clears=0,draw_calls=0,submitted_vertices=0,painted_frames=0;
@@ -734,67 +831,24 @@ class gles2 final:public gpu3d {
                              const auto &p,int x0,int y0,int x1,int y1,int scale)
     {
         vertices.clear();indices.clear();
-        const double left = double(x0) / scale, right = double(x1) / scale;
-        const double top = double(y0) / scale, bottom = double(y1) / scale;
-        const auto point_at = [&](int i) -> vf2_tiles::point {
-            if constexpr (std::is_same_v<std::decay_t<decltype(p)>, gpu3d_poly>)
-                return {p.x[i], p.y[i], 1, 0, 0};
-            else
-                return {p.points[i].x, p.points[i].y, 1, 0, 0};
-        };
-        const auto emit = [&](const auto &polygon) {
-            if (frame_indexed && polygon.size() >= 3) {
-                for (const auto &point : polygon) {
-                    vf2_tiles::vertex v{};
-                    v.p = point;
-                    vertices.push_back(v);
-                }
-                for (size_t i = 1; i + 1 < polygon.size(); ++i)
-                    indices.insert(indices.end(), {0, uint32_t(i), uint32_t(i+1)});
-            } else if (!frame_indexed) {
-                for (size_t i = 1; i + 1 < polygon.size(); ++i)
-                    for (const auto &point : {polygon[0], polygon[i], polygon[i+1]}) {
-                        vf2_tiles::vertex v{};
-                        v.p = point;
-                        vertices.push_back(v);
-                    }
-            }
-        };
-#ifdef MODEL2_ORIGINAL
-        static const bool stack_clipping = std::getenv("DAYTONA_STACK_FLAT_CLIP") ||
-            std::getenv("VF2_STACK_FLAT_CLIP");
-#else
-        static const bool stack_clipping = std::getenv("VF2_STACK_FLAT_CLIP") != nullptr;
-#endif
-        if (stack_clipping && p.n >= 3 && p.n <= 8) {
-            std::array<vf2_tiles::point, 8> points;
-            bool inside = true;
-            for (int i = 0; i < p.n; ++i) {
-                const auto pt = point_at(i);
-                points[i] = pt;
-                inside &= pt.x >= left && pt.x <= right && pt.y >= top && pt.y <= bottom;
-            }
-            if (inside) {
-                emit(std::span<const vf2_tiles::point>(points.data(), p.n));
-                return;
-            }
-            vf2_tiles::stack_polygon polygon;
-            polygon.borrow(points.data(), p.n);
-            polygon.clip_by([&](const auto &v) { return double(v.x) - left; });
-            polygon.clip_by([&](const auto &v) { return right - v.x; });
-            polygon.clip_by([&](const auto &v) { return double(v.y) - top; });
-            polygon.clip_by([&](const auto &v) { return bottom - v.y; });
-            emit(polygon);
-            return;
-        }
         std::vector<vf2_tiles::point> polygon;
-        for (int i = 0; i < p.n; ++i)
-            polygon.push_back(point_at(i));
-        polygon = vf2_tiles::clip(std::move(polygon), [&](const auto &v) { return double(v.x) - left; });
-        polygon = vf2_tiles::clip(std::move(polygon), [&](const auto &v) { return right - v.x; });
-        polygon = vf2_tiles::clip(std::move(polygon), [&](const auto &v) { return double(v.y) - top; });
-        polygon = vf2_tiles::clip(std::move(polygon), [&](const auto &v) { return bottom - v.y; });
-        emit(polygon);
+        for(int i=0;i<p.n;++i){
+            if constexpr(std::is_same_v<std::decay_t<decltype(p)>,gpu3d_poly>)
+                polygon.push_back({p.x[i],p.y[i],1,0,0});
+            else polygon.push_back({p.points[i].x,p.points[i].y,1,0,0});
+        }
+        polygon=vf2_tiles::clip(std::move(polygon),[&](const auto &v){return double(v.x)-double(x0)/scale;});
+        polygon=vf2_tiles::clip(std::move(polygon),[&](const auto &v){return double(x1)/scale-v.x;});
+        polygon=vf2_tiles::clip(std::move(polygon),[&](const auto &v){return double(v.y)-double(y0)/scale;});
+        polygon=vf2_tiles::clip(std::move(polygon),[&](const auto &v){return double(y1)/scale-v.y;});
+        if(frame_indexed&&polygon.size()>=3){
+            for(const auto &point:polygon){vf2_tiles::vertex v{};v.p=point;vertices.push_back(v);}
+            for(size_t i=1;i+1<polygon.size();++i)indices.insert(indices.end(),{0,uint32_t(i),uint32_t(i+1)});
+        }else if(!frame_indexed){
+            for(size_t i=1;i+1<polygon.size();++i)for(const auto &point:{polygon[0],polygon[i],polygon[i+1]}){
+                vf2_tiles::vertex v{};v.p=point;vertices.push_back(v);
+            }
+        }
     }
 
     static void bind_shared_packet(const prepared_draw_range &range,size_t at,draw_work &work){
@@ -818,12 +872,21 @@ class gles2 final:public gpu3d {
             const auto &draw=range.draws[at];
             if(!draw.texture.texw)continue;
             auto work=draw.work;
-            bind_shared_packet(range,at,work);
+            const auto &location=range.locations[at];
+            const bool chain=location.source==packet_location::chain_fan;
+            if(chain)work.indices=vf2_tiles::fan_indices;
+            else bind_shared_packet(range,at,work);
             add(uint32_t(draw.polygon));add(int(draw.band));add(uint32_t(work.ni));
             indices+=work.ni;
             for(size_t i=0;i<work.ni;++i){
                 const auto index=work.indices[i];
-                if(const auto *fan=work.fan){
+                if(chain){
+                    vf2_tiles::vertex v{};
+                    v.p=range.chain_points[location.vertex+index];
+                    const auto &transforms=range.chain_transforms[location.index];
+                    std::copy_n(transforms.data(),4,v.a);std::copy_n(transforms.data()+4,4,v.b);
+                    add(v);
+                }else if(const auto *fan=work.fan){
                     vf2_tiles::vertex v{};
                     v.p=fan->position(index);
                     std::copy_n(fan->a,4,v.a);std::copy_n(fan->b,4,v.b);
@@ -857,32 +920,19 @@ class gles2 final:public gpu3d {
         return axes;
     }
 
-    template<bool Narrow=false>
     static bool lacks_sample_centers(const gpu3d_projected_poly &p,int left,int top,int right,int bottom){
         float min_x=INFINITY,min_y=INFINITY,max_x=-INFINITY,max_y=-INFINITY;
-        float min_q=INFINITY,max_q=0.f;
         for(unsigned i=0;i<p.n;++i){
             const auto &v=p.points[i];
             if(!(v.x>=left&&v.x<=right&&v.y>=top&&v.y<=bottom&&v.q>0&&v.q<INFINITY))return false;
             min_x=std::min(min_x,v.x);min_y=std::min(min_y,v.y);
             max_x=std::max(max_x,v.x);max_y=std::max(max_y,v.y);
-            if constexpr(Narrow){
-                min_q=std::min(min_q,v.q);
-                max_q=std::max(max_q,v.q);
-            }
         }
         // Keep a margin for screen-coordinate and raster subpixel rounding.
-        const auto no_center=[](float lo,float hi,double margin){
-            return hi-lo<1-2*margin&&
-                std::ceil(double(lo)-0.5-margin)>std::floor(double(hi)-0.5+margin);
+        const auto no_center=[](float lo,float hi){
+            return hi-lo<0.5f&&std::ceil(double(lo)-0.75)>std::floor(double(hi)-0.25);
         };
-        if constexpr(Narrow){
-            // The tighter margin is for in-viewport polygons with bounded
-            // reciprocal depth and limited perspective variation.
-            if(min_q>=0x1p-24f&&max_q<=1.f&&max_q<=4.f*min_q)
-                return no_center(min_x,max_x,0.125)||no_center(min_y,max_y,0.125);
-        }
-        return no_center(min_x,max_x,0.25)||no_center(min_y,max_y,0.25);
+        return no_center(min_x,max_x)||no_center(min_y,max_y);
     }
     bool sampleless_pairs_current(const gpu3d_projected_poly &p,int max_level)const{
         // Workers only read atlas slots here. First touches or generation
@@ -896,30 +946,69 @@ class gles2 final:public gpu3d {
     }
 
     void prepare_shared_projected(const gpu3d_projected_poly *polys,size_t count,
-                                  const gpu3d_frame &f,bool *palettes_ready){
+                                  const gpu3d_frame &f,bool *palettes_ready,
+                                  const gpu3d_geometry_frame *camera=nullptr){
+        if(packet_ready_stats)++prs_shared_prepared;
         batch_packets.clear();
         shared_packets_active=true;
-        const int chunks=std::max(1,std::min(int(count),row_pool::get().threads()*16));
-        const int palette_task=palettes_ready?1:0;
+        // Probe only: VF2_CLIP_CHUNKS multiplies the clip chunk count at a
+        // fixed thread count, to tell an unbalanced range split (one heavy
+        // chunk sets the wall) from a throughput ceiling.
+        static const int chunk_mult=[](){
+            const char *v=std::getenv("VF2_CLIP_CHUNKS");
+            return v?std::max(1,std::atoi(v)):1;
+        }();
+        const int chunks=std::max(1,std::min(int(count),row_pool::get().threads()*16*chunk_mult));
+        if(camera)fused_palettes.resize(count);
+        const int palette_task=palettes_ready&&!camera?1:0;
+        const bool clip_stats=clip_stats_on();
+        int64_t clip_wall_t0=0;
+        if(clip_stats){
+            clip_chunk_cpu.assign(size_t(chunks+palette_task),0);
+            clip_idle_valid=clip_idle_jiffies(clip_idle_t0);
+            clip_wall_t0=clip_mono_ns();
+        }
         prepared_draws.resize(chunks);
         static const bool test_viewport_bounds=std::getenv("VF2_FAST_VIEWPORT_BOUNDS")!=nullptr;
         static const bool collapse_uniform=std::getenv("VF2_CONSTANT_MIP_MERGE")!=nullptr;
+#ifndef MODEL2_ORIGINAL
         static const bool share_envelope=std::getenv("DAYTONA_REUSE_FAN_ENVELOPE")&&
             !std::getenv("VF2_CLIP_FLOAT_ALL");
+#else
+        static constexpr bool share_envelope=false;
+#endif
         const bool atlas_uniform=batch_atlas.records_uniform_axes();
+        static const bool direct_chain_fan=std::getenv("VF2_DIRECT_CHAIN_FAN")!=nullptr;
+        static const bool compact_chain=std::getenv("DAYTONA_R103_CHAIN_PACKET")!=nullptr;
         // Pixel-center rejection assumes the single-sample targets from make_targets.
-        const bool screen_cull=cull_sampleless&&raster_subpixel_bits>=4&&f.scale==1&&width==496&&height==384;
-        static const bool narrow_sampleless=std::getenv("DAYTONA_NARROW_SAMPLELESS")!=nullptr;
+        const bool screen_cull=!edge_aa&&cull_sampleless&&raster_subpixel_bits>=4&&f.scale==1&&width==496&&height==384;
+        r106_clip::dispatch_scope clip_gate(f.resident_tick);
         parallel_tasks(chunks+palette_task,[&](int task){
-            if(palettes_ready&&task==0){
+            struct clip_scope {
+                int64_t t0;int64_t *out;
+                explicit clip_scope(int64_t *o):t0(o?clip_thread_cpu_ns():0),out(o){}
+                ~clip_scope(){if(out)*out=clip_thread_cpu_ns()-t0;}
+            } clip_scope_guard(clip_stats?&clip_chunk_cpu[size_t(task)]:nullptr);
+            if(palette_task&&task==0){
                 *palettes_ready=prepare_palettes(polys,count,staged_rows,false);
                 return;
             }
             const int chunk=task-palette_task;
             auto &r=prepared_draws[chunk];
             r.draws.clear();r.locations.clear();r.fans.clear();r.storage.clear();r.retained=0;r.sampleless=0;r.supported=true;
+            r.owned_points.clear();
+            r.chain_points.clear();r.chain_transforms.clear();
+            r.survivors=0;
             for(size_t at=count*chunk/chunks;at<count*(chunk+1)/chunks;++at){
-                const auto &p=polys[at];
+                gpu3d_projected_poly projected{};
+                gpu3d_projected_point points[8];
+                if(camera){
+                    camera->project_sorted(at,projected,points);
+                    if(!projected.n){fused_palettes[at].n=0;fused_palettes[at].renderer=0;continue;}
+                    fused_palettes[at]={projected.pal,projected.lumabase,projected.luma,projected.n,projected.renderer};
+                    ++r.survivors;
+                }
+                const auto &p=camera?projected:polys[at];
                 const bool textured=p.renderer&2;
                 if(p.n<3||p.n>8||p.renderer==1||(textured&&(!p.texw||!p.texh)))continue;
                 if(p.texlod<-32768||p.texlod>32767){r.supported=false;return;}
@@ -927,14 +1016,21 @@ class gles2 final:public gpu3d {
                 const int y0=std::max(0,int(p.vp[2])*f.scale),y1=std::min(height,(int(p.vp[3])+1)*f.scale);
                 if(x1<=x0||y1<=y0)continue;
                 const int max=textured?max_texture_mip(p):0;
-                if(screen_cull&&textured&&
-                    (narrow_sampleless?lacks_sample_centers<true>(p,x0,y0,x1,y1):lacks_sample_centers(p,x0,y0,x1,y1))&&
-                    sampleless_pairs_current(p,max)){
+                const bool chain=repeat_mipchain&&(p.renderer==2||(repeat_mipchain_alpha&&p.renderer==3))&&
+                    !p.checker&&!p.utex&&
+                    !p.mirrorx&&!p.mirrory&&std::has_single_bit(p.texw)&&std::has_single_bit(p.texh)&&
+                    vf2_tiles::native_repeat_material(p,-1)&&vf2_tiles::native_repeat_material(p,max);
+                if(!chain&&screen_cull&&textured&&lacks_sample_centers(p,x0,y0,x1,y1)&&sampleless_pairs_current(p,max)){
                     ++r.sampleless;
                     continue;
                 }
-                const auto append=[&](const vf2_tiles::packet_writer &packet,texture_material material,int band,int max){
+                const auto append=[&](const vf2_tiles::packet_writer &packet,texture_material material,int band,int max,unsigned kind=0){
                     auto &draw=r.draws.emplace_back(at,count,material,p,band,max);
+#ifdef MODEL2_ORIGINAL
+                    draw.resident_object=p.resident_object;
+                    draw.resident_face=p.resident_face;
+                    draw.resident_kind=packet.native_repeat?0:kind;
+#endif
                     const bool ordinary=packet.ordinary.size()!=0;
                     r.locations.push_back({ordinary?packet.ordinary.first:packet.vertices.first,
                         packet.indices.first,ordinary?packet_location::ordinary:packet_location::full});
@@ -952,6 +1048,35 @@ class gles2 final:public gpu3d {
                 const texture_material material{p.texw,p.texh,p.texx,p.texy,p.utexx,p.utexy,
                     p.sheet,p.renderer,p.wrapx,p.wrapy,p.utex};
                 const float left=float(x0)/f.scale,top=float(y0)/f.scale,right=float(x1)/f.scale,bottom=float(y1)/f.scale;
+                if(chain){
+                    vf2_tiles::packet_writer packet(r.storage);
+                    std::array<float,8> transforms;
+                    const bool uncut=direct_chain_fan&&vf2_tiles::emit_uncut_chain(
+                        packet,p,max,left,top,right,bottom,compact_chain?&transforms:nullptr);
+                    if(uncut&&compact_chain){
+                        auto &draw=r.draws.emplace_back(at,count,material,p,max,max);
+#ifdef MODEL2_ORIGINAL
+                        draw.resident_object=p.resident_object;draw.resident_face=p.resident_face;
+#endif
+                        draw.work.n=p.n;draw.work.ni=(p.n-2)*3;
+                        draw.native_repeat=true;draw.mip_chain=true;
+                        r.locations.push_back({r.chain_points.size(),r.chain_transforms.size(),packet_location::chain_fan});
+                        r.chain_points.insert(r.chain_points.end(),p.points,p.points+p.n);
+                        r.chain_transforms.push_back(transforms);
+                        continue;
+                    }
+                    if(!uncut)
+                        vf2_tiles::clip_packet_into<true,true>(packet,p,0,max,left,top,right,bottom,
+                            true,0,INFINITY,false,false,test_viewport_bounds,0,true);
+                    // The chain shader uses the band field for the coarsest
+                    // authored level. Texlod and depth are unchanged.
+                    if(packet.indices.size()){
+                        append(packet,material,max,max);
+                        r.draws.back().mip_chain=true;
+                    }
+                    continue;
+                }
+                const bool resident_basic=p.resident_uncut&&p.renderer==2&&!p.checker&&!p.utex;
                 int uncut_band=-2;
                 vf2_tiles::retained_fan fan;
                 if(vf2_tiles::retain_fan(fan,p,max,left,top,right,bottom,indexed_texture_cells,
@@ -959,29 +1084,90 @@ class gles2 final:public gpu3d {
                     auto &draw=r.draws.emplace_back(at,count,material,p,fan.band,max);
                     draw.work.n=fan.n;
                     draw.work.ni=fan.index_count();
+#ifdef MODEL2_ORIGINAL
+                    draw.resident_object=p.resident_object;
+                    draw.resident_face=p.resident_face;
+                    draw.resident_kind=resident_basic?1:0;
+#endif
                     r.locations.push_back({r.fans.size(),0,packet_location::fan});
+                    if(camera){
+                        auto &owned=r.owned_points.emplace_back();
+                        std::copy_n(points,p.n,owned.data());
+                        fan.points=owned.data();
+                    }
                     r.fans.push_back(fan);
                     ++r.retained;
-                    continue;
+                }else {
+                    const auto emit=[&](int band,double lower,double upper,bool outer_kept=false){
+                        vf2_tiles::packet_writer packet(r.storage);
+                        unsigned uniform_axes=0;
+                        if((collapse_uniform||atlas_uniform)&&band>=0&&p.renderer==2){
+                            const auto uniform=[&](int level){
+                                return atlas_uniform?batch_atlas.current_uniform_axes(rams,p,level):uniform_mip_axes(p,level);
+                            };
+                            uniform_axes=uniform(band);
+                            if(uniform_axes&&band!=max)uniform_axes&=uniform(band+1);
+                        }
+                        vf2_tiles::clip_indexed_band<true>(packet,p,band,max,left,top,right,bottom,lower,upper,
+                            origin_packet_fan,indexed_texture_cells,compact_cell_vertices,test_viewport_bounds,uniform_axes,outer_kept);
+                        if(packet.indices.size()){
+                            const bool strict=resident_basic&&std::all_of(p.points,p.points+p.n,[&](const auto &v){
+                                return left<=v.x&&v.x<=right&&top<=v.y&&v.y<=bottom&&v.q>0&&lower<v.q&&v.q<upper;
+                            });
+                            append(packet,material,band,max,strict?2:0);
+                        }
+                    };
+                    if(uncut_band>=-1)emit(uncut_band,0,INFINITY,true);
+                    else vf2_tiles::visit_indexed_bands(p,max,limited_mip_scan,emit);
                 }
-                const auto emit=[&](int band,double lower,double upper,bool outer_kept=false){
-                    vf2_tiles::packet_writer packet(r.storage);
-                    unsigned uniform_axes=0;
-                    if((collapse_uniform||atlas_uniform)&&band>=0&&p.renderer==2){
-                        const auto uniform=[&](int level){
-                            return atlas_uniform?batch_atlas.current_uniform_axes(rams,p,level):uniform_mip_axes(p,level);
-                        };
-                        uniform_axes=uniform(band);
-                        if(uniform_axes&&band!=max)uniform_axes&=uniform(band+1);
-                    }
-                    vf2_tiles::clip_indexed_band<true>(packet,p,band,max,left,top,right,bottom,lower,upper,
-                        origin_packet_fan,indexed_texture_cells,compact_cell_vertices,test_viewport_bounds,uniform_axes,outer_kept);
-                    if(packet.indices.size())append(packet,material,band,max);
-                };
-                if(uncut_band>=-1)emit(uncut_band,0,INFINITY,true);
-                else vf2_tiles::visit_indexed_bands(p,max,limited_mip_scan,emit);
             }
         });
+        clip_gate.finish();
+        if(camera){
+            // Camera-plane rejection removes ordinals from the original depth
+            // denominator. Palette rows still use the source ordinal.
+            size_t survivors=0;
+            for(const auto &range:prepared_draws)survivors+=range.survivors;
+            size_t rank=0;
+            for(int chunk=0;chunk<chunks;++chunk){
+                size_t source=count*chunk/chunks;
+                for(auto &draw:prepared_draws[chunk].draws){
+                    while(source<=draw.polygon)rank+=fused_palettes[source++].n!=0;
+                    draw.work.material.depth=float(double(rank)/(survivors+1)*2-1);
+                }
+                while(source<count*(chunk+1)/chunks)rank+=fused_palettes[source++].n!=0;
+            }
+            *palettes_ready=prepare_palettes(fused_palettes.data(),count,staged_rows,false);
+        }
+        if(clip_stats){
+            const double wall=double(clip_mono_ns()-clip_wall_t0)/1e6;
+            double sum=0,mx=0;
+            std::vector<double> cells;cells.reserve(clip_chunk_cpu.size());
+            for(int64_t v:clip_chunk_cpu){
+                const double ms=double(v)/1e6;sum+=ms;mx=std::max(mx,ms);cells.push_back(ms);
+            }
+            std::sort(cells.begin(),cells.end());
+            const double med=cells.empty()?0.0:cells[cells.size()/2];
+            int64_t idle_now[4]={};
+            if(clip_idle_valid&&clip_idle_jiffies(idle_now))
+                for(int i=0;i<4;i++)clip_idle_acc[i]+=idle_now[i]-clip_idle_t0[i];
+            clip_wall_acc+=wall;clip_cpu_acc+=sum;
+            clip_max_acc+=mx;clip_med_acc+=med;
+            if(mx>3*med)++clip_spread_frames;
+            if(++clip_frames_acc>=300){
+                const double den=clip_wall_acc>0?clip_wall_acc:1;
+                const double busy=clip_cpu_acc/den;
+                std::fprintf(stderr,
+                    "CLIPSUM frames %llu wall %.3f cpu %.3f cores %.2f chunk max %.3f med %.3f spread3x %llu idle %.0f/%.0f/%.0f/%.0f %%\n",
+                    (unsigned long long)clip_frames_acc,clip_wall_acc/clip_frames_acc,clip_cpu_acc/clip_frames_acc,
+                    busy,clip_max_acc/clip_frames_acc,clip_med_acc/clip_frames_acc,
+                    (unsigned long long)clip_spread_frames,
+                    100.0*double(clip_idle_acc[0])*10.0/den,100.0*double(clip_idle_acc[1])*10.0/den,
+                    100.0*double(clip_idle_acc[2])*10.0/den,100.0*double(clip_idle_acc[3])*10.0/den);
+                clip_frames_acc=0;clip_wall_acc=0;clip_cpu_acc=0;clip_max_acc=0;clip_med_acc=0;
+                clip_spread_frames=0;clip_idle_acc[0]=clip_idle_acc[1]=clip_idle_acc[2]=clip_idle_acc[3]=0;
+            }
+        }
         draw_lists_ready=std::all_of(prepared_draws.begin(),prepared_draws.end(),
             [](const auto &range){return range.supported;});
         if(!draw_lists_ready)return;
@@ -990,6 +1176,8 @@ class gles2 final:public gpu3d {
             retained_fans+=r.retained;
             sampleless_polygons+=r.sampleless;
             spare+=r.storage.spare_bytes()+(r.fans.capacity()-r.fans.size())*sizeof(vf2_tiles::retained_fan);
+            spare+=(r.chain_points.capacity()-r.chain_points.size())*sizeof(vf2_tiles::point)+
+                (r.chain_transforms.capacity()-r.chain_transforms.size())*sizeof(std::array<float,8>);
         }
         if(packet_trim_test)packet_trim_checksum=packet_trim_checksum*31+spare;
         if(spare>(packet_trim_test?16*1024:4*1024*1024)){
@@ -997,6 +1185,7 @@ class gles2 final:public gpu3d {
             const auto trim=[](auto &v){if(v.capacity()>v.size()){using V=std::decay_t<decltype(v)>;V(v.begin(),v.end()).swap(v);}};
             for(auto &r:prepared_draws){
                 trim(r.storage.vertices);trim(r.storage.ordinary);trim(r.storage.indices);trim(r.fans);
+                trim(r.chain_points);trim(r.chain_transforms);
             }
         }
         static const bool hash_packets=std::getenv("VF2_CLIP_TRIANGLE_HASH")!=nullptr;
@@ -1005,8 +1194,10 @@ class gles2 final:public gpu3d {
         packets_ready=true;
     }
 
+
     template<class Polygon>
     void prepare_packets(const Polygon *polys,size_t count,const gpu3d_frame &f,bool *palettes_ready=nullptr,bool allow_fans=false){
+        if(packet_ready_stats)++prs_prepared;
         if constexpr(std::is_same_v<Polygon,gpu3d_projected_poly>){
             if(shared_packet_storage&&allow_fans&&use_prepared_draws&&frame_indexed&&
                compact_packets&&stack_packets&&!mesh_render){
@@ -1348,15 +1539,29 @@ class gles2 final:public gpu3d {
         // spans. Workers can then pack directly into the final VBO/IBO arrays.
         // Reuse descriptors and their flat-polygon storage between frames.
         index_overflow=false;size_t job_count=0;batch_draws.clear();batch_modes.clear();
+        mipchain_cells=0;
         for(auto &entry:direct_buckets)entry.second={};
         draw_maps.clear();
         draw_maps.emplace_back();
+        static const bool reuse_map_slots=std::getenv("DAYTONA_R104_MAP_SLOTS")!=nullptr;
+        std::array<size_t,pair_cache_size> map_slots;
+        if(reuse_map_slots)map_slots.fill(0);
         const auto add_map=[&](const vf2_batch::tile &a,const vf2_batch::tile &b){
             const size_t slot=draw_maps.size();
+            if(reuse_map_slots&&slot>1){
+                const auto &last=draw_maps.back();
+                if(std::memcmp(last.data(),a.transform,4*sizeof(float))==0&&
+                   std::memcmp(last.data()+4,b.transform,4*sizeof(float))==0)return slot-1;
+            }
             draw_maps.push_back({a.transform[0],a.transform[1],a.transform[2],a.transform[3],
                                  b.transform[0],b.transform[1],b.transform[2],b.transform[3]});
             return slot;
         };
+        static FILE *resident_probe=[](){
+            const char *path=std::getenv("DAYTONA_RESIDENT_CENSUS");
+            return path?std::fopen(path,"w"):nullptr;
+        }();
+        const bool resident_sample=resident_probe&&f.resident_tick>=1500&&f.resident_tick%4==0;
         static const bool plan_fail_stats=std::getenv("VF2_PLAN_FAIL_STATS")!=nullptr;
         if(count&&!polys&&(!packets_ready||!draw_lists_ready)){
             if(plan_fail_stats)std::fprintf(stderr,"Plan fail 1 (lists not ready): frame %llu packets_ready=%d draw_lists_ready=%d count=%zu\n",
@@ -1390,17 +1595,26 @@ class gles2 final:public gpu3d {
             mesh_centers.resize(scene->mesh_objects.size());
         }
         const bool use_worker_jobs=draw_lists_ready&&!owners;
+        if(packet_ready_stats){if(use_worker_jobs)++prs_worker_plans;else ++prs_serial_plans;}
         if(use_worker_jobs){
-            constexpr size_t pair_cache_size=512;
             static const bool cache_pairs=std::getenv("VF2_ATLAS_PAIR_CACHE")!=nullptr;
             static const bool cache_stats=std::getenv("VF2_ATLAS_PAIR_CACHE_STATS")!=nullptr;
             static const bool cache_buckets=std::getenv("DAYTONA_ATLAS_PAIR_BUCKET")!=nullptr;
-            // Atlas placements stay stable during this plan. Start with no
-            // valid entries on every call, including a retry after a clear.
-            std::bitset<pair_cache_size> valid_pairs;
+            // Atlas placements stay stable until the atlas is cleared (it never
+            // evicts a single tile), so a pair resolved in an earlier frame is
+            // still good: the plan only re-adds its transform pair.
+            const uint64_t pair_epoch=batch_atlas.clears;
             if(cache_pairs&&atlas_pair_cache.empty())atlas_pair_cache.resize(pair_cache_size);
             size_t pair_requests=0,pair_hits=0;
+            static const bool chain_cache_requested=std::getenv("DAYTONA_CHAIN_LAST_HIT")!=nullptr;
+            const bool chain_cache=chain_cache_requested&&!resident_sample;
+            size_t last_chain_map_slot=0;
+            uint64_t last_chain_page_key=0;
+            texture_material last_chain_texture{};
+            int last_chain_max_level=-1;
+
             ++prepared_draw_frames;
+            if(resident_sample)std::fprintf(resident_probe,"F %llu\n",(unsigned long long)f.resident_tick);
             for(auto &range:prepared_draws){
                 range.first_job=job_count;
                 job_count+=range.draws.size();
@@ -1415,30 +1629,55 @@ class gles2 final:public gpu3d {
                         const unsigned row=rows[draw.polygon];
                         work.material.palette[0]=palette_x_attribute(row);work.material.palette[1]=palette_y(row);
                         unsigned slot=0;
-                        if(cache_pairs){
+                        if(cache_pairs&&!draw.mip_chain){
                             const uint32_t hash=(uint32_t(texture.texx)*0x9e3779b1u)^(uint32_t(texture.texy)*0x85ebca6bu)^
                                 (uint32_t(draw.band+1)*0xc2b2ae35u)^(uint32_t(texture.texw)*0x27d4eb2du+texture.texh);
                             slot=hash>>23;
                             entry=&atlas_pair_cache[slot];
-                            hit=valid_pairs[slot]&&entry->band==draw.band&&entry->max_level==draw.max_level&&
+                            hit=entry->epoch==pair_epoch&&entry->band==draw.band&&entry->max_level==draw.max_level&&
                                 entry->native_repeat==draw.native_repeat&&entry->texture==texture;
                         }
-                        if(hit){
-                            work.map_slot=entry->map_slot;
+                        const bool chain_hit=draw.mip_chain&&chain_cache&&
+                            last_chain_max_level==draw.max_level&&last_chain_texture==texture;
+                        if(chain_hit){
+                            work.map_slot=last_chain_map_slot;
+                            key=last_chain_page_key;
+                        }else if(hit){
+                            const auto cached_map=reuse_map_slots?map_slots[slot]:0;
+                            if(cached_map){
+                                work.map_slot=cached_map;
+                            }else{
+                                work.map_slot=add_map(entry->a,entry->b);
+                                if(reuse_map_slots){
+                                    map_slots[slot]=work.map_slot;
+                                }
+                            }
                             key=entry->page_key;
                         }else{
                             vf2_batch::tile a,b;
-                            if(!batch_atlas.get_pair(rams,texture,draw.band,draw.max_level,draw.native_repeat,a,b)){
+                            const bool resolved=draw.mip_chain?
+                                batch_atlas.get_chain(rams,texture,draw.max_level,a):
+                                batch_atlas.get_pair(rams,texture,draw.band,draw.max_level,draw.native_repeat,a,b);
+                            if(!resolved){
                                 if(plan_fail_stats)std::fprintf(stderr,"Plan fail 2 (get_pair worker): frame %llu at=%zu/%zu band=%d level=%d tex=%ux%u page_count=%zu resident=%zu allocated=%zu/%zu\n",
                                     (unsigned long long)painted_frames+1,at,count,draw.band,draw.max_level,texture.texw,texture.texh,
                                     batch_atlas.page_count(),batch_atlas.resident(),batch_atlas.allocated_bytes(),vf2_batch::tile_atlas::capacity_bytes());
                                 return false;
                             }
+                            if(draw.mip_chain)b=a;
                             work.map_slot=add_map(a,b);
                             key=(uint64_t(a.page)<<32)|b.page;
+                            if(draw.mip_chain&&chain_cache){
+                                last_chain_texture=texture;
+                                last_chain_max_level=draw.max_level;
+                                last_chain_map_slot=work.map_slot;
+                                last_chain_page_key=key;
+                            }
                             if(entry){
-                                *entry={texture,draw.band,draw.max_level,draw.native_repeat,work.map_slot,key};
-                                valid_pairs[slot]=true;
+                                *entry={texture,draw.band,draw.max_level,draw.native_repeat,pair_epoch,key,a,b,nullptr};
+                                if(reuse_map_slots){
+                                    map_slots[slot]=work.map_slot;
+                                }
                             }
                         }
                         if(cache_stats){++pair_requests;pair_hits+=hit;}
@@ -1455,11 +1694,21 @@ class gles2 final:public gpu3d {
                     }
                     // Hash nodes keep their addresses across insertions.
                     // The per-plan valid bits prevent reuse after a new plan.
+                    if(mipchain_stats&&work.n&&work.ni)++mipchain_cells;
                     append_to_bucket(work,key,cache_buckets&&hit?entry->cached_bucket:nullptr);
                     if(cache_buckets&&entry&&!hit)entry->cached_bucket=work.bucket;
+                    if(resident_sample){
+                        std::fprintf(resident_probe,"D %llx %llx %x %d %zu %zu %llx %u %zu\n",
+                            (unsigned long long)draw.resident_object,(unsigned long long)draw.resident_face,
+#ifdef MODEL2_ORIGINAL
+                            draw.resident_kind,int(draw.band),size_t(work.n),size_t(work.ni),
+#endif
+                            (unsigned long long)key,unsigned(texture.texw!=0),work.map_slot);
+                    }
                 }
             }
             prepared_draw_jobs+=job_count;
+            if(resident_sample)std::fputs("T\n",resident_probe);
             if(cache_stats)std::fprintf(stderr,"Atlas pair cache: %zu %zu\n",pair_requests,pair_hits);
         }else for(size_t at=0;at<count;++at){
             const auto &p=polys[at];if(p.n<3||p.n>8||p.renderer==1)continue;
@@ -1542,7 +1791,9 @@ class gles2 final:public gpu3d {
                 bucket.vertices+=work.n;bucket.indices+=work.ni;
             }
         }
-        size_t nv=0,ni=0;
+        size_t nv=0,ni=0,nc=0;
+        const bool reduce_chain=request_chain28&&use_compact&&frame_indexed&&!owners&&
+            !std::getenv("VF2_CHECK_DIRECT_PACK")&&!std::getenv("VF2_SKIP_UV1");
         for(auto &entry:direct_buckets){
             auto &bucket=entry.second;if(!bucket.vertices)continue;
             if(frame_indexed){
@@ -1562,16 +1813,25 @@ class gles2 final:public gpu3d {
                 // checker-free use it whether or not they are transparent.
                 batch_modes.push_back(textured_modes?(f&8?0:(f&4?3:(f&2?1:2))):(f&1?0:(f&2?1:2)));
             }
-            bucket.first_vertex=nv;bucket.first_index=ni;nv+=bucket.vertices;ni+=bucket.indices;
+            bucket.chain28=reduce_chain&&repeat_mipchain&&batch_atlas.is_chain(batch_draws.back().page_a);
+            if(reduce_chain)chain_layout.push_back(bucket.chain28);
+            bucket.first_vertex=bucket.chain28?nc:nv;
+            if(bucket.chain28)nc+=bucket.vertices;
+            bucket.first_index=ni;nv+=bucket.vertices;ni+=bucket.indices;
         }
         compact_ready=use_compact;
         if(compact_ready){
             if(compact_vertices.size()<nv)compact_vertices.resize(nv);
+            if(chain_vertices.size()<nc)chain_vertices.resize(nc);
         }else if(batch_vertices.size()<nv)batch_vertices.resize(nv);
         if(batch_indices.size()<ni)batch_indices.resize(ni);
         batch_vertex_count=nv;batch_index_count=ni;
+        static const bool map_census=std::getenv("DAYTONA_R104_MAP_CENSUS")!=nullptr;
+        if(map_census)
+            std::fprintf(stderr,"R104 map slots %llu %zu\n",(unsigned long long)f.resident_tick,draw_maps.size()-1);
         // No GL calls or container mutations below: each job owns its spans.
-        const auto pack_job=[&](auto &vertices,const draw_work &work,const gpu3d_mesh_polygon *mesh){
+        const auto pack_job=[&](auto &vertices,const draw_work &work,const gpu3d_mesh_polygon *mesh,
+                                const vf2_tiles::point *chain_points=nullptr,const float *chain_transforms=nullptr){
             if(!work.n)return;
             const auto &map=draw_maps[work.map_slot];
             const bool textured=work.texw!=0;
@@ -1579,26 +1839,39 @@ class gles2 final:public gpu3d {
             const auto *source=work.vertices;
             auto *destination=vertices.data()+work.bucket->first_vertex+work.first_vertex;
             const auto &material=[&](){
-                if constexpr(sizeof(*destination)==sizeof(compact_vertex))return compact(work.material);
+                if constexpr(sizeof(*destination)==sizeof(chain_vertex)){
+                    const auto &m=work.material;
+                    return uint16_t(m.palette[0]*4+m.palette[1]+4096*(m.info1[1]+1));
+                }else if constexpr(sizeof(*destination)==sizeof(compact_vertex))return compact(work.material);
                 else return work.material;
             }();
             const auto copy_vertex=[&](size_t i,const vf2_tiles::point &p,const float *a,const float *b){
                 auto &v=destination[i];
-                v.material=material;
+                if constexpr(sizeof(*destination)==sizeof(chain_vertex)){
+                    v.depth=work.material.depth;
+                    v.texlod=work.material.info1[0];
+                    v.palette_mip=material;
+                }else v.material=material;
                 if(mesh)std::copy_n(mesh->position[i].data(),3,v.position_q);
                 else{v.position_q[0]=p.x;v.position_q[1]=p.y;v.position_q[2]=p.q;}
                 if(textured){
                     float uv[2]={(work.power_of_two?p.u*inverse_w:p.u/work.texw)/p.q,(work.power_of_two?p.v*inverse_h:p.v/work.texh)/p.q};
                     for(int axis=0;axis<2;++axis){
                         float sa=a[axis]*map[axis],ba=a[axis+2]*map[axis]+map[axis+2];
-                        float sb=b[axis]*map[axis+4],bb=b[axis+2]*map[axis+4]+map[axis+6];
-                        v.uv0[axis]=uv[axis]*sa+ba;v.uv1[axis]=uv[axis]*sb+bb;
+                        v.uv0[axis]=uv[axis]*sa+ba;
+                        if constexpr(sizeof(*destination)!=sizeof(chain_vertex)){
+                            float sb=b[axis]*map[axis+4],bb=b[axis+2]*map[axis+4]+map[axis+6];
+                            v.uv1[axis]=uv[axis]*sb+bb;
+                        }
                     }
                 }else{
-                    v.uv0[0]=v.uv0[1]=v.uv1[0]=v.uv1[1]=0;
+                    v.uv0[0]=v.uv0[1]=0;
+                    if constexpr(sizeof(*destination)!=sizeof(chain_vertex))v.uv1[0]=v.uv1[1]=0;
                 }
             };
-            if(const auto *fan=work.fan){
+            if(chain_points){
+                for(size_t i=0;i<work.n;++i)copy_vertex(i,chain_points[i],chain_transforms,chain_transforms+4);
+            }else if(const auto *fan=work.fan){
                 if(fan->points){
                     for(size_t i=0;i<work.n;++i)copy_vertex(i,fan->points[i],fan->a,fan->b);
                 }else for(size_t i=0;i<work.n;++i)copy_vertex(i,projected_point(*fan->polygon,i),fan->a,fan->b);
@@ -1625,11 +1898,29 @@ class gles2 final:public gpu3d {
                     const int last=std::min(end-base,int(range.draws.size()));
                     for(int j=first;j<last;++j){
                         auto &work=range.draws[j].work;
-                        if(shared_packets_active)bind_shared_packet(range,j,work);
-                        pack_job(vertices,work,nullptr);
+                        if(shared_packets_active){
+                            const auto &location=range.locations[j];
+                            if(location.source==packet_location::chain_fan){
+                                work.indices=vf2_tiles::fan_indices;
+                                const auto *points=range.chain_points.data()+location.vertex;
+                                const auto *transforms=range.chain_transforms[location.index].data();
+                                if(work.bucket->chain28)pack_job(chain_vertices,work,nullptr,points,transforms);
+                                else pack_job(vertices,work,nullptr,points,transforms);
+                                continue;
+                            }
+                            bind_shared_packet(range,j,work);
+                        }
+                        if(!work.n)continue;
+                        if(work.bucket->chain28)pack_job(chain_vertices,work,nullptr);
+                        else pack_job(vertices,work,nullptr);
                     }
                 }
-            }else for(int j=begin;j<end;++j)pack_job(vertices,direct_jobs[j],direct_jobs[j].mesh);
+            }else for(int j=begin;j<end;++j){
+                const auto &work=direct_jobs[j];
+                if(!work.n)continue;
+                if(work.bucket->chain28)pack_job(chain_vertices,work,work.mesh);
+                else pack_job(vertices,work,work.mesh);
+            }
         };
         const auto pack_range=[&](int begin,int end){
             if(compact_ready)pack_into(compact_vertices,begin,end);
@@ -1654,6 +1945,7 @@ class gles2 final:public gpu3d {
         static const bool direct=std::getenv("VF2_GLES_DIRECT_PACK")!=nullptr;
         static const bool check=std::getenv("VF2_CHECK_DIRECT_PACK")!=nullptr;
         compact_ready=false;
+        chain_layout.clear();
         if(!direct&&!check)return prepare_batch_reference(polys,count,f,rows,owners);
         if(!prepare_batch_direct(polys,count,f,rows,owners))return false;
         static const bool hash_draw_stream=std::getenv("VF2_DRAW_STREAM_HASH")!=nullptr;
@@ -1717,38 +2009,30 @@ class gles2 final:public gpu3d {
                          (unsigned long long)painted_frames+1,phase,elapsed);
     }
 
-    bool paint_underlay(const gpu3d_frame &f){
-#ifdef MODEL2_ORIGINAL
-        static const bool combine_clear=std::getenv("DAYTONA_COMBINE_UNDERLAY_CLEAR")!=nullptr;
-#else
-        constexpr bool combine_clear=false;
-#endif
-        // Clear both attachments before the first draw to the scene target.
-        glDepthMask(GL_TRUE);
-        glClearDepthf(1);
-        glDisable(GL_SCISSOR_TEST);
-        if(!combine_clear)glClear(GL_DEPTH_BUFFER_BIT);
-        return f.underlay(f.layers,combine_clear);
-    }
-
     bool paint_batch(const gpu3d_frame &f,int target,bool owners){
         auto phase=trace_slow_submits?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
         GLint prior;glGetIntegerv(GL_FRAMEBUFFER_BINDING,&prior);
         glBindFramebuffer(GL_FRAMEBUFFER,fbo);attach_color(target);
         glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,depth_buffer);
         if (!verify_edge_target()) {
-            glBindFramebuffer(GL_FRAMEBUFFER, prior);
+            glBindFramebuffer(GL_FRAMEBUFFER,prior);
             return false;
         }
         if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE){glBindFramebuffer(GL_FRAMEBUFFER,prior);return false;}
-        if(!owners&&f.underlay&&!paint_underlay(f)){glBindFramebuffer(GL_FRAMEBUFFER,prior);return false;}
+        if(!owners&&f.underlay){
+            // Clear depth before any colour drawing. A mid-frame depth clear
+            // can split a tile-based GPU's render pass and spill the colour.
+            glDepthMask(GL_TRUE);glClearDepthf(1);glDisable(GL_SCISSOR_TEST);glClear(GL_DEPTH_BUFFER_BIT);
+            if(!f.underlay(f.layers)){glBindFramebuffer(GL_FRAMEBUFFER,prior);return false;}
+        }
         trace_submit_phase("target-underlay",phase);
         if(trace_slow_submits)phase=std::chrono::steady_clock::now();
         glViewport(0,0,width,height);glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LESS);glDepthMask(GL_TRUE);glClearDepthf(1);
         glDisable(GL_CULL_FACE);glDisable(GL_BLEND);glDisable(GL_SCISSOR_TEST);glDisable(GL_DITHER);
         glClearColor(owners?1.f:0.f,owners?1.f:0.f,owners?1.f:0.f,owners?1.f:0.f);if(owners||!f.underlay)glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
-        const auto activate=[&](unsigned mode){
-            auto &p=compact_ready?compact_programs[mode]:batch_programs[mode];
+        const auto activate=[&](unsigned mode,bool reduced=false){
+            auto &p=mode>=4?chain_programs[mode-4][reduced?2:unsigned(compact_ready)]:
+                (compact_ready?compact_programs[mode]:batch_programs[mode]);
             glUseProgram(p.name);
             if(!specialize_batches){
                 glUniform2f(p.size,width,height);glUniform2f(p.scale,float(width)/496.f,float(height)/384.f);
@@ -1789,45 +2073,85 @@ class gles2 final:public gpu3d {
         const unsigned sizes[8]={3,2,2,1,4,4,2,4},offsets[8]={0,12,20,28,32,36,44,48};
         const GLenum types[8]={GL_FLOAT,GL_FLOAT,GL_FLOAT,GL_FLOAT,GL_UNSIGNED_BYTE,GL_SHORT,GL_UNSIGNED_SHORT,GL_UNSIGNED_BYTE};
         const unsigned compact_sizes[8]={3,2,2,1,1,1,1,3},compact_offsets[8]={0,12,20,28,36,32,34,37};
-        for(unsigned i=0;i<8;++i){
-            glEnableVertexAttribArray(i);
-            const auto offset=compact_ready?compact_offsets[i]:offsets[i];
-            glVertexAttribPointer(i,compact_ready?compact_sizes[i]:sizes[i],types[i],i==7?GL_TRUE:GL_FALSE,
-                stride,reinterpret_cast<void*>((client_arrays?reinterpret_cast<uintptr_t>(vertices):0)+offset));
-        }
-        // Ceiling probe: skipping aUV1 (8 bytes) shows how submit scales with
-        // the per-vertex byte count on the client-array path.
-        static const bool skip_uv1=std::getenv("VF2_SKIP_UV1")!=nullptr;
-        if(skip_uv1)glDisableVertexAttribArray(2);
+        const auto use_layout=[&](bool reduced,bool first){
+            constexpr unsigned chain_offsets[8]={0,12,0,20,0,24,26,0};
+            for(unsigned i=0;i<8;++i){
+                const bool optional=i==2||i==4||i==7;
+                if(reduced&&optional){glDisableVertexAttribArray(i);continue;}
+                if(first||optional)glEnableVertexAttribArray(i);
+                const auto offset=reduced?chain_offsets[i]:(compact_ready?compact_offsets[i]:offsets[i]);
+                const auto *base=reduced?static_cast<const void *>(chain_vertices.data()):vertices;
+                glVertexAttribPointer(i,compact_ready?compact_sizes[i]:sizes[i],types[i],i==7?GL_TRUE:GL_FALSE,
+                    reduced?sizeof(chain_vertex):stride,
+                    reinterpret_cast<void*>((client_arrays?reinterpret_cast<uintptr_t>(base):0)+offset));
+            }
+            static const bool skip_uv1=std::getenv("VF2_SKIP_UV1")!=nullptr;
+            if(skip_uv1)glDisableVertexAttribArray(2);
+        };
+        bool reduced_layout=!chain_layout.empty()&&chain_layout.front();
+        use_layout(reduced_layout,true);
+        const bool audit=std::getenv("DAYTONA_R144_AUDIT")&&compact_ready&&frame_indexed;
+        uint64_t consumed=14695981039346656037ull;
+        size_t reduced_draws=0;
+        const auto add_hash=[&](const void *data,size_t size){
+            const auto *bytes=static_cast<const uint8_t *>(data);
+            for(size_t j=0;j<size;++j)consumed=(consumed^bytes[j])*1099511628211ull;
+        };
         trace_submit_phase("state-vertices",phase);
         if(trace_slow_submits)phase=std::chrono::steady_clock::now();
         unsigned uploaded_mesh_group=0;
-        static const bool cache_texture_bindings=std::getenv("VF2_CACHE_BATCH_TEXTURE_BINDS")!=nullptr;
-        const bool has_atlas=batch_atlas.page_count()!=0;
-        const unsigned unbound=std::numeric_limits<unsigned>::max();
-        unsigned page_a=unbound,page_b=unbound;
-        GLenum active_unit=GL_TEXTURE2;
-        const auto bind_page=[&](GLenum unit,unsigned &current,unsigned page){
-            if(cache_texture_bindings&&current==page)return;
-            if(!cache_texture_bindings||active_unit!=unit)glActiveTexture(unit);
-            glBindTexture(GL_TEXTURE_2D,batch_atlas.handle(page));
-            current=page;
-            active_unit=unit;
-        };
+        size_t chain_draws=0;
+        size_t alpha_chains=0,repeat_draws=0,atlas_draws=0,cross_page_atlas_draws=0,flat_draws=0;
+        const bool census=mipchain_stats&&((f.resident_tick>=3700&&f.resident_tick<4000)||
+                                          (f.resident_tick>=4300&&f.resident_tick<4800));
         for(size_t i=0;i<batch_draws.size();++i){
             const auto &draw=batch_draws[i];
-            if(choose_modes){
-                const unsigned mode=batch_modes[i];
-                if(mode!=active_mode){activate(mode);active_mode=mode;}
-                ++mode_draws[mode];mode_indices[mode]+=draw.count;
+            const bool chain=repeat_mipchain&&batch_atlas.page_count()&&batch_atlas.is_chain(draw.page_a);
+            const bool alpha_chain=chain&&batch_atlas.is_alpha_chain(draw.page_a);
+            if(census&&!chain){
+                if(draw.page_a==0&&draw.page_b==0)++flat_draws;
+                else if(batch_atlas.is_repeat(draw.page_a)||batch_atlas.is_repeat(draw.page_b))++repeat_draws;
+                else{
+                    ++atlas_draws;
+                    if(draw.page_a!=draw.page_b)++cross_page_atlas_draws;
+                }
+            }
+            const bool reduced=i<chain_layout.size()&&chain_layout[i];
+            if(reduced!=reduced_layout){use_layout(reduced,false);reduced_layout=reduced;}
+            if(reduced)++reduced_draws;
+            if(audit){
+                const unsigned mode=chain?(alpha_chain?5:4):(choose_modes?batch_modes[i]:0);
+                add_hash(&draw,sizeof(draw));add_hash(&mode,sizeof(mode));
+                for(size_t j=draw.first;j<draw.first+draw.count;++j){
+                    const auto index=batch_indices[j];
+                    if(!chain){add_hash(&compact_vertices[index],sizeof(compact_vertex));continue;}
+                    const auto *v=reduced?nullptr:&compact_vertices[index];
+                    const auto *r=reduced?&chain_vertices[index]:nullptr;
+                    const uint16_t palette_mip=reduced?r->palette_mip:
+                        uint16_t((v->material.palette_flags&4095)+4096*(v->material.mip&15));
+                    add_hash(reduced?r->position_q:v->position_q,12);
+                    add_hash(reduced?r->uv0:v->uv0,8);
+                    add_hash(reduced?&r->depth:&v->material.depth,4);
+                    add_hash(reduced?&r->texlod:&v->material.texlod,2);
+                    add_hash(&palette_mip,2);
+                }
+            }
+            if(choose_modes||chain||active_mode>=4){
+                const unsigned mode=chain?(alpha_chain?5:4):(choose_modes?batch_modes[i]:0);
+                if(mode!=active_mode){activate(mode,reduced);active_mode=mode;}
+                if(chain){
+                    ++chain_draws;
+                    alpha_chains+=alpha_chain;
+                }
+                else{++mode_draws[mode];mode_indices[mode]+=draw.count;}
             }
             if(draw.mesh_group&&draw.mesh_group!=uploaded_mesh_group){
                 glUniform4fv(mesh_rows_location,192,mesh_rows[draw.mesh_group-1].data());
                 uploaded_mesh_group=draw.mesh_group;
             }
-            if(has_atlas){
-                bind_page(GL_TEXTURE0,page_a,draw.page_a);
-                bind_page(GL_TEXTURE1,page_b,draw.page_b);
+            if(batch_atlas.page_count()){
+                glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,batch_atlas.handle(draw.page_a));
+                if(!chain){glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,batch_atlas.handle(draw.page_b));}
             }
             const auto draw_begin=trace_slow_submits?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
             if(frame_indexed)glDrawElements(GL_TRIANGLES,draw.count,GL_UNSIGNED_SHORT,reinterpret_cast<void*>((client_arrays?reinterpret_cast<uintptr_t>(batch_indices.data()):0)+draw.first*sizeof(uint16_t)));
@@ -1838,9 +2162,26 @@ class gles2 final:public gpu3d {
                 draw_call_indices+=draw.count;++draw_call_count;
             }
         }
-        if(cache_texture_bindings&&has_atlas&&!batch_draws.empty()&&active_unit!=GL_TEXTURE1)
-            glActiveTexture(GL_TEXTURE1);
+        if(audit)std::fprintf(stderr,"R144 exact %llu %016llx %zu\n",
+            (unsigned long long)f.resident_tick,(unsigned long long)consumed,reduced_draws);
+        mipchain_draws+=chain_draws;
+        if(census){
+            std::fprintf(stderr,"R16 frame %llu draws %zu cells %zu chain_draws %zu atlas_bytes %zu chain_bytes %zu\n",
+                (unsigned long long)f.resident_tick,batch_draws.size(),mipchain_cells,chain_draws,
+                batch_atlas.allocated_bytes()-batch_atlas.chain_bytes,batch_atlas.chain_bytes);
+            std::fprintf(stderr,"R16b frame %llu alpha %zu repeat %zu atlas %zu cross_page %zu flat %zu\n",
+                (unsigned long long)f.resident_tick,alpha_chains,repeat_draws,atlas_draws,cross_page_atlas_draws,flat_draws);
+        }
         trace_submit_phase("draw-calls",phase);
+        if(overwrite_after_submit){
+            // All draws are issued; the GPU may still be running them. If the
+            // driver deferred reading these arrays the picture would change.
+            if(compact_ready&&!compact_vertices.empty())
+                std::memset(compact_vertices.data(),0xa5,compact_vertices.size()*sizeof(compact_vertex));
+            if(!batch_vertices.empty())std::memset(batch_vertices.data(),0x5a,batch_vertices.size()*sizeof(batch_vertex));
+            if(!batch_indices.empty())std::memset(batch_indices.data(),0x3c,batch_indices.size()*sizeof(uint16_t));
+            if(!overwrite_reported){overwrite_reported=true;std::fprintf(stderr,"R15 client-array overwrite self-test engaged\n");}
+        }
         if(trace_slow_submits)phase=std::chrono::steady_clock::now();
         for(unsigned i=0;i<8;i++)glDisableVertexAttribArray(i);
         glDisable(GL_DEPTH_TEST);glBindBuffer(GL_ARRAY_BUFFER,0);
@@ -1865,10 +2206,12 @@ class gles2 final:public gpu3d {
         // submission so the 4 ms submit can be attributed.
         if(painted_frames%30==0&&trace_slow_submits){
             static const char *names_print[8]={"target-underlay","state-vertices","draw-calls","overlay-finish","texture-atlas","palette","",""};
-            std::fputs("Submit phases:",stderr);
+            // A 30-frame window, not a running average: the in-race window can
+            // then be read directly instead of differenced out of attract.
+            std::fprintf(stderr,"Submit phases: frame %llu",(unsigned long long)painted_frames);
             for(unsigned i=0;i<8;++i)if(submit_phase_calls[i])
-                std::fprintf(stderr," %s %.3f",names_print[i],
-                    submit_phase_ms[i]/submit_phase_calls[i]);
+                std::fprintf(stderr," %s %.3f %llu",names_print[i],
+                    submit_phase_ms[i]/submit_phase_calls[i],(unsigned long long)submit_phase_calls[i]);
             std::fputc('\n',stderr);
             if(draw_call_count)
                 std::fprintf(stderr,"Draw calls: %llu calls %.3f ms total %.1f us/call max %.1f us, %llu indices %.1f ns/index\n",
@@ -1876,6 +2219,9 @@ class gles2 final:public gpu3d {
                     draw_call_ms/draw_call_count*1000.0,draw_call_max_ms*1000.0,
                     (unsigned long long)draw_call_indices,
                     draw_call_indices?draw_call_ms/draw_call_indices*1e6:0.0);
+            std::fill(std::begin(submit_phase_ms),std::end(submit_phase_ms),0.0);
+            std::fill(std::begin(submit_phase_calls),std::end(submit_phase_calls),0ull);
+            draw_call_ms=0;draw_call_max_ms=0;draw_call_count=0;draw_call_indices=0;
         }
         if(choose_modes&&painted_frames%30==0&&std::getenv("VF2_GLES_STATS"))
             std::fprintf(stderr,"Atlas shader draws/indices: %llu/%llu %llu/%llu %llu/%llu %llu/%llu\n",
@@ -1962,11 +2308,16 @@ class gles2 final:public gpu3d {
         glBindFramebuffer(GL_FRAMEBUFFER,fbo);attach_color(target);
         glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,depth_buffer);
         if (!verify_edge_target()) {
-            glBindFramebuffer(GL_FRAMEBUFFER, prior);
+            glBindFramebuffer(GL_FRAMEBUFFER,prior);
             return false;
         }
         if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE){glBindFramebuffer(GL_FRAMEBUFFER,prior);return false;}
-        if(!owners&&f.underlay&&!paint_underlay(f)){glBindFramebuffer(GL_FRAMEBUFFER,prior);return false;}
+        if(!owners&&f.underlay){
+            // Clear depth before any colour drawing. A mid-frame depth clear
+            // can split a tile-based GPU's render pass and spill the colour.
+            glDepthMask(GL_TRUE);glClearDepthf(1);glDisable(GL_SCISSOR_TEST);glClear(GL_DEPTH_BUFFER_BIT);
+            if(!f.underlay(f.layers)){glBindFramebuffer(GL_FRAMEBUFFER,prior);return false;}
+        }
         glViewport(0,0,width,height);glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LESS);glDepthMask(GL_TRUE);glClearDepthf(1.f);glDisable(GL_CULL_FACE);glDisable(GL_BLEND);glDisable(GL_SCISSOR_TEST);
         glDisable(GL_DITHER);glClearColor(owners?1.f:0.f,owners?1.f:0.f,owners?1.f:0.f,owners?1.f:0.f);if(owners||!f.underlay)glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
         glUseProgram(program);glUniform2f(loc.uSize,width,height);glUniform2f(loc.uScale,float(width)/496.f,float(height)/384.f);
@@ -2073,6 +2424,11 @@ public:
         if(prepared_draw_frames)
             std::fprintf(stderr,"Worker-prepared draws: %llu batches, %llu jobs\n",
                          (unsigned long long)prepared_draw_frames,(unsigned long long)prepared_draw_jobs);
+        if(packet_ready_stats)
+            std::fprintf(stderr,"Packet ready stats: staged %llu frames, packets_ready at entry %llu; prepare_packets %llu calls (%llu shared-projected); plans worker %llu serial %llu\n",
+                         (unsigned long long)prs_staged,(unsigned long long)prs_ready_entry,
+                         (unsigned long long)prs_prepared,(unsigned long long)prs_shared_prepared,
+                         (unsigned long long)prs_worker_plans,(unsigned long long)prs_serial_plans);
         for(size_t i=0;i<packet_phases.size();++i){
             const auto &phase=packet_phases[i];
             std::fprintf(stderr,"Packet phases %zu %.6f %.6f %.6f %.6f\n",i+1,phase[0],phase[1],phase[2],phase[3]);
@@ -2082,11 +2438,19 @@ public:
         glDeleteTextures(1,&palette_spare);
         glDeleteTextures(targets.size(),targets.data());glDeleteTextures(4,sheets);glDeleteBuffers(1,&vbo);glDeleteBuffers(1,&tile_vbo);glDeleteBuffers(1,&tile_ibo);glDeleteRenderbuffers(1,&depth_buffer);glDeleteFramebuffers(1,&fbo);glDeleteProgram(program);for(const auto &p:batch_programs)if(p.name)glDeleteProgram(p.name);
         for(const auto &p:compact_programs)if(p.name)glDeleteProgram(p.name);
+        for(const auto &filter:chain_programs)for(const auto &p:filter)if(p.name)glDeleteProgram(p.name);
+        if(mipchain_stats)std::fprintf(stderr,
+            "R16 totals chain_draws %llu total_peak_bytes %zu chain_peak_bytes %zu uploads_bytes %llu chain_uploads %llu chain_upload_bytes %llu clears %llu claims_failed %llu chain_claims_failed %llu\n",
+            (unsigned long long)mipchain_draws,batch_atlas.peak_bytes,batch_atlas.peak_chain_bytes,
+            (unsigned long long)batch_atlas.uploaded,(unsigned long long)batch_atlas.chain_uploads,
+            (unsigned long long)batch_atlas.chain_uploaded,(unsigned long long)batch_atlas.clears,
+            (unsigned long long)batch_atlas.claim_failures,(unsigned long long)batch_atlas.chain_claim_failures);
         if(compact_meta)std::fprintf(stderr,"Compact vertex frames: %zu packed, %zu wide fallback\n",
                                     compact_frames,wide_fallback_frames);
     }
     bool init() {
         if(!glGetString(GL_VERSION))return false;
+#ifndef MODEL2_ORIGINAL
         if (edge_aa) {
             const auto *extensions = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
             if (!extensions || !std::strstr(extensions, "GL_EXT_multisampled_render_to_texture")) {
@@ -2104,6 +2468,7 @@ public:
                 return false;
             }
         }
+#endif
         if(!std::getenv("VF2_KEEP_DEPTH")&&std::strstr(reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS)),"GL_EXT_discard_framebuffer"))
             discard_framebuffer=reinterpret_cast<PFNGLDISCARDFRAMEBUFFEREXTPROC>(eglGetProcAddress("glDiscardFramebufferEXT"));
         GLint units=0;glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS,&units);if(units<5)return false;
@@ -2113,6 +2478,16 @@ public:
         direct_tiles=(precision==0||std::getenv("VF2_GLES_TILES")||std::getenv("VF2_GLES_BATCHED"))&&!std::getenv("VF2_GLES_MANUAL");
         use_batches=direct_tiles&&std::getenv("VF2_GLES_BATCHED");
         indexed_batches=use_batches&&std::getenv("VF2_GLES_INDEXED");
+#ifdef MODEL2_ORIGINAL
+        if(std::getenv("VF2_REPEAT_MIPCHAIN")){
+            const char *extensions=reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+            repeat_mipchain=indexed_batches&&!mesh_render&&extensions&&
+                std::strstr(extensions,"GL_EXT_shader_texture_lod");
+            std::fprintf(stderr,"R16 repeat mip chain %s\n",repeat_mipchain?"enabled":"unavailable");
+        }
+        repeat_mipchain_alpha=repeat_mipchain&&std::getenv("VF2_REPEAT_MIPCHAIN_ALPHA");
+        if(repeat_mipchain_alpha)std::fprintf(stderr,"R16b alpha chains: trilinear\n");
+#endif
         stack_packets=use_batches&&std::getenv("VF2_GLES_STACK_PACKETS");
         GLuint vs=shader(GL_VERTEX_SHADER,direct_tiles?vf2_tiles::vertex_shader:vertex_source,precision>0,low_coordinates),fs=shader(GL_FRAGMENT_SHADER,direct_tiles?vf2_tiles::fragment_shader:fragment_source,precision>0,low_coordinates);
         if(!vs||!fs){if(vs)glDeleteShader(vs);if(fs)glDeleteShader(fs);return false;}
@@ -2135,13 +2510,18 @@ public:
             GLint prior_program=0;
             if(specialize_batches)glGetIntegerv(GL_CURRENT_PROGRAM,&prior_program);
             const char *attributes[8]={"aPositionQ","aUV0","aUV1","aDepth","aInfo0","aInfo1","aPalette","aColour"};
-            for(unsigned layout=0;layout<(compact_meta?2u:1u);++layout){
+            for(unsigned layout=0;layout<(request_chain28?3u:compact_meta?2u:1u);++layout){
                 const bool packed=layout!=0;
-                for(unsigned mode=0;mode<(specialize_batches?batch_programs.size():1);++mode){
-                    const GLuint a=shader(GL_VERTEX_SHADER,vf2_batch::vertex_shader,precision>0,low_coordinates,mesh_render,0,packed);
-                    const GLuint b=shader(GL_FRAGMENT_SHADER,mode==3?vf2_batch::fragment_shader_textured:vf2_batch::fragment_shader,precision>0,low_coordinates,false,mode);
+                const unsigned modes=specialize_batches?batch_programs.size():1;
+                for(unsigned index=0;index<modes+unsigned(repeat_mipchain)+unsigned(repeat_mipchain_alpha);++index){
+                    const unsigned mode=index<modes?index:4+index-modes;
+                    if(layout==2&&mode<4)continue;
+                    const GLuint a=shader(GL_VERTEX_SHADER,vf2_batch::vertex_shader,precision>0,low_coordinates,mesh_render,mode,packed,layout==2);
+                    const char *fragment=mode>=4?vf2_batch::fragment_shader_repeat_chain:
+                        (mode==3?vf2_batch::fragment_shader_textured:vf2_batch::fragment_shader);
+                    const GLuint b=shader(GL_FRAGMENT_SHADER,fragment,precision>0,low_coordinates,false,mode);
                     if(!a||!b){if(a)glDeleteShader(a);if(b)glDeleteShader(b);return false;}
-                    auto &p=packed?compact_programs[mode]:batch_programs[mode];
+                    auto &p=mode>=4?chain_programs[mode-4][layout]:(packed?compact_programs[mode]:batch_programs[mode]);
                     p.name=glCreateProgram();glAttachShader(p.name,a);glAttachShader(p.name,b);
                     for(unsigned i=0;i<8;i++)glBindAttribLocation(p.name,i,attributes[i]);
                     glLinkProgram(p.name);glDeleteShader(a);glDeleteShader(b);glGetProgramiv(p.name,GL_LINK_STATUS,&ok);
@@ -2187,12 +2567,16 @@ public:
         if(cull_sampleless)glGetIntegerv(GL_SUBPIXEL_BITS,&raster_subpixel_bits);
         if(w==width&&h==height&&int(targets.size())==count)return true;
         glDeleteTextures(targets.size(),targets.data());targets.assign(count,0);glGenTextures(count,targets.data());width=w;height=h;
+#ifndef MODEL2_ORIGINAL
         glBindRenderbuffer(GL_RENDERBUFFER,depth_buffer);
         edge_target_verified = false;
         if (edge_aa)
             depth_msaa(GL_RENDERBUFFER, edge_samples, GL_DEPTH_COMPONENT16, w, h);
         else
             glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+#else
+        glBindRenderbuffer(GL_RENDERBUFFER,depth_buffer);glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH_COMPONENT16,w,h);
+#endif
         for(GLuint t:targets){glBindTexture(GL_TEXTURE_2D,t);texture_parameters();glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);}
         return glGetError()==GL_NO_ERROR;
     }
@@ -2204,15 +2588,21 @@ public:
         if(use_batches)prepare_packets(polys,count,f);return true;
     }
     template<class Polygon>
-    bool prepare_staged(const Polygon *polys,size_t count,const gpu3d_frame &f,const gpu3d_rams &next){
+    bool prepare_staged(const Polygon *polys,size_t count,const gpu3d_frame &f,const gpu3d_rams &next,
+                        const gpu3d_geometry_frame *camera=nullptr){
         constexpr bool projected=std::is_same_v<Polygon,gpu3d_projected_poly>;
+        if(packet_ready_stats){++prs_staged;if(packets_ready)++prs_ready_entry;}
         if constexpr(projected){
+            static const bool direct_pack=std::getenv("VF2_GLES_DIRECT_PACK")!=nullptr;
+            static const bool check_pack=std::getenv("VF2_CHECK_DIRECT_PACK")!=nullptr;
             if(!indexed_batches||!use_prepared_draws||!compact_packets||mesh_render||
-               !std::getenv("VF2_GLES_DIRECT_PACK")||std::getenv("VF2_CHECK_DIRECT_PACK"))return false;
+               !direct_pack||check_pack)return false;
         }
         if(f.w!=width||f.h!=height||f.scale<=0)return false;
         const auto start=std::chrono::steady_clock::now();
         staged_plan=false;staged_uploads=true;batch_atlas.defer_uploads(true);
+        r116_split::note(f.resident_tick);
+        batch_atlas.begin_staged_decode();
         const auto rams_start=clock::now();
         apply_rams(next,true);
         const auto rams_end=clock::now();
@@ -2221,7 +2611,9 @@ public:
         static const bool overlap_palette=std::getenv("VF2_OVERLAP_PALETTES")!=nullptr;
         static const bool allow_fans=std::getenv("VF2_RETAINED_FANS")&&std::getenv("VF2_GLES_DIRECT_PACK");
         bool palettes_ready=false;
-        if(overlap_palette)prepare_packets(polys,count,f,&palettes_ready,allow_fans);
+        if(camera) {
+            if constexpr(projected)prepare_shared_projected(polys,count,f,&palettes_ready,camera);
+        }else if(overlap_palette)prepare_packets(polys,count,f,&palettes_ready,allow_fans);
         else{
             prepare_packets(polys,count,f,nullptr,allow_fans);
             palettes_ready=prepare_palettes(polys,count,staged_rows,false);
@@ -2239,12 +2631,13 @@ public:
                 if(!staged_plan&&retry_atlas&&batch_atlas.claim_failures!=claim_failures){
                     // Clear deferred placements and retire GL names after the fence.
                     batch_atlas.clear();
-                    if(cull_sampleless&&shared_packets_active&&
+                    if(!edge_aa&&cull_sampleless&&shared_packets_active&&
                        std::any_of(prepared_draws.begin(),prepared_draws.end(),
                                    [](const auto &range){return range.sampleless!=0;})){
                         // Culling required the omitted materials to be resident.
                         // Rebuild the packet list against the empty atlas.
-                        prepare_packets(polys,count,f,nullptr,allow_fans);
+                        if(camera)prepare_shared_projected(polys,count,f,&palettes_ready,camera);
+                        else prepare_packets(polys,count,f,nullptr,allow_fans);
                     }else packets_ready=true;
                     staged_plan=packets_ready&&draw_lists_ready&&prepare_batch(nullptr,count,f,staged_rows,false);
                     if(plan_fail_stats)std::fprintf(stderr,"Projected atlas retry at staged frame %llu: %s\n",
@@ -2269,7 +2662,9 @@ public:
             }
             if(plan_fail_stats&&!staged_plan)std::fprintf(stderr,"Staged plan FAILED at staged frame %llu\n",(unsigned long long)staged_frames+1);
         }
-        staged_polys=polys;staged_projected=projected;staged_count=count;staged_frame=f;
+        batch_atlas.finish_staged_decode();
+        staged_polys=camera?static_cast<const void *>(camera):static_cast<const void *>(polys);
+        staged_projected=projected;staged_count=count;staged_frame=f;
         const auto completed=clock::now();
         if(timing_packets){
             packet_phases.push_back({phase_ms(rams_start,rams_end),phase_ms(rams_end,clipped),phase_ms(clipped,completed)-current_pack_ms,current_pack_ms});
@@ -2289,6 +2684,24 @@ public:
     bool prepare_projected(const gpu3d_projected_stream &stream,const gpu3d_frame &f,const gpu3d_rams &next){
         if(!stage_materials||!use_batches||!direct_tiles)return false;
         return prepare_staged(stream.polygons.data(),stream.polygons.size(),f,next);
+    }
+    bool prepare_fused(const gpu3d_geometry_frame &camera,const gpu3d_frame &f,const gpu3d_rams &next){
+        static const bool retained=std::getenv("VF2_RETAINED_FANS")!=nullptr;
+        if(!stage_materials||!use_batches||!direct_tiles||!shared_packet_storage||!stack_packets||
+           !retained||f.ss!=1||f.edge||f.mesh_scene)return false;
+        return prepare_staged<gpu3d_projected_poly>(nullptr,camera.sorted_projected_count(),f,next,&camera);
+    }
+    bool submit_fused(gpu3d_geometry_frame &camera,const gpu3d_frame &f,int target){
+        if(target<0||size_t(target)>=targets.size()||!have_rams||f.ss!=1||f.edge||f.w!=width||f.h!=height)return false;
+        began=std::chrono::steady_clock::now();
+        bool painted=false;
+        const bool result=paint_staged(&camera,true,camera.sorted_projected_count(),f,target,false,painted);
+        if(painted)return result;
+        gpu3d_projected_stream stream;
+        std::vector<gpu3d_poly> fallback;
+        if(camera.prepare_projected(stream))stream.expand(fallback);
+        else camera.prepare(fallback,true);
+        return paint(fallback.data(),fallback.size(),f,target,false);
     }
     bool submit_projected(const gpu3d_projected_stream &stream,const gpu3d_frame &f,int target){
         if(target<0||size_t(target)>=targets.size()||!have_rams||f.ss!=1||f.edge||f.w!=width||f.h!=height)return false;
@@ -2367,4 +2780,11 @@ bool gles2_check_atlas_sources(const gpu3d_rams &rams,const vf2_batch::atlas_sou
 }
 bool gles2_submit_projected(gpu3d &renderer,const gpu3d_projected_stream &stream,const gpu3d_frame &f,int target){
     return static_cast<gles2 &>(renderer).submit_projected(stream,f,target);
+}
+
+bool gles2_prepare_fused(gpu3d &renderer,const gpu3d_geometry_frame &camera,const gpu3d_frame &f,const gpu3d_rams &rams){
+    return static_cast<gles2 &>(renderer).prepare_fused(camera,f,rams);
+}
+bool gles2_submit_fused(gpu3d &renderer,gpu3d_geometry_frame &camera,const gpu3d_frame &f,int target){
+    return static_cast<gles2 &>(renderer).submit_fused(camera,f,target);
 }

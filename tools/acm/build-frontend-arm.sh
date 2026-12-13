@@ -2,13 +2,13 @@
 set -eu
 cd "$(dirname "$0")/../.."
 variant=${1:-vf2-acm}
-case "$variant" in vf2-acm|vf2-acm-tgp|vf2-acm-tgp-lto|vf2-acm-tgp-stats|daytona-acm|daytona-acm-tgp|daytona-tgp-dump) ;; *) echo 'Unknown frontend target' >&2;exit 2;; esac
+case "$variant" in vf2-acm|vf2-acm-tgp|vf2-acm-tgp-lto|vf2-acm-tgp-stats|daytona-acm|daytona-acm-tgp|daytona-acm-tgp-stats|daytona-tgp-dump|daytona-checkpoint) ;; *) echo 'Unknown frontend target' >&2;exit 2;; esac
 obj=build/acm/obj-cortexa7
 target=build/acm/bin/$variant
 case "$variant" in daytona-*) target=$variant;; esac
 flags='-std=c++20 -O3 -g1 -DNDEBUG -ffp-contract=off -Isrc/core/shim_include -Ibuild/acm/deps/include -ffunction-sections -fdata-sections'
 if [ "$variant" = vf2-acm-tgp-lto ]; then obj=$obj-lto;flags="$flags -flto=6";fi
-if [ "$variant" = vf2-acm-tgp-stats ]; then obj=$obj-stats;flags="$flags -DVF2_SCHED_DIAGNOSTICS=1";fi
+if [ "$variant" = vf2-acm-tgp-stats ] || [ "$variant" = daytona-acm-tgp-stats ]; then obj=$obj-stats;flags="$flags -DVF2_SCHED_DIAGNOSTICS=1";fi
 scsp_accel=0
 case "$variant" in
     vf2-acm*)

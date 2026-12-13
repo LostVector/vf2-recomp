@@ -15,7 +15,9 @@ m68000_device::m68000_device(m68000_bus &bus, u32 clock)
 	: cpu_device(machine_config{}, nullptr, "m68000", nullptr, clock)
 {
 	m_program.bus = m_opcodes.bus = m_cpu_space.bus = &bus;
+#ifdef MODEL2_ORIGINAL
 	m_program.pages = m_opcodes.pages = bus.memory_pages();
+#endif
 	m_program.kind = m68000_bus::PROGRAM;
 	m_opcodes.kind = m68000_bus::OPCODES;
 	m_cpu_space.kind = m68000_bus::CPU_SPACE;
@@ -42,6 +44,7 @@ void m68000_device::do_post_run()
 	m_post_run = 0;
 }
 
+#ifdef MODEL2_ORIGINAL
 namespace {
 constexpr u32 first_scan = 0x1540, second_scan = 0x15c0;
 constexpr unsigned scan_slots = 28, slot_bytes = 10;
@@ -206,10 +209,14 @@ bool m68000_device::quiet_channel_scan()
     return true;
 }
 
+#endif
+
 void m68000_device::execute_run()
 {
+#ifdef MODEL2_ORIGINAL
     static const bool quiet_scan = std::getenv("DAYTONA_R77_QUIET_SCAN") != nullptr;
     const bool scan = quiet_scan && !on_instruction;
+#endif
 	m_icount -= m_count_before_instruction_step;
 	if(m_icount < 0) {
 		m_count_before_instruction_step = -m_icount;
@@ -222,8 +229,10 @@ void m68000_device::execute_run()
 			(this->*(m_handlers_p[m_inst_state]))();
 
 		while(m_icount > 0) {
+#ifdef MODEL2_ORIGINAL
             if (scan && (m_pc == first_scan + 2 || m_pc == second_scan + 2) &&
                 quiet_channel_scan()) continue;
+#endif
 			if(m_inst_state >= S_first_instruction) {
 				m_ipc = m_pc - 2;
 				m_irdi = m_ird;

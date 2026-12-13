@@ -46,8 +46,10 @@ and state payloads on the Mini.
 At 1344 MHz, three capture-free Expert runs delivered 57.277 FPS on
 average, with 8.67 moderate gaps (6, 8 and 12), zero severe gaps, and
 2.00 race audio underruns. The mean moderate count exceeded the R224
-acceptance range of 5?7. The existing RMP release remains the Mini's
-interactive default.
+acceptance range of 5-7. It falls within the 6-10 moderate gaps
+observed across earlier runs with the RMP policy, including R220's 8
+and 10, R222b's 6 and 9, and R224's three runs at 6. The existing
+RMP release remains the Mini's interactive default.
 
 ## Build
 

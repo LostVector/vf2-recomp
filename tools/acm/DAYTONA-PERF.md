@@ -51,6 +51,17 @@ observed across earlier runs with the RMP policy, including R220's 8
 and 10, R222b's 6 and 9, and R224's three runs at 6. The existing
 RMP release remains the Mini's interactive default.
 
+## VF2 review check
+
+The branch retains fork/main's opt-in profiled DSP regions and cached
+entry, fixed-scalar i960 emitter, ROM compaction, 4x MSAA and stock sound
+paths. Four paced 600-frame Stage 10 replays at 1200 MHz used the stock
+package environment with the sound board held. Core and geometry hashes
+matched. Delivered FPS averaged 52.933 on fork/main and 52.484 on the
+curated branch, leaving the VF2 performance gate open. The full preset
+with detached audio exceeded the RAM available on the development boot
+before frame timing began.
+
 ## Build
 
 Use the ARM prerequisites in [README.md](README.md), including the

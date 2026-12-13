@@ -1393,6 +1393,7 @@ int main(int argc,char **argv){
                 (unsigned long long)st.fast_calls,(unsigned long long)st.fast_ticks,
                 (unsigned long long)(st.budget-st.fast_ticks));
         }
+#ifdef MODEL2_ORIGINAL
         if(g_check_trace){
             // Before anything is drawn: what the simulation alone made of the RAM.
             const auto &w=machine.workram();
@@ -1410,6 +1411,7 @@ int main(int argc,char **argv){
                 std::fputc('\n',stderr);
             }
         }
+#endif
         if(g_check_trace_geometry&&model2a::check_frame_window(f+1)){
             // Probe only: the geometry state the renderer would use for this
             // frame, so we can tell whether a light simulation tick changed the

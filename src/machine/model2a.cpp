@@ -1085,6 +1085,7 @@ model2a::scheduler_tick_stats model2a::take_scheduler_stats()
 
 model2a::z80_slice_stats model2a::take_z80_slice_stats()
 {
+#ifdef MODEL2_ORIGINAL
 	auto s = m_original_io->take_slice_stats();
 	z80_slice_stats out;
 	out.slices = s.slices;
@@ -1094,6 +1095,9 @@ model2a::z80_slice_stats model2a::take_z80_slice_stats()
 	out.fallback_calls = s.fallback_calls;
 	if (!s.lengths.empty()) out.p50 = s.lengths[s.lengths.size() / 2];
 	return out;
+#else
+	return {};
+#endif
 }
 
 model2a::render_inputs model2a::current_render_inputs() const
@@ -1219,11 +1223,13 @@ template <class IO> void model2a::state(IO &io)
 	}
 	io.pod(m_in0); io.pod(m_in1); io.pod(m_in2); io.pod(m_sw);
 	io.pod(m_io_port); io.pod(m_io_config); io.pod(m_io_mode); io.pod(m_io_analog); io.pod(m_ctrlmode);
+#ifdef MODEL2_ORIGINAL
 	// The filtered analog pedals/steering and the gear latch: the I/O board's
 	// Z80 reads these as the last inputs, so a continued run needs the values
 	// the host had reached (a fresh process starts at the defaults).
 	io.bytes(m_driving_analog.data(), m_driving_analog.size());
 	io.pod(m_driving_gear);
+#endif
 	io.section("eeprom");
 	eeprom93c46 &e = m_eeprom;
 	io.pod(e.cells); io.pod(e.cs); io.pod(e.clk); io.pod(e.di);
@@ -1952,6 +1958,9 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
 					if constexpr(!Modular)if (id == CPU_68K && bool(m_68k->on_instruction) != bool(on_68k_instruction))
 						sync_instruction_hook(id);
 					if (id == CPU_68K) {
+#ifndef MODEL2_ORIGINAL
+						static const bool g_sound_profile=std::getenv("VF2_SOUND_PROFILE")!=nullptr;
+#endif
 						const uint64_t snd_t0=g_sound_profile?now_ns():0;
 						m_68k->set_total_base(c.cycles);
 						// Starvation probe: consume the cycles without executing,

@@ -68,6 +68,11 @@ returned the VF2 worker CPU to fork/main's range. The subsequent ABBA
 averaged 52.779 FPS on fork/main and 52.271 FPS on the gated branch.
 The VF2 performance gate remains open.
 
+Stage 10 simulation-only profiles measured an extra 0.370 ms per tick
+spread across FIFO reads, i960 dispatch, and the scheduler. Rebuilding
+the same fork/main source with `-falign-functions=32` alone added
+0.326 ms per tick, showing that code layout can produce a gap of this size.
+
 ## Build
 
 Use the ARM prerequisites in [README.md](README.md), including the

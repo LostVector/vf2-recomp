@@ -1246,6 +1246,16 @@ int main(int argc,char **argv){
     const uint64_t first_frame=f;
     auto since=[](auto end,auto start){return std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count();};
     double phase_ms[6]={};auto window_began=began;std::vector<uint32_t> capture_pixels;
+#ifdef MODEL2_ORIGINAL
+    const bool verify_midi=std::getenv("DAYTONA_VERIFY_MIDI")!=nullptr;
+    uint64_t midi_fingerprint=14695981039346656037ull;
+    const auto hash_midi_value=[&](uint64_t value,unsigned bytes){
+        for(unsigned i=0;i<bytes;++i){
+            midi_fingerprint=(midi_fingerprint^(value&255))*1099511628211ull;
+            value>>=8;
+        }
+    };
+#endif
     double simulation_job_ms=0,simulation_task_ms=0;uint64_t simulation_tasks=0;
     std::vector<model2a::timed_midi_byte> midi;
     if(detached)midi.reserve(64);
@@ -1290,6 +1300,15 @@ int main(int argc,char **argv){
         const auto cpu_before=trace_sim_waits?thread_cpu_ns():0;
         if(detached){
             machine.run_frame_capturing_midi(midi);
+#ifdef MODEL2_ORIGINAL
+            if(verify_midi){
+                hash_midi_value(midi.size(),8);
+                for(const auto &event:midi){
+                    hash_midi_value(event.offset_attoseconds,8);
+                    hash_midi_value(event.value,1);
+                }
+            }
+#endif
             audio_queued=detached->submit(midi);
         }else machine.run_frame();
         if(trace_video){
@@ -1901,6 +1920,9 @@ if(frames&&machine.sound_scsp_updates())std::fprintf(stderr,"Sound board: 68000 
     if(frames){
         std::vector<uint8_t> state;machine.save_state(state);
         if(tgp_state_probe)machine.report_tgp_service_state(stderr);
+#ifdef MODEL2_ORIGINAL
+        if(verify_midi)std::fprintf(stderr,"Daytona MIDI hash: %016llx\n",(unsigned long long)midi_fingerprint);
+#endif
         std::fprintf(stderr,"Core state hash: %016llx\n",(unsigned long long)m2::state_hash(state.data()+model2a::STATE_HEADER,state.size()-model2a::STATE_HEADER));
         std::vector<uint8_t> geometry;machine.video().save_geometry(geometry);
         std::fprintf(stderr,"Geometry state hash: %016llx\n",(unsigned long long)m2::state_hash(geometry.data(),geometry.size()));

@@ -8,6 +8,9 @@
 // Giles), with machine/gen_fifo.cpp (Olivier Galibert) for the two FIFOs between i960 and TGP.
 // The sound board's 68000 is MAME's (cpu/m68000, Olivier Galibert), on the board's bus.
 #include "model2a.h"
+#ifndef MODEL2_ORIGINAL
+#include "rom_pages.h"
+#endif
 #include "../core/scheduler_gap.h"
 #include "../core/frame_clock.h"
 #include "parallel.h"
@@ -219,7 +222,34 @@ romset::result model2a::take_sound_regions()
 	return r;
 }
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(MODEL2_ORIGINAL)
+// Never discard allocator headers or adjoining allocations at the ends.
+static void discard_zero_rom_pages(std::span<const u8> region)
+{
+    const long system_page = sysconf(_SC_PAGESIZE);
+    if (system_page <= 0 || region.empty()) return;
+    const size_t page = size_t(system_page);
+    if (page & (page - 1)) return;
+    const uintptr_t address = reinterpret_cast<uintptr_t>(region.data());
+    const uintptr_t begin = (address + page - 1) & ~uintptr_t(page - 1);
+    const uintptr_t end = (address + region.size()) & ~uintptr_t(page - 1);
+    if (end <= begin) return;
+
+    const std::vector<u8> zero(page);
+    uintptr_t run = 0;
+    for (uintptr_t at = begin; at < end; at += page) {
+        if (!std::memcmp(reinterpret_cast<const void *>(at), zero.data(), page)) {
+            if (!run) run = at;
+        } else if (run) {
+            madvise(reinterpret_cast<void *>(run), at - run, MADV_DONTNEED);
+            run = 0;
+        }
+    }
+    if (run) madvise(reinterpret_cast<void *>(run), end - run, MADV_DONTNEED);
+}
+#endif
+
+#if defined(__linux__) && defined(MODEL2_ORIGINAL)
 // Shares identical 4 KiB pages of a read-only region through one file-backed
 // MAP_SHARED mapping, so a run of duplicate pages (or the all-0xff padding)
 // costs one physical frame instead of many. The region's bytes are unchanged:
@@ -324,11 +354,8 @@ void model2a::release_unused_roms()
 #endif
 			romset::OTHER_DATA, romset::VIDEO_UNK})
 		std::vector<u8>().swap(m_roms.regions[id]);
-#if defined(__linux__)
-	// VF2's 36 MiB data and 32 MiB polygon regions contain large zero-padded
-	// ranges. Keep their address/mirror semantics, but let Linux back untouched
-	// zero pages with its shared zero page rather than private physical RAM.
-	// Exclude allocator headers and any neighbouring allocation at both ends.
+#if defined(__linux__) && defined(MODEL2_ORIGINAL)
+	// Discard zero-filled pages without touching adjoining allocations.
 	const size_t page=size_t(sysconf(_SC_PAGESIZE));
 	if (!page || (page & (page-1))) return;
 	std::vector<u8> zero(page,0);
@@ -370,8 +397,16 @@ void model2a::release_unused_roms()
 				s.tag, f, f * page / 1024);
 		}
 	}
+#elif defined(__linux__)
+	for (const auto &region : m_roms.regions) discard_zero_rom_pages(region);
 #endif
 }
+
+#ifndef MODEL2_ORIGINAL
+struct model2a::compact_roms {
+    rom_page_mapping data, polygons, textures;
+};
+#endif
 
 void model2a::rom_residency_report() const
 {
@@ -381,7 +416,15 @@ void model2a::rom_residency_report() const
 	std::fprintf(stderr,"ROM residency report (page %zu B):\n",page);
 	size_t total_virt=0,total_res=0;
 	for(int id=0;id<romset::N_REGIONS;++id){
+#ifdef MODEL2_ORIGINAL
 		const std::vector<u8> &region=m_roms.regions[id];
+#else
+		std::span<const u8> region=m_roms.regions[id];
+		if (id == romset::MAIN_DATA) region = m_data;
+		if (id == romset::TEXTURES) region = m_texture_rom;
+		if (id == romset::POLYGONS && m_compact_roms && !m_compact_roms->polygons.bytes().empty())
+			region = m_compact_roms->polygons.bytes();
+#endif
 		if(region.empty())continue;
 		uintptr_t begin=(reinterpret_cast<uintptr_t>(region.data())+page-1)&~uintptr_t(page-1);
 		uintptr_t end=(reinterpret_cast<uintptr_t>(region.data())+region.size())&~uintptr_t(page-1);
@@ -409,12 +452,47 @@ void model2a::rom_residency_report() const
 #endif
 }
 
-model2a::model2a(romset::result &&roms, bool recompile)
+model2a::model2a(romset::result &&roms, bool recompile
+#ifndef MODEL2_ORIGINAL
+    , bool compact_rom
+#endif
+)
 	: m_roms(std::move(roms)), m_rom(m_roms.regions[romset::MAINCPU]), m_data(m_roms.regions[romset::MAIN_DATA]),
+#ifndef MODEL2_ORIGINAL
+	  m_texture_rom(m_roms.regions[romset::TEXTURES]),
+#endif
 	  m_cpu(*this)
 {
 	if (m_roms.mirror_region == romset::MAIN_DATA) { m_mirror_base = m_roms.mirror_base; m_mirror_size = m_roms.mirror_size; m_mirror_end = m_roms.mirror_end; }
 	for (const std::vector<u8> &r : m_roms.regions) m_rom_hash = m_rom_hash * 0x100000001B3ull ^ m2::state_hash(r.data(), r.size());
+#ifndef MODEL2_ORIGINAL
+    std::span<const u8> poly = m_roms.regions[romset::POLYGONS];
+#if defined(__linux__) && !defined(MODEL2_ORIGINAL)
+    if (compact_rom) {
+        // Reclaim zero padding ahead of staging the new backing so peak
+        // physical usage stays bounded. The original hash remains the save
+        // state identifier. Publish the new views before wiring any readers.
+        for (int id : {romset::MAIN_DATA, romset::POLYGONS, romset::TEXTURES})
+            discard_zero_rom_pages(m_roms.regions[id]);
+        m_compact_roms = std::make_unique<compact_roms>();
+        const auto compact = [&](romset::region_id id, rom_page_mapping &mapping) -> std::span<u8> {
+            auto &region = m_roms.regions[id];
+            if (const size_t saved = mapping.compact(region)) {
+                std::fprintf(stderr, "ROM compact %s: %zu KiB of duplicate pages shared\n",
+                             romset::region_name(id), saved / 1024);
+                std::vector<u8>().swap(region);
+                return mapping.bytes();
+            }
+            return region;
+        };
+        m_data = compact(romset::MAIN_DATA, m_compact_roms->data);
+        poly = compact(romset::POLYGONS, m_compact_roms->polygons);
+        m_texture_rom = compact(romset::TEXTURES, m_compact_roms->textures);
+    }
+#else
+    (void)compact_rom;
+#endif
+#endif
 #ifdef MODEL2_ORIGINAL
 	m_rom_hash = m_rom_hash * 0x100000001B3ull ^ m2::state_hash(m_roms.io_firmware.data(), m_roms.io_firmware.size());
 	m_original_io = std::make_unique<original_io_board>(*this);
@@ -438,7 +516,11 @@ model2a::model2a(romset::result &&roms, bool recompile)
 	for (int i = 0; i < 256; i++)
 		m_gamma[i] = u8(std::max((double(i) - 64.0) * 255.0 / 191.0, 0.0));
 	m_pens.fill(0xff000000);   // rgb_t::black(), until the game writes them
+#ifdef MODEL2_ORIGINAL
 	const auto &tex = m_roms.regions[romset::TEXTURES], &poly = m_roms.regions[romset::POLYGONS];
+#else
+	const auto &tex = m_texture_rom;
+#endif
 	m_video = std::make_unique<model2_video>(reinterpret_cast<u32 *>(m_bufferram.data()), m_tex0.data(), m_tex1.data(),
 		m_lumaram.data(), m_palram.data(), m_colorxlat.data(), m_gamma, tex.data(), tex.size(), poly.data(), poly.size());
 	m_video->m_fbvramA = m_fbvram_a.data();
@@ -1516,10 +1598,17 @@ static const bool g_force_lazy_aux = std::getenv("VF2_FORCE_LAZY_AUX") != nullpt
 // The device-read/write and timer-poll probes live on the hottest paths. Read
 // their flags once: a getenv() per access cost ~17 ms/frame in-race (sim 19.8
 // -> 37 ms), which is far more than any probe is worth.
+#ifdef MODEL2_ORIGINAL
 static const bool g_trace_dev = std::getenv("VF2_TRACE_DEV") != nullptr;
 static const bool g_trace_irq_ack = std::getenv("VF2_TRACE_IRQ_ACK") != nullptr;
 static const bool g_trace_timer_poll = std::getenv("VF2_TRACE_TIMER_POLL") != nullptr;
 static const bool g_no_timer_poll_collapse = std::getenv("VF2_NO_TIMER_POLL_COLLAPSE") != nullptr;
+#else
+static constexpr bool g_trace_dev=false;
+static constexpr bool g_trace_irq_ack=false;
+static constexpr bool g_trace_timer_poll=false;
+static constexpr bool g_no_timer_poll_collapse=false;
+#endif
 static const bool g_68k_irq_log = std::getenv("VF2_SND_LOG") != nullptr;
 static const unsigned g_cooperative_batch = unsigned(std::clamp(getenv("VF2_COOPERATIVE_BATCH")?atoi(getenv("VF2_COOPERATIVE_BATCH")):1,1,8));
 static bool sched_log_on(double ns)
@@ -1885,14 +1974,20 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
 			cpu_sched &c = m_sched[id];
 			if constexpr(!Modular)if (m_sound_only && id != CPU_68K) { c.local = std::max(c.local, target); continue; }   // (a sound board alone)
 			if (!(c.suspend == 0 || c.eat)) continue;
+#ifdef MODEL2_ORIGINAL
             // The modular path compares its own low-limb target, and the
             // non-modular path takes the ordering test from scheduler_gap_low
             // together with the gap below; only the cooperative probe needs
             // the ordering test here.
             if constexpr(!NarrowGap && Modular)if(less(target,clock(c.local)))continue;
+#else
+            if constexpr(!NarrowGap)if(less(target,clock(c.local)))continue;
+#endif
 			if constexpr(!Modular)if(g_cooperative_fifo&&g_cooperative_timed&&id==CPU_I960&&m_cooperative_cpu_ready>c.local){
                 if constexpr(NarrowGap)if(target<c.local)continue;
+#ifdef MODEL2_ORIGINAL
                 else if(less(target,clock(c.local)))continue;
+#endif
                 const uint64_t available=div_atime(target-c.local,c.period);
                 if(!available)continue;
                 const uint64_t needed=div_atime(m_cooperative_cpu_ready-c.local+c.period-1,c.period);
@@ -1901,6 +1996,7 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
                 if(c.local<target)target=std::max(c.local,m_base);
                 continue;
             }
+#ifdef MODEL2_ORIGINAL
 			uint64_t delta_lo;
             if constexpr(Modular){
                 const uint64_t local=uint64_t(c.local);
@@ -1913,6 +2009,18 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
                 if(!vf2::scheduler_gap_low(target,c.local,uint64_t(c.period),delta_lo))continue;
             }
 			const uint64_t dividend=delta_lo>>c.divshift;
+#else
+			clock_type delta;
+            if constexpr(Modular){
+                const uint64_t local=uint64_t(c.local);
+                if(less(target,local))continue;
+                delta=target-local;
+                if(delta<uint64_t(c.period))continue;
+            }else if constexpr(NarrowGap){
+                if(!vf2::scheduler_gap(target,c.local,uint64_t(c.period),delta))continue;
+            }else{delta=target-c.local;if(delta<c.period)continue;}
+			const uint64_t dividend=uint64_t(delta)>>c.divshift;
+#endif
 			const int cycles=int(u32(FrameDivision?c.divide_cycles.divide_frame(dividend):
                 g_reference_division?dividend/c.divisor:c.divide_cycles(dividend)));
 			SCHED_COUNT(++m_scheduler_diagnostics.dispatches[id];m_scheduler_diagnostics.budget[id]+=uint64_t(cycles);m_scheduler_diagnostics.lengths[id].push_back(uint32_t(cycles)));
@@ -1971,6 +2079,7 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
 					} else
 						ran = id == CPU_I960 ? m_cpu.run(cycles) : m_tgp->run(cycles);
 					// Complete partial command batches before timers can parse a frame.
+#ifdef MODEL2_ORIGINAL
 					if constexpr(!Modular)if(id==CPU_I960&&!m_fifo_in.values.empty()){
                         if(g_tgp_lazy_service&&quantum_cap&&target==quantum_deadline&&
                            ran==cycles)
@@ -1978,6 +2087,9 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
                         else if(!g_tgp_lazy_service&&g_cooperative_fifo&&g_cooperative_batch>1)
                             service_cooperative_tgp(tgp_service_reason::quantum);
                     }
+#else
+					if constexpr(!Modular)if(g_cooperative_fifo&&g_cooperative_batch>1&&id==CPU_I960&&!m_fifo_in.values.empty())service_cooperative_tgp(tgp_service_reason::quantum);
+#endif
 					m_executing = -1;
 					if (id == CPU_TGP) m_tgp_instructions += uint64_t(ran);
 				}
@@ -4937,17 +5049,47 @@ void model2a::sound_reset()
 		if (delay == scsp_device::NEVER) timer_disable(T_SCSP0 + t);
 		else timer_adjust(T_SCSP0 + t, delay, 0, period);
 	};
-	h.sample_index = [this] {   // sound_stream::get_current_sample_index
-		// floor(t * 44100 / 10^18), as the whole seconds and the rest: 10^18 is 2^18 5^18, and
-		// dividing by 2^18 (a shift) and then by 5^18 gives the same quotient, in 64 bits
-		const atime t = time();
-		constexpr uint64_t FIVE18 = 3814697265625ull;
-		if (t >> 82) return uint64_t(t / AS_PER_SEC) * SOUND_RATE + uint64_t((t % AS_PER_SEC) * SOUND_RATE / AS_PER_SEC);
-		const uint64_t secs = uint64_t(t >> 18) / FIVE18;
-		const atime rest = t - atime(secs) * AS_PER_SEC;
-		return secs * SOUND_RATE + uint64_t(rest * SOUND_RATE >> 18) / FIVE18;
-	};
-	h.time_is_zero = [this] { return time() == 0; };
+	const bool cycle_index = m_sound_only && std::getenv("VF2_SOUND_CYCLE_SAMPLE_INDEX");
+    const bool prove_cycle_index = std::getenv("VF2_PROVE_SOUND_CYCLE_SAMPLE_INDEX") != nullptr;
+    if(cycle_index)std::fprintf(stderr,"SCSP: cycle-derived sample index%s\n",
+                               prove_cycle_index?" with reference comparison":"");
+    const auto index_at_time = [](atime t) {
+        constexpr uint64_t FIVE18 = 3814697265625ull;
+        if (t >> 82)
+            return uint64_t(t / AS_PER_SEC) * SOUND_RATE + uint64_t((t % AS_PER_SEC) * SOUND_RATE / AS_PER_SEC);
+        const uint64_t secs = uint64_t(t >> 18) / FIVE18;
+        const atime rest = t - atime(secs) * AS_PER_SEC;
+        return secs * SOUND_RATE + uint64_t(rest * SOUND_RATE >> 18) / FIVE18;
+    };
+    h.sample_index = [this,cycle_index,prove_cycle_index,index_at_time] {
+        static_assert(SOUND_CPU_CLOCK == 256*SOUND_RATE);
+        constexpr uint64_t remainder = uint64_t(AS_PER_SEC % SOUND_CPU_CLOCK);
+        static_assert(remainder != 0);
+        constexpr uint64_t exact_cycles = uint64_t((AS_PER_SEC-1) / remainder);
+        if(cycle_index&&!m_in_callback&&m_executing==CPU_68K){
+            const auto cycles = snd_cycles();
+            if(cycles <= exact_cycles){
+                // At every positive cycle the floored period is early.
+                // It is less than one CPU cycle early within this bound.
+                const uint64_t index = cycles ? (cycles-1)/256 : 0;
+                if(prove_cycle_index&&index!=index_at_time(time())){
+                    std::fprintf(stderr,"SCSP sample index mismatch at CPU cycle %llu\n",
+                                 (unsigned long long)cycles);
+                    std::abort();
+                }
+                return index;
+            }
+        }
+        return index_at_time(time());
+    };
+    h.time_is_zero = [this,cycle_index,prove_cycle_index] {
+        if(cycle_index&&!m_in_callback&&m_executing==CPU_68K){
+            const bool zero = snd_cycles()==0;
+            if(prove_cycle_index&&zero!=(time()==0))std::abort();
+            return zero;
+        }
+        return time()==0;
+    };
 	m_scsp = std::make_unique<scsp_device>(45158400 / 2, m_soundram.data(), u32(m_soundram.size() * 2), h);
 	for (int g = 0; g < 2; g++) m_scsp->set_group_gain(g, m_volume[g]);
 	m_audio_out.clear();

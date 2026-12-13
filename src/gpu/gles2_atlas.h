@@ -595,7 +595,13 @@ public:
         unsigned index=0;
         // A 520 page holds four bordered 256 tiles. Smaller coordinates retain
         // substantially more interpolation precision than a 2048 atlas.
-        unsigned side=520;while(side<atlas_w+2||side<atlas_h+2)side=side*2-8;
+#ifdef MODEL2_ORIGINAL
+        unsigned side=520;
+#else
+        static const bool large_pages=std::getenv("VF2_ATLAS_LARGE_PAGES")!=nullptr;
+        unsigned side=large_pages?1032:520;
+#endif
+        while(side<atlas_w+2||side<atlas_h+2)side=side*2-8;
         for(;index<pages.size();index++){
             auto &p=pages[index];if(p.side!=side||p.repeat||p.span!=(span&&separate_span_pages()))continue;
             for(auto &s:p.shelves)if(s.height==atlas_h+2&&s.x+atlas_w+2<=side){row=&s;break;}

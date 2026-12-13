@@ -19,7 +19,11 @@ extern unsigned vf2_tgp_native(mb86233_device &) __attribute__((weak));
 
 static const bool g_tgp_command_samples=std::getenv("VF2_TGP_COMMAND_SAMPLES")!=nullptr;
 // Engagement proof for the S6 screen: counters stay cold unless requested.
+#ifdef MODEL2_ORIGINAL
 static const bool g_tgp_engage=std::getenv("VF2_TGP_ENGAGE")!=nullptr;
+#else
+static constexpr bool g_tgp_engage=false;
+#endif
 
 static void mb_log(const char *fmt, ...)
 {

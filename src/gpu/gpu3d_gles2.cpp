@@ -252,6 +252,44 @@ struct material_hash {
 class gles2 final:public gpu3d {
     GLuint program=0,fbo=0,depth_buffer=0,vbo=0,tile_vbo=0,palette_atlas=0,palette_spare=0,sheets[4]={};
     PFNGLDISCARDFRAMEBUFFEREXTPROC discard_framebuffer=nullptr;
+#ifndef MODEL2_ORIGINAL
+    PFNGLFRAMEBUFFERTEXTURE2DMULTISAMPLEEXTPROC attach_msaa = nullptr;
+    PFNGLRENDERBUFFERSTORAGEMULTISAMPLEEXTPROC depth_msaa = nullptr;
+    const bool edge_aa = std::getenv("VF2_GLES_EDGE_AA") != nullptr;
+    bool edge_target_verified = false;
+    static constexpr GLsizei edge_samples = 4;
+
+    void attach_color(int target) {
+        if (edge_aa)
+            attach_msaa(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, targets[target], 0,
+                        edge_samples);
+        else
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, targets[target], 0);
+    }
+
+    bool verify_edge_target() {
+        if (!edge_aa || edge_target_verified)
+            return true;
+        GLint samples = 0;
+        const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+        glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+            GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_SAMPLES_EXT, &samples);
+        if (status != GL_FRAMEBUFFER_COMPLETE || samples != edge_samples) {
+            std::fprintf(stderr, "VF2 edge AA framebuffer unavailable (status %x, %d samples)\n",
+                         status, samples);
+            return false;
+        }
+        edge_target_verified = true;
+        std::fprintf(stderr, "VF2 GLES edge AA: %dx MSAA, %dx%d\n", samples, width, height);
+        return true;
+    }
+#else
+    static constexpr bool edge_aa=false;
+    bool verify_edge_target() const { return true; }
+    void attach_color(int target) {
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,targets[target],0);
+    }
+#endif
     bool direct_tiles=false;
     bool use_batches=false,indexed_batches=false,frame_indexed=false,index_overflow=false,stack_packets=false;
     GLuint tile_ibo=0;
@@ -928,11 +966,17 @@ class gles2 final:public gpu3d {
         prepared_draws.resize(chunks);
         static const bool test_viewport_bounds=std::getenv("VF2_FAST_VIEWPORT_BOUNDS")!=nullptr;
         static const bool collapse_uniform=std::getenv("VF2_CONSTANT_MIP_MERGE")!=nullptr;
+#ifndef MODEL2_ORIGINAL
+        static const bool share_envelope=std::getenv("DAYTONA_REUSE_FAN_ENVELOPE")&&
+            !std::getenv("VF2_CLIP_FLOAT_ALL");
+#else
+        static constexpr bool share_envelope=false;
+#endif
         const bool atlas_uniform=batch_atlas.records_uniform_axes();
         static const bool direct_chain_fan=std::getenv("VF2_DIRECT_CHAIN_FAN")!=nullptr;
         static const bool compact_chain=std::getenv("DAYTONA_R103_CHAIN_PACKET")!=nullptr;
         // Pixel-center rejection assumes the single-sample targets from make_targets.
-        const bool screen_cull=cull_sampleless&&raster_subpixel_bits>=4&&f.scale==1&&width==496&&height==384;
+        const bool screen_cull=!edge_aa&&cull_sampleless&&raster_subpixel_bits>=4&&f.scale==1&&width==496&&height==384;
         r106_clip::dispatch_scope clip_gate(f.resident_tick);
         parallel_tasks(chunks+palette_task,[&](int task){
             struct clip_scope {
@@ -1024,9 +1068,10 @@ class gles2 final:public gpu3d {
                     continue;
                 }
                 const bool resident_basic=p.resident_uncut&&p.renderer==2&&!p.checker&&!p.utex;
+                int uncut_band=-2;
                 vf2_tiles::retained_fan fan;
                 if(vf2_tiles::retain_fan(fan,p,max,left,top,right,bottom,indexed_texture_cells,
-                                         retained_cell_bounds,fused_uv_bounds)){
+                                         retained_cell_bounds,fused_uv_bounds,share_envelope?&uncut_band:nullptr)){
                     auto &draw=r.draws.emplace_back(at,count,material,p,fan.band,max);
                     draw.work.n=fan.n;
                     draw.work.ni=fan.index_count();
@@ -1041,25 +1086,29 @@ class gles2 final:public gpu3d {
                     }
                     r.fans.push_back(fan);
                     ++r.retained;
-                }else vf2_tiles::visit_indexed_bands(p,max,limited_mip_scan,[&](int band,double lower,double upper){
-                    vf2_tiles::packet_writer packet(r.storage);
-                    unsigned uniform_axes=0;
-                    if((collapse_uniform||atlas_uniform)&&band>=0&&p.renderer==2){
-                        const auto uniform=[&](int level){
-                            return atlas_uniform?batch_atlas.current_uniform_axes(rams,p,level):uniform_mip_axes(p,level);
-                        };
-                        uniform_axes=uniform(band);
-                        if(uniform_axes&&band!=max)uniform_axes&=uniform(band+1);
-                    }
-                    vf2_tiles::clip_indexed_band<true>(packet,p,band,max,left,top,right,bottom,lower,upper,
-                        origin_packet_fan,indexed_texture_cells,compact_cell_vertices,test_viewport_bounds,uniform_axes);
-                    if(packet.indices.size()){
-                        const bool strict=resident_basic&&std::all_of(p.points,p.points+p.n,[&](const auto &v){
-                            return left<=v.x&&v.x<=right&&top<=v.y&&v.y<=bottom&&v.q>0&&lower<v.q&&v.q<upper;
-                        });
-                        append(packet,material,band,max,strict?2:0);
-                    }
-                });
+                }else {
+                    const auto emit=[&](int band,double lower,double upper,bool outer_kept=false){
+                        vf2_tiles::packet_writer packet(r.storage);
+                        unsigned uniform_axes=0;
+                        if((collapse_uniform||atlas_uniform)&&band>=0&&p.renderer==2){
+                            const auto uniform=[&](int level){
+                                return atlas_uniform?batch_atlas.current_uniform_axes(rams,p,level):uniform_mip_axes(p,level);
+                            };
+                            uniform_axes=uniform(band);
+                            if(uniform_axes&&band!=max)uniform_axes&=uniform(band+1);
+                        }
+                        vf2_tiles::clip_indexed_band<true>(packet,p,band,max,left,top,right,bottom,lower,upper,
+                            origin_packet_fan,indexed_texture_cells,compact_cell_vertices,test_viewport_bounds,uniform_axes,outer_kept);
+                        if(packet.indices.size()){
+                            const bool strict=resident_basic&&std::all_of(p.points,p.points+p.n,[&](const auto &v){
+                                return left<=v.x&&v.x<=right&&top<=v.y&&v.y<=bottom&&v.q>0&&lower<v.q&&v.q<upper;
+                            });
+                            append(packet,material,band,max,strict?2:0);
+                        }
+                    };
+                    if(uncut_band>=-1)emit(uncut_band,0,INFINITY,true);
+                    else vf2_tiles::visit_indexed_bands(p,max,limited_mip_scan,emit);
+                }
             }
         });
         clip_gate.finish();
@@ -1949,8 +1998,12 @@ class gles2 final:public gpu3d {
     bool paint_batch(const gpu3d_frame &f,int target,bool owners){
         auto phase=trace_slow_submits?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
         GLint prior;glGetIntegerv(GL_FRAMEBUFFER_BINDING,&prior);
-        glBindFramebuffer(GL_FRAMEBUFFER,fbo);glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,targets[target],0);
+        glBindFramebuffer(GL_FRAMEBUFFER,fbo);attach_color(target);
         glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,depth_buffer);
+        if (!verify_edge_target()) {
+            glBindFramebuffer(GL_FRAMEBUFFER,prior);
+            return false;
+        }
         if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE){glBindFramebuffer(GL_FRAMEBUFFER,prior);return false;}
         if(!owners&&f.underlay){
             // Clear depth before any colour drawing. A mid-frame depth clear
@@ -2238,8 +2291,12 @@ class gles2 final:public gpu3d {
             glBufferData(GL_ARRAY_BUFFER,frame_vertices.size()*sizeof(vf2_tiles::vertex),frame_vertices.data(),GL_STREAM_DRAW);
         }
         GLint prior;glGetIntegerv(GL_FRAMEBUFFER_BINDING,&prior);
-        glBindFramebuffer(GL_FRAMEBUFFER,fbo);glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,targets[target],0);
+        glBindFramebuffer(GL_FRAMEBUFFER,fbo);attach_color(target);
         glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,depth_buffer);
+        if (!verify_edge_target()) {
+            glBindFramebuffer(GL_FRAMEBUFFER,prior);
+            return false;
+        }
         if(glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE){glBindFramebuffer(GL_FRAMEBUFFER,prior);return false;}
         if(!owners&&f.underlay){
             // Clear depth before any colour drawing. A mid-frame depth clear
@@ -2379,6 +2436,25 @@ public:
     }
     bool init() {
         if(!glGetString(GL_VERSION))return false;
+#ifndef MODEL2_ORIGINAL
+        if (edge_aa) {
+            const auto *extensions = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
+            if (!extensions || !std::strstr(extensions, "GL_EXT_multisampled_render_to_texture")) {
+                std::fputs("VF2 GLES edge AA requires multisampled render to texture\n", stderr);
+                return false;
+            }
+            attach_msaa = reinterpret_cast<PFNGLFRAMEBUFFERTEXTURE2DMULTISAMPLEEXTPROC>(
+                eglGetProcAddress("glFramebufferTexture2DMultisampleEXT"));
+            depth_msaa = reinterpret_cast<PFNGLRENDERBUFFERSTORAGEMULTISAMPLEEXTPROC>(
+                eglGetProcAddress("glRenderbufferStorageMultisampleEXT"));
+            GLint max_samples = 0;
+            glGetIntegerv(GL_MAX_SAMPLES_EXT, &max_samples);
+            if (!attach_msaa || !depth_msaa || max_samples < edge_samples) {
+                std::fputs("VF2 GLES edge AA cannot allocate four hardware samples\n", stderr);
+                return false;
+            }
+        }
+#endif
         if(!std::getenv("VF2_KEEP_DEPTH")&&std::strstr(reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS)),"GL_EXT_discard_framebuffer"))
             discard_framebuffer=reinterpret_cast<PFNGLDISCARDFRAMEBUFFEREXTPROC>(eglGetProcAddress("glDiscardFramebufferEXT"));
         GLint units=0;glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS,&units);if(units<5)return false;
@@ -2475,7 +2551,16 @@ public:
         if(cull_sampleless)glGetIntegerv(GL_SUBPIXEL_BITS,&raster_subpixel_bits);
         if(w==width&&h==height&&int(targets.size())==count)return true;
         glDeleteTextures(targets.size(),targets.data());targets.assign(count,0);glGenTextures(count,targets.data());width=w;height=h;
+#ifndef MODEL2_ORIGINAL
+        glBindRenderbuffer(GL_RENDERBUFFER,depth_buffer);
+        edge_target_verified = false;
+        if (edge_aa)
+            depth_msaa(GL_RENDERBUFFER, edge_samples, GL_DEPTH_COMPONENT16, w, h);
+        else
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+#else
         glBindRenderbuffer(GL_RENDERBUFFER,depth_buffer);glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH_COMPONENT16,w,h);
+#endif
         for(GLuint t:targets){glBindTexture(GL_TEXTURE_2D,t);texture_parameters();glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);}
         return glGetError()==GL_NO_ERROR;
     }
@@ -2530,7 +2615,7 @@ public:
                 if(!staged_plan&&retry_atlas&&batch_atlas.claim_failures!=claim_failures){
                     // Clear deferred placements and retire GL names after the fence.
                     batch_atlas.clear();
-                    if(cull_sampleless&&shared_packets_active&&
+                    if(!edge_aa&&cull_sampleless&&shared_packets_active&&
                        std::any_of(prepared_draws.begin(),prepared_draws.end(),
                                    [](const auto &range){return range.sampleless!=0;})){
                         // Culling required the omitted materials to be resident.
@@ -2629,7 +2714,7 @@ public:
     bool read_target(int target,uint32_t *out,size_t stride)override {
         if(target<0||size_t(target)>=targets.size())return false;
         GLint prior;glGetIntegerv(GL_FRAMEBUFFER_BINDING,&prior);glBindFramebuffer(GL_FRAMEBUFFER,fbo);
-        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,targets[target],0);
+        attach_color(target);
         std::vector<uint8_t> bytes(size_t(width)*height*4);glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,bytes.data());
         for(int y=0;y<height;y++)for(int x=0;x<width;x++) {
             auto p=&bytes[(size_t(height-1-y)*width+x)*4];out[size_t(y)*stride+x]=(uint32_t(p[3])<<24)|(uint32_t(p[0])<<16)|(uint32_t(p[1])<<8)|p[2];

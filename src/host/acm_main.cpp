@@ -206,6 +206,7 @@ public:
         if(active(KEY_ESC)||active(KEY_POWER))stopping=1;
     }
 };
+#ifdef MODEL2_ORIGINAL
 class audio {
     snd_pcm_t *pcm=nullptr;
     unsigned playback_rate=0;
@@ -803,6 +804,9 @@ private:
     std::vector<uint64_t> pc_hits;
     std::thread worker;
 };
+#else
+#include "acm_vf2_audio.h"
+#endif
 }
 int main(int argc,char **argv){
     arm_cpu_samples cpu_samples;
@@ -997,7 +1001,8 @@ int main(int argc,char **argv){
         last_pc=pc;
     };
 #else
-    model2a machine(std::move(roms));
+    const char *rom_dedup=std::getenv("VF2_ROM_DEDUP");
+    model2a machine(std::move(roms),true,!rom_dedup||std::strcmp(rom_dedup,"0")!=0);
 #endif
     if(!detached_audio.empty()){
         // The sound board is the only reader of these two regions (snd_bus and
@@ -1598,7 +1603,9 @@ int main(int argc,char **argv){
                 std::fprintf(stderr,"Invalid native mesh handoff\n");
                 return 1;
             }
+#ifdef MODEL2_ORIGINAL
             detached_sound::render_scope sound_scope(queued_gpu?detached.get():nullptr);
+#endif
             static const bool fuse_projection=std::getenv("DAYTONA_R96_FUSED")!=nullptr;
             bool fused=false;
             bool packed_projection=false;
@@ -1655,7 +1662,9 @@ int main(int argc,char **argv){
                     }
                 }
                 if(!fused&&!packed_projection&&!gpu->prepare_frame_cpu(polygons.data(),polygons.size(),frame,snapshot.rams()))return 1;
-                sound_scope.finish();
+    #ifdef MODEL2_ORIGINAL
+            sound_scope.finish();
+#endif
                 packet_prepare_ms+=milliseconds(packet_start);timing.mark(render_timing::packets);
                 if(timing.enabled)timing.fence(2,gpu_queue.pending_status());
                 if(!gpu_queue.drain(gpu_slot,1,f)){std::fprintf(stderr,"Queued renderer drain failed\n");return 1;}

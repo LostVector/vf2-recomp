@@ -54,7 +54,11 @@ public:
 	static constexpr uint64_t VBLANK_CYCLES = CYCLES_PER_LINE * (LINES - VBLANK_LINE);
 	static constexpr int WIDTH = 496, HEIGHT = 384;
 
-	explicit model2a(romset::result &&roms, bool recompile = true);   // (recompile false: a sound board alone, set_sound_only, never runs the i960)
+	explicit model2a(romset::result &&roms, bool recompile = true
+#ifndef MODEL2_ORIGINAL
+        , bool compact_rom = false
+#endif
+    );   // (recompile false: a sound board alone, set_sound_only, never runs the i960)
 	~model2a() override;
 
 	void reset();
@@ -639,7 +643,14 @@ private:
 	void setup_pages();
 
 	romset::result m_roms;
+#ifdef MODEL2_ORIGINAL
 	const std::vector<u8> &m_rom, &m_data;
+#else
+	const std::vector<u8> &m_rom;
+	struct compact_roms;
+	std::unique_ptr<compact_roms> m_compact_roms;
+	std::span<u8> m_data, m_texture_rom;
+#endif
 	// MAIN_DATA mirror geometry (from romset::result). Reads of a byte in
 	// [m_mirror_base, m_mirror_end) fold to the source block so the mirror
 	// physical pages can be discarded; 0 size means no mirrors (VF2).

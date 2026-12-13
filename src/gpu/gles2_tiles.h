@@ -590,7 +590,7 @@ inline void append_cell_triangles(Packet &out,const Polygon &polygon,MakeVertex 
 // Compare against the same rounded float denominators as the double ratios.
 template<class Packet,class Polygon>
 inline bool origin_indexed_fan(Packet &out,const Polygon &p,int band,
-                              float x0,float y0,float x1,float y1,double lower,double upper,bool compact=false){
+                              float x0,float y0,float x1,float y1,double lower,double upper,bool compact=false,bool outer_kept=false){
     if(band<0&&p.utex)return false;
     struct original_points {
         const Polygon &poly;
@@ -599,7 +599,7 @@ inline bool origin_indexed_fan(Packet &out,const Polygon &p,int band,
     } polygon{p};
     for(size_t i=0;i<polygon.size();++i){
         const auto &[x,y,q,u,v]=polygon[i];
-        if(!(x>=x0&&x<=x1&&y>=y0&&y<=y1&&q>0&&q>=lower&&q<=upper))return false;
+        if(!outer_kept&&!(x>=x0&&x<=x1&&y>=y0&&y<=y1&&q>0&&q>=lower&&q<=upper))return false;
         const float w=q*p.texw,h=q*p.texh;
         if(!(w<INFINITY&&h<INFINITY&&u>=0&&u<w&&v>=0&&v<h))return false;
     }
@@ -675,7 +675,7 @@ struct retained_fan {
 template<class Polygon>
 inline bool retain_fan(retained_fan &out,const Polygon &p,int max_level,
                        float x0,float y0,float x1,float y1,bool use_cell_index,bool use_cell_bounds=false,
-                       bool fused_uv_bounds=false){
+                       bool fused_uv_bounds=false,int *uncut_band=nullptr){
     if(p.n<3||p.n>8||!p.texw||!p.texh)return false;
     float minq=INFINITY,maxq=0;
     for(unsigned i=0;i<p.n;++i){
@@ -695,6 +695,7 @@ inline bool retain_fan(retained_fan &out,const Polygon &p,int max_level,
         upper=lower;
     }
     if(band>max_level)return false;
+    if(uncut_band)*uncut_band=band;
     const bool micro=band<0&&p.utex;
     double steps[2]={1,1};
     if(micro){
@@ -786,7 +787,7 @@ inline void clip_packet_into(Packet &out,
                              const Polygon &p,int band,int max_level,float x0,float y0,
                              float x1,float y1,bool force_cells,double lower,double upper,
                              bool use_cell_index=false,bool compact_cells=false,
-                             bool test_viewport_bounds=false,unsigned uniform_axes=0,bool mip_chain=false){
+                             bool test_viewport_bounds=false,unsigned uniform_axes=0,bool mip_chain=false,bool outer_kept=false){
     std::conditional_t<Stack,stack_polygon,vector_polygon> polygon;polygon.reserve(p.n);
     const bool stats=clip_stats_on();
     const auto stats_now=[&]{return stats?std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count():0.0;};
@@ -828,8 +829,8 @@ inline void clip_packet_into(Packet &out,
     bool skipped=false;
     static const bool float_clipping=std::getenv("VF2_CLIP_FLOAT_ALL")!=nullptr;
     const auto in_viewport=[&](const point &v){return v.x>=x0&&v.x<=x1&&v.y>=y0&&v.y<=y1;};
-    bool inside=false,lower_is_noop=false,upper_is_noop=false;
-    if(fused_outer_bounds&&!float_clipping&&std::isfinite(lower)){
+    bool inside=outer_kept,lower_is_noop=outer_kept,upper_is_noop=outer_kept;
+    if(!outer_kept&&fused_outer_bounds&&!float_clipping&&std::isfinite(lower)){
         inside=true;
         lower_is_noop=true;
         upper_is_noop=true;
@@ -842,7 +843,7 @@ inline void clip_packet_into(Packet &out,
         // Later planes must then evaluate the updated polygon.
         lower_is_noop&=inside;
         upper_is_noop&=lower_is_noop;
-    }else if(test_viewport_bounds){
+    }else if(!outer_kept&&test_viewport_bounds){
         inside=std::all_of(polygon.begin(),polygon.end(),in_viewport);
     }
     if(!inside){
@@ -859,7 +860,7 @@ inline void clip_packet_into(Packet &out,
         }
     }else skipped=true;
     timer.skipped=skipped;
-    if(float_clipping){
+    if(!outer_kept&&float_clipping){
         polygon.clip_by_float([&](const point &v){return v.q-float(lower);});
         if(std::isfinite(upper))polygon.clip_by_float([&](const point &v){return float(upper)-v.q;});
     }else{
@@ -1161,10 +1162,10 @@ template<bool Stack,class Packet,class Polygon>
 inline void clip_indexed_band(Packet &out,const Polygon &p,int band,int max_level,
                               float x0,float y0,float x1,float y1,double lower,double upper,
                               bool origin_fan,bool use_cell_index,bool compact_cells,
-                              bool test_viewport_bounds=false,unsigned uniform_axes=0){
-    if(!origin_fan||!origin_indexed_fan(out,p,band,x0,y0,x1,y1,lower,upper,compact_cells))
+                              bool test_viewport_bounds=false,unsigned uniform_axes=0,bool outer_kept=false){
+    if(!origin_fan||!origin_indexed_fan(out,p,band,x0,y0,x1,y1,lower,upper,compact_cells,outer_kept))
         clip_packet_into<true,Stack>(out,p,band,max_level,x0,y0,x1,y1,true,lower,upper,
-                                    use_cell_index,compact_cells,test_viewport_bounds,uniform_axes);
+                                    use_cell_index,compact_cells,test_viewport_bounds,uniform_axes,false,outer_kept);
 }
 
 template<bool Stack,class Polygon>

@@ -5,11 +5,17 @@
 
 #include "emu.h"
 #include "m68000.h"
+#include <cstdlib>
+#include <cstdio>
+#ifdef VF2_R77_ORACLE
+#include <tuple>
+#endif
 
 m68000_device::m68000_device(m68000_bus &bus, u32 clock)
 	: cpu_device(machine_config{}, nullptr, "m68000", nullptr, clock)
 {
 	m_program.bus = m_opcodes.bus = m_cpu_space.bus = &bus;
+	m_program.pages = m_opcodes.pages = bus.memory_pages();
 	m_program.kind = m68000_bus::PROGRAM;
 	m_opcodes.kind = m68000_bus::OPCODES;
 	m_cpu_space.kind = m68000_bus::CPU_SPACE;
@@ -36,9 +42,174 @@ void m68000_device::do_post_run()
 	m_post_run = 0;
 }
 
+namespace {
+constexpr u32 first_scan = 0x1540, second_scan = 0x15c0;
+constexpr unsigned scan_slots = 28, slot_bytes = 10;
+constexpr int scan_taken_cycles = 52, scan_expiry_cycles = 56;
+#if defined(VF2_R77_ORACLE) || defined(VF2_R77_STATS)
+struct scan_counters {
+    uint64_t stretches=0, slots=0, instructions=0, cycles=0, primary=0, secondary=0;
+    uint64_t stop_active=0, stop_slice=0, stop_ym=0, expired=0;
+    ~scan_counters()
+    {
+        if (stretches) std::fprintf(stderr,
+            "R77 stretches %llu slots %llu instructions %llu cycles %llu scan1 %llu scan2 %llu active %llu slice %llu ym %llu expiry %llu\n",
+            (unsigned long long)stretches,(unsigned long long)slots,(unsigned long long)instructions,
+            (unsigned long long)cycles,(unsigned long long)primary,(unsigned long long)secondary,
+            (unsigned long long)stop_active,(unsigned long long)stop_slice,(unsigned long long)stop_ym,
+            (unsigned long long)expired);
+    }
+};
+thread_local scan_counters scan_stats;
+#endif
+}
+
+bool m68000_device::quiet_channel_scan()
+{
+    if (m_inst_substate || m_count_before_instruction_step || m_post_run ||
+        m_next_state || m_int_next_state || m_nmi_pending || m_int_level > ((m_sr >> 8) & 7) ||
+        (m_sr & SR_T) || access_to_be_redone_noclear() || !m_program.pages || !m_opcodes.pages ||
+        m_icount <= scan_taken_cycles || m_ir != 0x082c || m_ird != 0x082c ||
+        m_inst_state != m_decode_table[0x082c] || m_irc || m_dbin || m_au != m_pc + 2) return false;
+
+    const u32 entry = m_pc - 2;
+    const bool second = entry == second_scan;
+    const u32 base = second ? 0xf01618 : 0xf01500;
+    const unsigned remaining = u16(m_da[4]);
+    if (remaining >= scan_slots || m_da[12] != base + (scan_slots - 1 - remaining) * slot_bytes)
+        return false;
+
+    constexpr auto page_shift = m68000_bus::page_shift;
+    constexpr auto page_offset = m68000_bus::page_offset;
+    const u16 *rom = m_opcodes.pages->read[entry >> page_shift];
+    const unsigned ram_page = base >> page_shift;
+    const u16 *ram = m_program.pages->read[ram_page];
+    if (!rom || !ram || m_program.pages->write[ram_page] != ram ||
+        m_opcodes.pages->write[entry >> page_shift]) return false;
+    const auto opcode = [&](u32 address) { return rom[(address & page_offset) >> 1]; };
+    if (rom != m_quiet_scan_rom) {
+        m_quiet_scan_rom = rom;
+        m_quiet_scan_qualified = true;
+        for (const auto start : {first_scan, second_scan}) {
+            const u16 prefix[] = {0x082c,0,0,0x6700,0x0064};
+            const u16 tail[] = {0xd9fc,0,slot_bytes,0x51cc,0xff8c,0x4e75};
+            for (unsigned i=0; i<std::size(prefix); ++i)
+                m_quiet_scan_qualified &= opcode(start+2*i)==prefix[i];
+            for (unsigned i=0; i<std::size(tail); ++i)
+                m_quiet_scan_qualified &= opcode(start+0x6c+2*i)==tail[i];
+        }
+    }
+    if (!m_quiet_scan_qualified) return false;
+
+    const unsigned budget = m_program.bus->quiet_scan_budget(total_cycles(), unsigned(m_icount));
+    unsigned slots = 0, used = 0;
+    const u32 offset = m_da[12] & page_offset;
+    for (; slots <= remaining; ++slots) {
+        const unsigned debit = slots == remaining ? scan_expiry_cycles : scan_taken_cycles;
+        if (used + debit >= budget) {
+#if defined(VF2_R77_ORACLE) || defined(VF2_R77_STATS)
+            if (budget < unsigned(m_icount)) ++scan_stats.stop_ym;
+            else ++scan_stats.stop_slice;
+#endif
+            break;
+        }
+        // Both table bases and their stride are even. Only the upper byte
+        // of each direct RAM word participates in the original BTST.
+        if (ram[(offset + slots * slot_bytes) >> 1] & 0x0100) {
+#if defined(VF2_R77_ORACLE) || defined(VF2_R77_STATS)
+            ++scan_stats.stop_active;
+#endif
+            break;
+        }
+        used += debit;
+    }
+    if (!slots) return false;
+
+#ifdef VF2_R77_ORACLE
+    auto state = std::tie(m_da[4],m_da[12],m_ipc,m_pc,m_au,m_at,m_aob,m_dt,m_icount,m_t,
+        m_isr,m_sr,m_dbin,m_edb,m_irc,m_ir,m_ird,m_ftu,m_aluo,m_alub,m_irdi,m_base_ssw,m_dcr,
+        m_inst_state,m_inst_substate,m_next_state);
+    const auto snapshot = [&] {
+        return std::apply([](const auto &...values) { return std::make_tuple(values...); },state);
+    };
+    const auto untouched = [&] {
+        std::array<u32,17> registers;
+        std::copy_n(m_da,registers.size(),registers.begin());
+        registers[4] = registers[12] = 0;
+        return std::make_tuple(registers,m_int_vector,m_sp,m_bcount,m_count_before_instruction_step,
+            m_movems,m_new_sr,m_dbout,m_alue,m_movemr,m_ssw,m_virq_state,m_nmi_pending,m_int_level,
+            m_int_next_state,m_nmi_uses_generic,m_disable_interrupt_callback,m_last_vpa_time,
+            m_post_run,m_post_run_cycles,access_to_be_redone_noclear());
+    };
+    const auto untouched_before = untouched();
+    const auto before = snapshot();
+    std::array<u16,m68000_bus::page_bytes/2> ram_before;
+    std::copy_n(ram,ram_before.size(),ram_before.begin());
+#endif
+
+    const bool expired = slots == remaining + 1;
+    const u32 next = expired ? entry + 0x76 : entry;
+    m_da[12] += slots * slot_bytes;
+    m_alub = remaining - (slots - 1);
+    alu_add(m_alub,0xffff);
+    set_16l(m_da[4],m_aluo);
+    m_sr |= SR_Z;
+    m_t = expired ? SR_Z : 0;
+    m_dt = slot_bytes;
+    m_dcr = 0;
+    m_irdi = 0x51cc;
+    m_ipc = entry + 0x72;
+    m_at = entry;
+    m_aob = m_pc = next + 2;
+    m_au = next + 4;
+    m_ir = m_ird = opcode(next);
+    m_edb = m_irc = m_dbin = opcode(next+2);
+    m_base_ssw = SSW_PROGRAM | SSW_R;
+    set_ftu_const();
+    m_inst_state = m_decode_table[m_ird];
+    m_icount -= int(used);
+
+#ifdef VF2_R77_ORACLE
+    const auto after = snapshot();
+    if (untouched() != untouched_before || !std::equal(ram_before.begin(),ram_before.end(),ram))
+        std::abort();
+    state = before;
+    for (unsigned n=0; n<slots*4; ++n) {
+        m_ipc = m_pc - 2;
+        m_irdi = m_ird;
+        (this->*(m_handlers_f[m_inst_state]))();
+    }
+    const auto reference = snapshot();
+    if (after != reference || untouched() != untouched_before ||
+        !std::equal(ram_before.begin(),ram_before.end(),ram)) {
+        std::fprintf(stderr, "R77 oracle mismatch at %06x, %u slots, remaining %u, elapsed %u\n",
+            entry,slots,remaining,used);
+        unsigned field=0;
+        std::apply([&](const auto &...values) {
+            std::apply([&](const auto &...expected) {
+                ((values==expected ? void() : (void)std::fprintf(stderr,"field %u fused %08x ref %08x\n",
+                    field,unsigned(values),unsigned(expected)),++field),...);
+            },reference);
+        },after);
+        std::abort();
+    }
+    state = after;
+#endif
+#if defined(VF2_R77_ORACLE) || defined(VF2_R77_STATS)
+    ++scan_stats.stretches;
+    scan_stats.slots += slots;
+    scan_stats.instructions += slots*4;
+    scan_stats.cycles += used;
+    (second ? scan_stats.secondary : scan_stats.primary) += slots;
+    scan_stats.expired += expired;
+#endif
+    return true;
+}
+
 void m68000_device::execute_run()
 {
-	const u16 *const voice_ram = m_daytona_voice_ram;
+    static const bool quiet_scan = std::getenv("DAYTONA_R77_QUIET_SCAN") != nullptr;
+    const bool scan = quiet_scan && !on_instruction;
 	m_icount -= m_count_before_instruction_step;
 	if(m_icount < 0) {
 		m_count_before_instruction_step = -m_icount;
@@ -51,31 +222,8 @@ void m68000_device::execute_run()
 			(this->*(m_handlers_p[m_inst_state]))();
 
 		while(m_icount > 0) {
-            // A whole inactive iteration consists only of ROM prefetches
-            // and a private RAM flag read. Leave its final iteration to the
-            // ordinary microcode to reconstruct all prefetch and ALU state.
-            if(voice_ram && m_icount>104 &&
-               m_ird==0x082c && (m_pc==0x1542||m_pc==0x15c2) &&
-               m_inst_state==m_decode_table[0x082c] && !m_inst_substate &&
-               !m_next_state && !m_int_next_state && !m_post_run &&
-               !(m_sr&SR_T) && !on_instruction && m_dbin==0 && m_au==m_pc+2){
-                const u32 count=u16(m_da[4]);
-                const u32 base=m_pc==0x1542?0xf01500:0xf01618;
-                const u32 address=m_da[12];
-                if(count<=27 && address==base+(27-count)*10){
-                    constexpr int loop_cycles=52;
-                    const unsigned limit=std::min(count,unsigned((m_icount-1)/loop_cycles));
-                    const u16 *flags=voice_ram+((address-0xf00000)>>1);
-                    unsigned inactive=0;
-                    while(inactive<limit&&!(flags[inactive*5]&0x0100))++inactive;
-                    if(inactive>1){
-                        const unsigned skipped=inactive-1;
-                        m_da[12]+=10*skipped;
-                        set_16l(m_da[4],u16(count-skipped));
-                        m_icount-=int(skipped)*loop_cycles;
-                    }
-                }
-            }
+            if (scan && (m_pc == first_scan + 2 || m_pc == second_scan + 2) &&
+                quiet_channel_scan()) continue;
 			if(m_inst_state >= S_first_instruction) {
 				m_ipc = m_pc - 2;
 				m_irdi = m_ird;

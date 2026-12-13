@@ -33,7 +33,12 @@ void main(){
     gl_Position=vec4(clip,aDepth*depth,depth);
     vUV0=aUV0;vUV1=aUV1;
     vDepth=depth;vColour=aColour;
-#ifdef VF2_PROBE_COMPACT_META
+#ifdef VF2_CHAIN28
+    highp float palette=mod(aPalette.x,4096.0);
+    highp float maxMip=floor(aPalette.x/4096.0)-1.0;
+    vInfo1=vec4(aInfo1.x,maxMip,0.0,0.0);
+    vPalette=vec2(floor(palette/1024.0)*256.0/VF2_PALETTE_X_RANGE,(mod(palette,1024.0)+0.5)/1024.0);
+#elif defined(VF2_PROBE_COMPACT_META)
     highp float flags=floor(aPalette.x/4096.0);
     highp float mip=aInfo0.x,palette=mod(aPalette.x,4096.0);
     vInfo0=vec3(mod(flags,2.0),mod(floor(flags/2.0),2.0),floor(flags/4.0));
@@ -43,6 +48,24 @@ void main(){
     vInfo0=aInfo0.xyz;vInfo1=aInfo1;
     vPalette=vec2(aPalette.x/VF2_PALETTE_X_RANGE,(aPalette.y+0.5)/1024.0);
 #endif
+}
+)";
+inline constexpr const char *fragment_shader_repeat_chain=R"(
+#extension GL_EXT_shader_texture_lod : require
+precision VF2_PREC float;
+varying VF2_VARY_PREC vec2 vUV0;
+varying mediump float vDepth;
+varying mediump vec4 vInfo1;
+varying mediump vec2 vPalette;
+uniform VF2_PREC sampler2D uAtlasA,uPalette;
+void main(){
+    float lod=clamp(log2(max(vDepth,0.000001))*2.0-vInfo1.x/128.0,0.0,vInfo1.y);
+    vec4 sampled=texture2DLodEXT(uAtlasA,vUV0,lod);
+#if VF2_BATCH_MODE == 5
+    if(floor(sampled.a*128.0+0.01)<64.0)discard;
+#endif
+    float index=floor(sampled.r*255.0+0.01);
+    gl_FragColor=texture2D(uPalette,vec2((index+0.5)/VF2_PALETTE_X_RANGE+vPalette.x,vPalette.y));
 }
 )";
 inline constexpr const char *fragment_shader=R"(

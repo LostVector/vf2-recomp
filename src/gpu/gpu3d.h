@@ -80,7 +80,7 @@ struct gpu3d_frame
 {
     // Native GLES2 composition hooks, called while the target framebuffer is
     // bound. Underlay preserves its colour beneath 3D; overlay runs afterward.
-    bool (*underlay)(void *, bool clear_depth)=nullptr;
+    bool (*underlay)(void *)=nullptr;
     bool (*overlay)(void *)=nullptr;
     void *layers=nullptr;
     const gpu3d_geometry_frame *mesh_scene=nullptr;
@@ -90,6 +90,7 @@ struct gpu3d_frame
 	int w2d = 0, pad = 0, bdx = 0, bdy = 0;
 	bool filter = false;
 	uint64_t version2d = 0;   // the 2D's (uploaded again when it moves)
+    uint64_t resident_tick=0;
 };
 
 class gpu3d

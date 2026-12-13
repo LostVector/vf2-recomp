@@ -1487,7 +1487,8 @@ void scsp_device::rcv_complete()
 
 void scsp_device::midi_in_byte(u8 data)
 {
-	if (getenv("VF2_SND_LOG")) fprintf(stderr, "SCSP MIDI in %02x\n", data);
+	static const bool log = std::getenv("VF2_SND_LOG") != nullptr;
+	if (log) fprintf(stderr, "SCSP MIDI in %02x\n", data);
 	m_MidiStack[m_MidiW++] = data;
 	m_MidiW &= 31;
 

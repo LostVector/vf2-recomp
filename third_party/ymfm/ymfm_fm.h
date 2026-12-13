@@ -190,6 +190,21 @@ public:
 	// master clocking function
 	void clock(uint32_t env_counter, int32_t lfo_raw_pm);
 
+
+    bool r131_silent() const {
+        return m_env_state==EG_RELEASE && m_env_attenuation==0x3ff &&
+            !m_key_state && !m_keyon_live && !m_ssg_inverted &&
+            !m_regs.op_ssg_eg_enable(m_opoffs) &&
+            (m_cache.phase_step!=opdata_cache::PHASE_STEP_DYNAMIC ||
+             !m_regs.lfo_enable() || !m_regs.ch_lfo_pm_sens(m_choffs));
+    }
+    void r131_advance(uint32_t n) {
+        uint32_t step=m_cache.phase_step;
+        if(step==opdata_cache::PHASE_STEP_DYNAMIC)
+            step=m_regs.compute_phase_step(m_choffs,m_opoffs,m_cache,0);
+        m_phase+=step*n;
+    }
+
 	// return the current phase value
 	uint32_t phase() const { return m_phase >> 10; }
 
@@ -304,6 +319,8 @@ public:
 
 	// simple getters for debugging
 	fm_operator<RegisterType> *debug_operator(uint32_t index) const { return m_op[index]; }
+    bool r131_feedback_clear() const {return !(m_feedback[0]||m_feedback[1]||m_feedback_in);}
+
 
 private:
 	// helper to add values to the outputs based on channel enables
@@ -424,6 +441,56 @@ public:
 public:
 	// timer callback; called by the interface when a timer fires
 	virtual void engine_timer_expired(uint32_t tnum) override;
+
+
+    // This path is instantiated only for the fixed 6-channel OPN2 clock.
+    bool r131_advance_silent(uint32_t n) {
+        static_assert(!RegisterType::DYNAMIC_OPS && RegisterType::EG_CLOCK_DIVIDER==3 &&
+                      !RegisterType::EG_HAS_DEPRESS && !RegisterType::EG_HAS_REVERB);
+        if(m_modified_channels||m_active_channels||!n||(m_env_counter&3)==3)return false;
+        for(const auto &channel:m_channel)if(!channel->r131_feedback_clear())return false;
+        for(const auto &op:m_operator)if(!op->r131_silent())return false;
+
+        m_total_clocks=uint8_t(m_total_clocks+n);
+        // A periodic prepare at count 4096 has no effect on terminal release,
+        // fixed channels or unchanged cached registers. It resets this count.
+        m_prepare_count=(m_prepare_count+n)%4097;
+        const uint32_t advances=(m_env_counter&3)+n;
+        m_env_counter=(m_env_counter&~uint32_t(3))+4*(advances/3)+advances%3;
+        m_regs.r131_advance_lfo(n);
+        for(const auto &op:m_operator)op->r131_advance(n);
+        return true;
+    }
+
+#ifdef DAYTONA_R131_AUDIT
+    void r131_snapshot(ymfm_saved_state &state,bool include_cache) {
+        const auto modified=m_modified_channels;
+        save_restore(state);
+        m_modified_channels=modified;
+        state.save_restore(m_active_channels);
+        state.save_restore(m_modified_channels);
+        state.save_restore(m_prepare_count);
+        if(!include_cache)return;
+        for(auto &op:m_operator){
+            auto &c=op->debug_cache();
+            state.save_restore(c.phase_step);
+            state.save_restore(c.total_level);
+            state.save_restore(c.block_freq);
+            state.save_restore(c.detune);
+            state.save_restore(c.multiple);
+            state.save_restore(c.eg_sustain);
+            state.save_restore(c.eg_rate[EG_ATTACK]);
+            state.save_restore(c.eg_rate[EG_DECAY]);
+            state.save_restore(c.eg_rate[EG_SUSTAIN]);
+            state.save_restore(c.eg_rate[EG_RELEASE]);
+            state.save_restore(c.eg_shift);
+        }
+    }
+#endif
+
+	// A timer-only OPN shadow does not clock operators. Supply its virtual
+	// sample count before a mode write loads the free-running Timer B phase.
+	void set_timer_sample_count(uint64_t samples) { m_total_clocks = uint8_t(samples); }
 
 	// check interrupts; called by the interface after synchronization
 	virtual void engine_check_interrupts() override;

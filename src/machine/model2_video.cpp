@@ -888,10 +888,12 @@ void model2_video::model2_3d_process_polygon(raster_state *raster, u32 attr)
                 }
                 auto &r=list.polygons.emplace_back();
                 r.context=m_camera_context_index;
+#ifdef MODEL2_ORIGINAL
                 r.resident_object=resident_pilot_object;
                 if(r.resident_object&&((tpa|tha)&0x800000)==0)
                     r.resident_face=((uint64_t(tpa&raster->texture_rom_mask)<<32)
                         |(uint64_t(tha&raster->texture_rom_mask)<<1)|uint64_t(NumVerts==4))+1;
+#endif
                 record=&r;
             }else{
                 auto &r=m_compact_camera_pending.emplace_back();
@@ -2653,6 +2655,7 @@ u32 *model2_video::geo_object_data(geo_state *geo, u32 opcode, u32 *input)
 	u32  tha = GEO_NEXT(input);     /* Texture Header Address */
 	u32  oba = GEO_NEXT(input);     /* Object Address */
 	u32  obc = GEO_NEXT(input);     /* Object Count */
+#ifdef MODEL2_ORIGINAL
     struct resident_object_scope {
         uint64_t previous = resident_pilot_object;
         ~resident_object_scope() { resident_pilot_object = previous; }
@@ -2660,6 +2663,7 @@ u32 *model2_video::geo_object_data(geo_state *geo, u32 opcode, u32 *input)
     static const bool census = std::getenv("DAYTONA_RESIDENT_CENSUS") != nullptr;
     resident_pilot_object = census && (oba == 0x00830363 || oba == 0x0083480b || oba == 0x0082d94b)
         ? (uint64_t(oba) << 32) | ++resident_pilot_ordinal : 0;
+#endif
 
 	u32 *obp;                /* Object Pointer */
 

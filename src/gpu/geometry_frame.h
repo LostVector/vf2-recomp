@@ -42,7 +42,9 @@ struct gpu3d_compact_camera_poly : gpu3d_camera_attributes, gpu3d_camera_context
 
 struct gpu3d_context_camera_poly : gpu3d_camera_attributes {
     uint32_t context=0;
+#ifdef MODEL2_ORIGINAL
     uint64_t resident_object=0,resident_face=0;
+#endif
 };
 
 // The published list owns both the polygons and the contexts they index.
@@ -329,6 +331,7 @@ public:
         fill_attributes(material,g);
         for(int j=0;j<n;++j)points[j]=project_point(clipped[j],context.center,g.renderer&2);
         g.points=points;
+#ifdef MODEL2_ORIGINAL
         g.resident_object=r.resident_object;
         g.resident_face=r.resident_face;
         g.resident_uncut=r.resident_face&&n==r.n;
@@ -339,7 +342,9 @@ public:
                 g.resident_uncut&=std::memcmp(&v[j],&original,sizeof(vertex))==0;
             }
         }
+#endif
     }
+#ifdef MODEL2_ORIGINAL
     bool prepare_projected(gpu3d_projected_stream &out){
         // Hot per camera frame: cache the probe flag.
         static const bool reference_sort=std::getenv("VF2_REFERENCE_CAMERA_SORT")!=nullptr;
@@ -380,6 +385,7 @@ public:
                 const size_t first=points.size();
                 for(int j=0;j<n;++j)points.push_back(project_point(clipped[j],context.center,g.renderer&2));
                 g.points=points.data()+first;
+#ifdef MODEL2_ORIGINAL
                 g.resident_object=r.resident_object;
                 g.resident_face=r.resident_face;
                 g.resident_uncut=r.resident_face&&n==r.n;
@@ -390,6 +396,7 @@ public:
                         g.resident_uncut&=std::memcmp(&v[j],&original,sizeof(vertex))==0;
                     }
                 }
+#endif
             }
         });
         out.polygons.erase(std::remove_if(out.polygons.begin(),out.polygons.end(),[](const auto &p){return !p.n;}),out.polygons.end());
@@ -417,6 +424,70 @@ public:
         });
     }
 private:
+#else
+    bool prepare_projected(gpu3d_projected_stream &out){
+        if(!shared_compact||shared_compact->polygons.size()>32767||!mesh_polygons.empty()||
+           std::getenv("VF2_REFERENCE_CAMERA_SORT"))return false;
+        const auto &records=shared_compact->polygons;
+        sort_projected_camera_indices(records);
+        out.polygons.resize(order.size());
+        const int count=int(order.size());
+        const int lanes=std::max(1,std::min(count,row_pool::get().threads()*4));
+        out.lanes.resize(lanes);
+        parallel_tasks(lanes,[&](int lane){
+            const int begin=count*lane/lanes,end=count*(lane+1)/lanes;
+            auto &points=out.lanes[lane];
+            points.clear();
+            // At most eight points per clipped polygon. Keep record pointers
+            // stable until the renderer has consumed the completed stream.
+            points.reserve(size_t(end-begin)*8);
+            for(int i=begin;i<end;++i){
+                const auto &r=records[order[i]];
+                const auto &context=resolved_contexts[r.context];
+                auto &g=out.polygons[i];
+                vertex a[16],v[8];
+                for(unsigned j=0;j<r.n;++j)
+                    a[j]={r.position[j][0],r.position[j][1],r.position[j][2],float(r.uv[j][0]),float(r.uv[j][1])};
+                const int n=clipped_vertices(a,r.n,context.planes,v);
+                g.n=uint8_t(n);
+                if(!n)continue;
+                auto material=static_cast<const gpu3d_camera_attributes &>(r);
+                resolve_material(material,captured_tables->palette.data(),captured_tables->xlat_view,captured_tables->gamma_view,captured_tables->hair);
+                g.renderer=(material.header[0]>>13)&3;g.checker=(material.header[0]>>15)&1;
+                std::copy_n(context.viewport,4,g.vp);
+                fill_attributes(material,g);
+                const size_t first=points.size();
+                for(int j=0;j<n;++j)points.push_back(project_point(v[j],context.center,g.renderer&2));
+                g.points=points.data()+first;
+            }
+        });
+        out.polygons.erase(std::remove_if(out.polygons.begin(),out.polygons.end(),[](const auto &p){return !p.n;}),out.polygons.end());
+        return true;
+    }
+    static uint32_t visible_count(const std::vector<gpu3d_camera_poly> &list){
+        uint32_t count=0;vertex v[8];
+        for(const auto &p:list)if(clipped(p,v)&&++count==32767)break;
+        return count;
+    }
+    void prepare(std::vector<gpu3d_poly> &out,bool direct=false){
+        if(shared_compact){
+            const auto &records=shared_compact->polygons;
+            prepare_records(out,direct,records,[&](size_t i,gpu3d_poly &result){
+                const auto &r=records[i];
+                project_compact(r,resolved_contexts[r.context],*captured_tables,result);
+            });
+            return;
+        }
+        prepare_records(out,direct,compact_polygons,[&](size_t i,gpu3d_poly &result){
+            if(!compact){project(polygons[i],result);return;}
+            gpu3d_camera_poly packet;
+            expand_compact(compact_polygons[i],packet);
+            project(packet,result);
+        });
+    }
+private:
+#endif
+
     template<class Records,class Project>
     void prepare_records(std::vector<gpu3d_poly> &out,bool direct,const Records &compact_records,Project project_at){
         mesh_projected_sources.clear();

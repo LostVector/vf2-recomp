@@ -2547,11 +2547,15 @@ void model2a::report_cooperative_fifo(FILE *out)const
     if(g_cooperative_fifo)std::fprintf(out,"Cooperative FIFO: %llu DSP services, %llu cycles, max queued input %llu words, %llu i960 virtual wait cycles, input batch threshold %u\n",(unsigned long long)m_cooperative_calls,(unsigned long long)m_cooperative_cycles,(unsigned long long)m_cooperative_max_input,(unsigned long long)m_cooperative_wait_cycles,g_cooperative_batch);
 }
 
+#ifdef MODEL2_ORIGINAL
 static FILE *const g_fifo_trace = [] {
     const char *name = std::getenv("DAYTONA_FIFO_PC_TRACE");
     return name ? std::fopen(name, "w") : nullptr;
 }();
 static FILE *daytona_fifo_trace() { return g_fifo_trace; }
+#else
+static constexpr FILE *daytona_fifo_trace() { return nullptr; }
+#endif
 
 // Probe only: every i960 read of the cabinet board's shared RAM, in the race
 // window, with the offset from the start of that frame in i960 cycles. This is

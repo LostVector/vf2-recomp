@@ -453,8 +453,13 @@ class gles2 final:public gpu3d {
         int8_t band,max_level;
         bool native_repeat;
         bool mip_chain=false;
+#ifdef MODEL2_ORIGINAL
         uint64_t resident_object=0,resident_face=0;
         unsigned resident_kind=0;
+#else
+        static constexpr uint64_t resident_object=0,resident_face=0;
+        static constexpr unsigned resident_kind=0;
+#endif
 
         prepared_draw(size_t at,size_t count,texture_material source,const auto &p,int level,int max):
             texture(source),polygon(at),band(level),max_level(max),native_repeat(false)
@@ -1021,9 +1026,11 @@ class gles2 final:public gpu3d {
                 }
                 const auto append=[&](const vf2_tiles::packet_writer &packet,texture_material material,int band,int max,unsigned kind=0){
                     auto &draw=r.draws.emplace_back(at,count,material,p,band,max);
+#ifdef MODEL2_ORIGINAL
                     draw.resident_object=p.resident_object;
                     draw.resident_face=p.resident_face;
                     draw.resident_kind=packet.native_repeat?0:kind;
+#endif
                     const bool ordinary=packet.ordinary.size()!=0;
                     r.locations.push_back({ordinary?packet.ordinary.first:packet.vertices.first,
                         packet.indices.first,ordinary?packet_location::ordinary:packet_location::full});
@@ -1048,7 +1055,9 @@ class gles2 final:public gpu3d {
                         packet,p,max,left,top,right,bottom,compact_chain?&transforms:nullptr);
                     if(uncut&&compact_chain){
                         auto &draw=r.draws.emplace_back(at,count,material,p,max,max);
+#ifdef MODEL2_ORIGINAL
                         draw.resident_object=p.resident_object;draw.resident_face=p.resident_face;
+#endif
                         draw.work.n=p.n;draw.work.ni=(p.n-2)*3;
                         draw.native_repeat=true;draw.mip_chain=true;
                         r.locations.push_back({r.chain_points.size(),r.chain_transforms.size(),packet_location::chain_fan});
@@ -1075,9 +1084,11 @@ class gles2 final:public gpu3d {
                     auto &draw=r.draws.emplace_back(at,count,material,p,fan.band,max);
                     draw.work.n=fan.n;
                     draw.work.ni=fan.index_count();
+#ifdef MODEL2_ORIGINAL
                     draw.resident_object=p.resident_object;
                     draw.resident_face=p.resident_face;
                     draw.resident_kind=resident_basic?1:0;
+#endif
                     r.locations.push_back({r.fans.size(),0,packet_location::fan});
                     if(camera){
                         auto &owned=r.owned_points.emplace_back();
@@ -1182,6 +1193,7 @@ class gles2 final:public gpu3d {
         ++shared_packet_frames;
         packets_ready=true;
     }
+
 
     template<class Polygon>
     void prepare_packets(const Polygon *polys,size_t count,const gpu3d_frame &f,bool *palettes_ready=nullptr,bool allow_fans=false){
@@ -1688,7 +1700,9 @@ class gles2 final:public gpu3d {
                     if(resident_sample){
                         std::fprintf(resident_probe,"D %llx %llx %x %d %zu %zu %llx %u %zu\n",
                             (unsigned long long)draw.resident_object,(unsigned long long)draw.resident_face,
+#ifdef MODEL2_ORIGINAL
                             draw.resident_kind,int(draw.band),size_t(work.n),size_t(work.ni),
+#endif
                             (unsigned long long)key,unsigned(texture.texw!=0),work.map_slot);
                     }
                 }

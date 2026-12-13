@@ -13,8 +13,12 @@ struct gpu3d_projected_poly {
     int16_t vp[4];
     uint16_t pal,lumabase,luma,texw,texh,texx,texy,utexx,utexy;
     uint8_t n,renderer,checker,sheet,wrapx,wrapy,mirrorx,mirrory,utex,utexminlod;
+#ifdef MODEL2_ORIGINAL
     uint64_t resident_object=0,resident_face=0;
     bool resident_uncut=false;
+#else
+    static constexpr bool resident_uncut=false;
+#endif
 };
 
 inline gpu3d_projected_point projected_point(const gpu3d_poly &p,size_t i){

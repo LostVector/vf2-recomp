@@ -62,6 +62,12 @@ curated branch, leaving the VF2 performance gate open. The full preset
 with detached audio exceeded the RAM available on the development boot
 before frame timing began.
 
+The follow-up bisect isolated excess CPU in packet and material
+preparation. Gating the Daytona texture-span and clipping variants
+returned the VF2 worker CPU to fork/main's range. The subsequent ABBA
+averaged 52.779 FPS on fork/main and 52.271 FPS on the gated branch.
+The VF2 performance gate remains open.
+
 ## Build
 
 Use the ARM prerequisites in [README.md](README.md), including the

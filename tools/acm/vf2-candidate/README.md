@@ -21,3 +21,15 @@ original LCD timing and verifies the display registers.
 
 Keep the stock 1200 MHz launcher available as rollback. The candidate
 launcher is separate from the existing menu entry.
+
+The release launcher uses no trace files. The LCD helper also supports
+the qualification harness. Set both R270_PRESENT_CSV and R270_IOCTL_CSV
+to collect swap and framebuffer timings, and set R270_EXPECTED_PRESENTS
+for a finite trace. R270_PRESENT_CSV also enables diagnostic input
+isolation. The interactive launcher clears both trace paths before play.
+
+The clock watcher writes its sampled clock, voltage, temperature and kernel
+receipts under the launch RAM directory. The two register guardians expose
+a read-only verify command. The VF2 launcher supplies the lease and records
+the saved and restored words for each run. See [VF2 performance](../VF2-PERF.md)
+for training, staging and the stock 1200 MHz rollback.

@@ -44,7 +44,9 @@ struct bus:mame_bus32 {
 static void require(bool ok,const char *what){if(!ok){std::fprintf(stderr,"PC check failed: %s\n",what);std::exit(1);}}
 static u32 regop(u32 major,u32 sub,u32 dst,u32 src2,u32 src1,bool literal=false){return (major<<24)|(dst<<19)|(src2<<14)|(sub<<7)|src1|(literal?0x800:0);}
 struct timer_bus final:mame_bus32 {
-    static constexpr u32 head=0x4cb7c,mask=0xfffff;
+    static constexpr u32 mask=0xfffff;
+    explicit timer_bus(u32 address):head(address){}
+    const u32 head;
     // Countdown poll followed by a self branch at the exit label.
     static constexpr std::array<u32,11> program={0x80703000,0x500000,0x3503a020,
         0x98703000,0xf00008,0x8c703000,mask,0x587b808f,0x327b8008,0x317b5fdc,0x08000000};
@@ -75,14 +77,14 @@ struct timer_bus final:mame_bus32 {
     }
 };
 
-static void check_timer_poll(){
-    timer_bus a,b;
+static void check_timer_poll(u32 head){
+    timer_bus a(head),b(head);
     i960_device reference(a),native(b);a.cpu=&reference;b.cpu=&native;
-    i960rec::hints hints;hints.entries.insert(timer_bus::head);
+    i960rec::hints hints;hints.entries.insert(head);
     i960rec::runtime rt;rt.cpu=&native;rt.rpage.resize(rt.PAGES);rt.wpage.resize(rt.PAGES);
     rt.timer_poll_context=&b;rt.collapse_timer_poll=timer_bus::collapse;
     auto read=[](void *ctx,uint32_t addr){return static_cast<timer_bus*>(ctx)->read_dword(addr);};
-    require(i960rec::build_native(rt,read,&b,timer_bus::head+44,hints,nullptr),"timer loop native build");
+    require(i960rec::build_native(rt,read,&b,head+44,hints,nullptr),"timer loop native build");
     native.set_rec(&rt);
     unsigned cases=0;
     for(u32 initial:{0u,17u,24u,75u,320u,1212u,0xfffffu,0x100020u,0xfff00100u})
@@ -93,7 +95,7 @@ static void check_timer_poll(){
     for(u32 entry_offset:{0u,8u,12u,28u,36u}){
         for(auto *c:{&reference,&native}){
             c->power_on();c->set_reg(13,limit);c->set_reg(14,timer_bus::mask);c->set_reg(15,initial&timer_bus::mask);
-            c->set_reg(I960_IP,timer_bus::head+entry_offset);
+            c->set_reg(I960_IP,head+entry_offset);
         }
         a.first=b.first=initial;a.timer=b.timer=initial;
         a.steps=b.steps=0;a.flag=b.flag=flag;a.running=b.running=running;
@@ -116,7 +118,8 @@ static void check_timer_poll(){
 
 
 int main(){
-    check_timer_poll();
+    check_timer_poll(0x4cb7c);
+    check_timer_poll(0x4cd30);
     const bool pc_mode=std::getenv("VF2_REC_LAZY_PC"),cycle_mode=std::getenv("VF2_REC_REG_CYCLES");
     require(pc_mode||cycle_mode,"feature enabled");
     bus a,b;i960_device reference(a),native(b);a.cpu=&reference;b.cpu=&native;

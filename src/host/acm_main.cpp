@@ -864,6 +864,11 @@ static void poll_stock_menu(){
 }
 #endif
 
+#ifndef MODEL2_ORIGINAL
+extern "C" int vf2_display_pace_period_ns() __attribute__((weak));
+extern "C" void vf2_mark_simulation_thread_creation(int) __attribute__((weak));
+#endif
+
 int main(int argc,char **argv){
     arm_cpu_samples cpu_samples;
     std::string rom,capture,scriptpath,load_state_path,save_state_path,detached_audio;bool headless=false,mute=false,probe=false,uncapped=false,release_rom=false,release_state=false,no_sound_board=false,simulation_only=false,graphics_only=false;uint64_t frames=0,report_every=300;int rotate=0;unsigned draw_count=1,draw_period=1;
@@ -1406,6 +1411,9 @@ int main(int argc,char **argv){
         }
     };
     background_job simulation_job;bool simulation_pending=false;
+#ifndef MODEL2_ORIGINAL
+    bool simulation_thread_started=false;
+#endif
     // R15 latency probe: the input sample that the simulation producing frame
     // N consumed, paired with N's fence signal and swap in the queue.
     int64_t last_input_ns=0;uint64_t last_input_frame=~0ull;
@@ -1542,6 +1550,10 @@ int main(int argc,char **argv){
                     tile_renderer_idle.store(false,std::memory_order_relaxed);
                 }
                 if(sim_gap_trace){gap_row.nx=since(clock::now(),gap_origin);}
+#ifndef MODEL2_ORIGINAL
+                if(!simulation_thread_started&&vf2_mark_simulation_thread_creation)
+                    vf2_mark_simulation_thread_creation(1);
+#endif
                 simulation_job.start([&]{
                     static thread_local bool pinned=false;
                     if(simulation_core>=0&&!pinned){
@@ -1565,6 +1577,11 @@ int main(int argc,char **argv){
                     if(sim_gap_trace){gap_ss=since(clock::now(),gap_origin);gap_ss_tick=(long long)gap_tick;}
                     auto start=clock::now();simulate();simulation_job_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();
                 });
+#ifndef MODEL2_ORIGINAL
+                if(!simulation_thread_started&&vf2_mark_simulation_thread_creation)
+                    vf2_mark_simulation_thread_creation(0);
+                simulation_thread_started=true;
+#endif
                 simulation_pending=true;
             }
         };
@@ -1853,7 +1870,13 @@ int main(int argc,char **argv){
         int64_t deadline_ns=0;
         bool resynced=false;
         if(!uncapped&&!headless){
+#ifndef MODEL2_ORIGINAL
+            const auto pace_period=vf2_display_pace_period_ns
+                ?std::chrono::nanoseconds(vf2_display_pace_period_ns()):tick_period;
+            next_tick+=pace_period;
+#else
             next_tick+=tick_period;
+#endif
             if(frame_trace_path)deadline_ns=since(next_tick,began);
             const auto present_target=next_tick-std::chrono::nanoseconds(present_lead_ns);
             if(pace_spin_ns>0){

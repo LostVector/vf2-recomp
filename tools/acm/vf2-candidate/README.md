@@ -1,7 +1,7 @@
 # VF2 candidate on the Astro City Mini
 
 Build the ARM helpers with `sh build-helpers.sh <staging-dir>`. Stage them in
-`/run/vf2/candidate` with the qualified PGO frontend as `vf2` and the stock VF2
+`/run/vf2/candidate` with the measured PGO frontend as `vf2` and the stock VF2
 environment as `env.sh`. The existing stock runtime must supply
 `/run/vf2/lib` and `/run/vf2/asound.conf`. The launcher reads the ROM at
 `/boot/roms/vf2.zip` by default. Use `ROM` for a different ROM path.

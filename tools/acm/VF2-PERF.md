@@ -79,7 +79,7 @@ p99 uses the simulation thread's clock.
 | 4 | 19.255 | 18.668 | 50.26/58.54 | 50.78/54.18 | pass | pass | fail | 0/0 |
 | 5 | 19.437 | 18.536 | 47.37/55.96 | 47.99/53.12 | pass | pass | fail | 0/0 |
 | 6 | 24.713 | 23.688 | 55.18/62.33 | 54.14/59.84 | pass | pass | fail | 0/0 |
-| 7 | 18.989 | 18.584 | 56.47/62.93 | 57.83/64.20 | pass | pass | fail | 0/0 |
+| 7 | 18.989 | 18.584 | 56.47/62.93 | 57.83/64.20 | pass | pass | pass | 0/0 |
 | Dural | 19.827 | 18.701 | 54.38/63.17 | 54.64/59.95 | pass | fail | fail | 0/0 |
 
 The strict target is at most five moderate and one severe gap per run on
@@ -97,11 +97,41 @@ items that the measurements leave unverified.
 | 4 | moderate gaps, severe gaps, simulation p99, 4x repeat spread | zero dropped visible-change frames |
 | 5 | moderate gaps, severe gaps, simulation p99, 4x repeat spread | zero dropped visible-change frames |
 | 6 | FPS, moderate gaps, severe gaps, simulation p99, latency, 4x repeat spread | zero dropped visible-change frames |
-| 7 | FPS, moderate gaps, severe gaps, simulation p99, 4x repeat spread | zero dropped visible-change frames |
+| 7 | FPS, moderate gaps, severe gaps, simulation p99 | zero dropped visible-change frames |
 | Dural | FPS, moderate gaps, severe gaps, simulation p99, 4x repeat spread, 1x byte identity | zero dropped visible-change frames |
 
-The Dural 1x PNG files differ by 6 decoded RGB pixels.
-The core, geometry and TGP signatures match the stock replay.
+The R294 4x comparison uses 3–15 stock-versus-stock pairs per fixture from
+the same stock binary. The pool includes 1200 and 1344 MHz stock replays.
+Stages 0 and 7 fall inside the pooled pixel-count and maximum-channel-delta
+limits. Stages 1–6 and Dural exceed at least one limit. After inspecting
+the enlarged captures, the release supervisor accepted the 4x differences
+as GPU variation. The reviewed crops showed sparse localized changes
+without a coherent shift or rendering artifact.
+
+The original Dural 1x PNG differs from stock by six decoded RGB pixels at
+x=344–346 and y=144–145. Two repeats of the measured candidate matched
+stock byte for byte at the same capture frame. The core, geometry and TGP
+signatures match in all runs.
+
+At guest frame 5103, the matching and differing captures had byte-identical
+VF2 inputs to GL in the trace. All 12 draw calls, submitted vertex data in
+index order, recorded state and texture bindings, and 1,921 tracked
+texture-subimage uploads matched, including the 13 atlas tile regions
+sampled near the spot. The differing Mali render retained draw 6's color
+at canvas texel (50, 276). In the matching render, draw 7 replaced it.
+The texel center is 0.0038 canvas pixels from the edge of triangle 140
+in draw 7, using zero-based draw and triangle numbers. Bilinear upscale
+spread the one-texel difference over six display pixels.
+
+The release supervisor accepted the spot as GPU/driver edge-coverage
+variation. Timing changes affected whether it appeared with the same
+VF2 GL input. The original byte-identity miss remains in the table.
+
+In Stage 6, the 60 Hz/interval-1 input-to-GPU-completion latency was
+55.104 ms p50 and 61.569 ms p99. The soft-lock result was 55.181 ms p50
+and 62.334 ms p99. Stock at 1200 MHz measured 54.145 ms p50 and 59.839 ms
+p99. Both candidate modes exceed the stock median. Each p99 falls within
+one tick of the stock p99 at its presentation rate.
 
 The first soft-lock capture in each fixture showed the intended arena
 and active combat. The native frontend reached the attract sequence

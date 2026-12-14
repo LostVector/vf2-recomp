@@ -67,6 +67,7 @@ done
     . "$base/env.sh"
     export VF2_STOCK_HOST=1 ALSA_CONFIG_PATH=/run/vf2/asound.conf HOME=/tmp
     . "$base/profile.sh"
+    unset R270_PRESENT_CSV R270_IOCTL_CSV
     if [ "$interval" = 0 ]; then
         export LD_PRELOAD="$base/lcd-pace.so"
         export R274_GUARDIAN="$base/lcd-guardian" R274_LEASE="$job/lease" R274_RECEIPT="$job/lcd.log"

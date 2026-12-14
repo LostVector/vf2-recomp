@@ -864,6 +864,10 @@ static void poll_stock_menu(){
 }
 #endif
 
+#ifndef MODEL2_ORIGINAL
+extern "C" int vf2_display_pace_period_ns() __attribute__((weak));
+#endif
+
 int main(int argc,char **argv){
     arm_cpu_samples cpu_samples;
     std::string rom,capture,scriptpath,load_state_path,save_state_path,detached_audio;bool headless=false,mute=false,probe=false,uncapped=false,release_rom=false,release_state=false,no_sound_board=false,simulation_only=false,graphics_only=false;uint64_t frames=0,report_every=300;int rotate=0;unsigned draw_count=1,draw_period=1;
@@ -1853,7 +1857,13 @@ int main(int argc,char **argv){
         int64_t deadline_ns=0;
         bool resynced=false;
         if(!uncapped&&!headless){
+#ifndef MODEL2_ORIGINAL
+            const auto pace_period=vf2_display_pace_period_ns
+                ?std::chrono::nanoseconds(vf2_display_pace_period_ns()):tick_period;
+            next_tick+=pace_period;
+#else
             next_tick+=tick_period;
+#endif
             if(frame_trace_path)deadline_ns=since(next_tick,began);
             const auto present_target=next_tick-std::chrono::nanoseconds(present_lead_ns);
             if(pace_spin_ns>0){

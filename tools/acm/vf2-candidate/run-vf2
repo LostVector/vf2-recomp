@@ -12,7 +12,7 @@ done
 
 # Coordinate with the existing Daytona arm without changing its launchers.
 lock=/run/daytona/r181-clock.lock
-mkdir "$lock" || exit 66
+"$bb" mkdir "$lock" || exit 66
 job=
 game=
 watch=
@@ -40,7 +40,7 @@ cleanup() {
         done
         "$base/lcd-guardian" verify && "$base/mbus-guardian" verify || result=67
     fi
-    rmdir "$lock"
+    "$bb" rmdir "$lock" || result=67
     exit "$result"
 }
 trap cleanup EXIT

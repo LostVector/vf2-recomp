@@ -67,9 +67,10 @@ done
     . "$base/env.sh"
     export VF2_STOCK_HOST=1 ALSA_CONFIG_PATH=/run/vf2/asound.conf HOME=/tmp
     . "$base/profile.sh"
-    unset R270_PRESENT_CSV R270_IOCTL_CSV
+    unset R270_PRESENT_CSV R270_IOCTL_CSV VF2_SIM_CPU
+    export LD_PRELOAD="$base/sim-affinity.so"
     if [ "$interval" = 0 ]; then
-        export LD_PRELOAD="$base/lcd-pace.so"
+        export LD_PRELOAD="$LD_PRELOAD:$base/lcd-pace.so"
         export R274_GUARDIAN="$base/lcd-guardian" R274_LEASE="$job/lease" R274_RECEIPT="$job/lcd.log"
         export R270_EDGE_MONITOR=1 R270_EXPECTED_PRESENTS=0
     fi

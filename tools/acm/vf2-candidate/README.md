@@ -8,7 +8,7 @@ environment as `env.sh`. The existing stock runtime must supply
 
 Select a presentation explicitly with `VF2_PRESENTATION=60` (60 Hz, interval
 1) or `VF2_PRESENTATION=57.52` (LCD retiming with scanline-based pacing and
-interval 0). Both modes enable packed atlas decode and use the stock detached
+interval 0). Both modes enable packed atlas decode, create the simulation thread on CPUs 1–3, and use the stock detached
 speaker path. The shell prints the RAM directory containing the clock, LCD,
 and MBUS receipts.
 

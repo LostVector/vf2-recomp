@@ -1,0 +1,74 @@
+#!/bin/ash
+set -eu
+for arg in "$@"; do
+    [ "$arg" != --release-rom ] || exit 64
+done
+for arg in "$@"; do
+    [ "$arg" != --release-rom ] || exit 64
+done
+base=/run/daytona
+lock=$base/r181-clock.lock
+cap=/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq
+rail=/sys/class/regulator/regulator.3/microvolts
+temp=/sys/class/thermal/thermal_zone0/temp
+[ "$(cat "$cap")" = 1200000 ] && [ "$(cat "$rail")" = 1320000 ] || exit 65
+mkdir "$lock" || exit 66
+game=
+monitor=
+cleanup() {
+    rc=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    if [ -n "$monitor" ]; then kill "$monitor" 2>/dev/null || :; wait "$monitor" 2>/dev/null || :; fi
+    if [ -n "$game" ]; then kill -TERM "$game" 2>/dev/null || :; wait "$game" 2>/dev/null || :; fi
+    if ! printf '1200000\n' > "$cap" || [ "$(cat "$cap")" != 1200000 ] || [ "$(cat "$rail")" != 1320000 ]; then
+        echo 'Failed to restore 1200 MHz / 1320 mV' >&2
+        rc=67
+    fi
+    /stock/bin/busybox rmdir "$lock"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+for proc in /proc/[0-9]*/cmdline; do
+    if /stock/bin/busybox tr '\000' '\n' < "$proc" 2>/dev/null | /stock/bin/busybox grep -qE '^/run/daytona/(daytona-acm|rmp/daytona-acm|rmp-preload/daytona-acm|rollbacks/[^/]+/daytona-acm)$'; then
+        echo 'A Daytona game is already running' >&2
+        exit 66
+    fi
+done
+check_clock() {
+    [ "$(cat "$cap")" = 1344000 ] && [ "$(cat "$rail")" = 1460000 ] || return 1
+    for cpu in 0 1 2 3; do
+        [ "$(cat "/sys/devices/system/cpu/cpu$cpu/cpufreq/scaling_cur_freq")" = 1344000 ] || return 1
+    done
+}
+check_temp() {
+    reading=$(cat "$temp") || return 1
+    case "$reading" in ''|*[!0-9]*) return 1;; esac
+    [ "$reading" -ge 1000 ] || reading=$((reading * 1000))
+    [ "$reading" -lt 74000 ]
+}
+unset DAYTONA_HOME DAYTONA_R165_LIVE DAYTONA_R165_LIVE_TRACE
+check_temp || exit 68
+printf '1344000\n' > "$cap"
+check_clock || exit 68
+"$base/rmp-preload/run-candidate" "$@" &
+game=$!
+(
+    trap - EXIT HUP INT TERM
+    while kill -0 "$game" 2>/dev/null; do
+        if ! check_temp || ! check_clock; then
+            printf '1200000\n' > "$cap"
+            kill -KILL "$game" 2>/dev/null || :
+            exit 68
+        fi
+        /stock/bin/busybox sleep 1
+    done
+) &
+monitor=$!
+rc=0
+wait "$game" || rc=$?
+game=
+exit "$rc"

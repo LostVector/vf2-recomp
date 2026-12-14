@@ -1360,3 +1360,54 @@ gap (~4 ms: interval p99 31.66 vs work p99 27.37) is the sim/geometry worker blo
 single `row_pool` `m_run_mu` behind render's packet stage; a separate geometry pool is the one
 untested byte-exact structural lever, but it only helps the on-time criterion, not work p99,
 and t4's core-saturation result predicts little gain.
+
+## Ordered atlas preload on the Mini
+
+The RAM launcher `/run/daytona/run-interactive` selects the ordered
+preload RMP payload staged in `/run/daytona/rmp-preload`. The
+`run-interactive-rmp-preload-1344` and `run-candidate-preload` scripts
+in `tools/acm/daytona-release` are the public launcher and delegate for
+that payload. Set `DAYTONA_ATLAS_PRELOAD=0` for one launch to use
+ordinary on-demand atlas uploads. The earlier RMP release is available
+at `/run/daytona/run-interactive-pre-r302`.
+
+The payload needs its local replay-derived `atlas-bank.txt` beside the
+binary. It has three blocks, in Beginner, Expert, Intermediate order.
+Each starts with a decimal key count, followed by that many hexadecimal
+material keys in first-use order. Keep the bank with the local runtime
+artifacts. Stage it from the qualified replay bank along with the
+binary and delegate. `DAYTONA_ATLAS_BANK` can override the path. The
+frontend validates the bank at startup and logs a fallback to on-demand
+uploads if the bank cannot be read.
+
+Ordered warming uploads textures before first use in the static load
+and countdown. It retires the previous GPU fence before changing the
+atlas and does its work in small time slices. The release port uses
+the existing RMP renderer and its profile-built object. It warms
+after submitting the current frame, using the remaining pacing interval
+and the same ordered bank as the R300 experiment.
+
+R299 placement-preserving CPU decode matched all 16 Mini reference
+images. It left the 49/40/44 Intermediate launch upload bursts in place
+and failed its delivery gate. R300 ordered warming removed the launch
+bursts under adaptive draw, including the first burst that the control
+had shifted from tick 1483 to 1484. Intermediate race uploads fell
+from 510 to 238 and 232. Expert frame skips fell in both enabled runs.
+One enabled Expert run had an XRUN. Ordered warming changed pixels in
+all 17 Mini reference images, including broad regions on the Mali.
+The release decision accepted these differences after crop review.
+
+The R299 isolated Mali-400 probe had no fragment highp support. The
+batch shader therefore uses mediump for both the atlas varying and
+sampler. At the two normalized coordinates reconstructed for Beginner
+tick 4626, the same source texels yielded indices 214 and 206. Ideal
+interpolation gave 215 for both placements. The probe establishes
+sampling sensitivity to atlas placement on the Mini. It does not
+identify the GPU's internal rounding stage or reproduce every
+intermediate of the archived Mesa fragment.
+
+The R302 ARM release matched the replay endpoint signatures at RMP
+1344 MHz with adaptive draw. In each course's 3,000-tick green-light
+window, Beginner presented 57.024 frames/s with 27 new-frame skips,
+Intermediate 57.418 with six, and Expert 55.258 with 118. All three
+recorded zero severe misses. Intermediate recorded one race XRUN.

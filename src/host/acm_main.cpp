@@ -4,6 +4,7 @@
 #include "../gpu/gpu3d.h"
 #include "../gpu/r106_clip_gate.h"
 #include "egl_context.h"
+#include "daytona_atlas_preload.h"
 #include "gpu_frame_queue.h"
 #include "render_timing.h"
 #include "atlas_transition_plan.h"
@@ -1037,6 +1038,25 @@ int main(int argc,char **argv){
         preload_progress.resize(state_prewarm.size());
         std::fprintf(stderr,"Atlas preload plan ready: %zu selections\n",state_prewarm.size());
     }
+    std::array<std::vector<uint64_t>,3> daytona_atlas_bank;
+#ifdef MODEL2_ORIGINAL
+    const char *daytona_preload=std::getenv("DAYTONA_ATLAS_PRELOAD");
+    bool r165_enabled=daytona_preload&&std::strcmp(daytona_preload,"1")==0;
+    if(daytona_preload&&!r165_enabled&&std::strcmp(daytona_preload,"0")){
+        std::fprintf(stderr,"DAYTONA_ATLAS_PRELOAD expects 0 or 1\n");return 2;
+    }
+    if(r165_enabled&&(!queued_gpu||!daytona_read_atlas_bank(std::getenv("DAYTONA_ATLAS_BANK"),daytona_atlas_bank))){
+        std::fprintf(stderr,"Daytona ordered atlas preload disabled: queued renderer and valid bank required\n");
+        r165_enabled=false;
+    }
+    if(r165_enabled)std::fprintf(stderr,"Daytona ordered atlas preload enabled\n");
+#else
+    constexpr bool r165_enabled=false;
+#endif
+    const bool r165_trace=std::getenv("DAYTONA_R165_LIVE_TRACE")!=nullptr;
+    int r165_last_gate=-1, r165_last_course=-1;
+    size_t r165_cursor=0, r165_total_warmed=0;
+    bool r165_suspend=false;
     render_timing timing;
     if(timing.serialized&&!timing.enabled){std::fprintf(stderr,"Serialized GPU passes require render-stage timing\n");return 2;}
     gpu_frame_queue gpu_queue;
@@ -1604,6 +1624,43 @@ int main(int argc,char **argv){
 #else
         const bool skip_draw=reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count&&!(capture_tick||frame_capture);
 #endif
+        int r165_gate=-1,r165_course=-1,r165_mode=-1;
+        std::chrono::nanoseconds r165_self{};
+        if(r165_enabled||r165_trace){
+            // Simulation has handed off this tick and has not been launched
+            // for the next one. Read the board's published course and mode.
+            const auto &ram=machine.workram();
+            const auto mode=ram[0x10a0], course=ram[0x1460];
+            r165_mode=mode;
+            if(course<daytona_atlas_bank.size()){
+                const bool beginner_rolling=course==0&&mode>=19&&mode<=22&&ram[0x1854]==1;
+                if(mode==19||mode==20||beginner_rolling)r165_gate=0;
+                else if(mode==5&&ram[0x1092]==0)r165_gate=1;
+                if(r165_gate>=0)r165_course=course;
+            }
+            if(r165_gate!=r165_last_gate||r165_course!=r165_last_course){
+                if(r165_trace)std::fprintf(stderr,"R165GATE %llu %d %d %u %u cursor %zu\n",
+                    (unsigned long long)(f+1),r165_gate,r165_course,unsigned(mode),unsigned(ram[0x1854]),r165_cursor);
+                if(r165_gate>=0){r165_cursor=0;r165_suspend=false;}
+                r165_last_gate=r165_gate;
+                r165_last_course=r165_course;
+            }
+        }
+        if(r165_trace&&r165_gate>=0)
+            std::fprintf(stderr,"R165PHASE %llu %d %d\n",(unsigned long long)(f+1),r165_mode,r165_course);
+        const bool r165_need_bank=r165_enabled&&r165_gate>=0&&!r165_suspend&&gpu_queue.depth()==1&&
+            r165_cursor<daytona_atlas_bank[r165_course].size();
+        bool r165_snapshot_ready=false;
+        // Use the available render snapshot, or take one before the
+        // next simulation starts when there are no 3D packets.
+        auto capture_atlas_inputs=[&](){
+            if(!snapshot_pending){
+                gpu3d_rams live{};
+                machine.video().gpu_rams(live);
+                snapshot.capture(live);
+            }
+            r165_snapshot_ready=true;
+        };
         const auto frame_inputs=machine.current_render_inputs();
         const bool render_repeat=repeat_enabled&&!skip_draw&&!capture_tick&&
             have_presented_inputs&&presented_canvas&&frame_inputs==presented_inputs;
@@ -1627,6 +1684,7 @@ int main(int argc,char **argv){
         // A repeat does no render preparation: its inputs are the previous
         // frame's, whose canvas is still the target. Start the next simulation
         // now, so the whole tick overlaps a present that has no work to do.
+        if(render_repeat&&r165_need_bank)capture_atlas_inputs();
         if(render_repeat)next_simulation();
         bool separate=presented_separate;
         if(!render_repeat){
@@ -1640,6 +1698,7 @@ int main(int argc,char **argv){
                 (unsigned long long)m2::state_hash(w.data(),w.size()));
         }
         }
+        if(!render_repeat&&r165_need_bank)capture_atlas_inputs();
         if(sim_gap_trace)gap_row.pe=since(clock::now(),gap_origin);
         parts_ms+=milliseconds(parts_start);timing.mark(render_timing::capture);
         if(!render_repeat&&!state_prewarm.empty()){
@@ -1855,13 +1914,49 @@ int main(int argc,char **argv){
         presented_canvas=canvas_drawn;
         presented_separate=separate;
         if(render_repeat)++repeated_frames;
-        }else if(skip_draw)next_simulation();
+        }else if(skip_draw){
+            if(r165_need_bank)capture_atlas_inputs();
+            next_simulation();
+        }
+        if(r165_snapshot_ready){
+            const auto &keys=daytona_atlas_bank[r165_course];
+            const bool static_load=r165_mode==19;
+            const auto next_present=next_tick+tick_period-std::chrono::nanoseconds(present_lead_ns);
+            const auto limit=uncapped||headless?frame_start+std::chrono::milliseconds(15):
+                next_present-std::chrono::microseconds(900);
+            const auto now=clock::now();
+            if(r165_cursor<keys.size()&&(static_load||limit-now>=std::chrono::microseconds(900))){
+                // Draw packets have been submitted. Retire their fence before
+                // reusing the atlas during the remaining pacing interval.
+                if(!gpu_queue.drain(gpu_slot,1,f))return 1;
+                const auto warm_start=clock::now();
+                const auto budget=static_load?std::chrono::microseconds(4000):std::chrono::microseconds(1800);
+                const auto end_time=static_load?warm_start+budget:std::min(warm_start+budget,limit);
+                const size_t end=std::min(keys.size(),r165_cursor+(static_load?24u:8u));
+                const size_t first=r165_cursor;
+                while(r165_cursor<end&&clock::now()+std::chrono::microseconds(250)<end_time){
+                    const size_t group=end_time-clock::now()<std::chrono::milliseconds(3)?1:2;
+                    const size_t count=std::min(group,end-r165_cursor);
+                    if(!gles2_prewarm_atlas(*gpu,snapshot.rams(),keys.data()+r165_cursor,count)){
+                        r165_suspend=true;
+                        std::fprintf(stderr,"Daytona atlas preload stopped at tick %llu\n",(unsigned long long)(f+1));
+                        break;
+                    }
+                    r165_cursor+=count;
+                }
+                r165_self=clock::now()-now;
+                r165_total_warmed+=r165_cursor-first;
+                if(r165_trace&&r165_cursor>first)
+                    std::fprintf(stderr,"R165WARM %llu %zu %.6f\n",(unsigned long long)(f+1),
+                                 r165_cursor-first,double(r165_self.count())/1e6);
+            }
+        }
         if(!pipeline)inputs(f);
 #ifdef MODEL2_ORIGINAL
         if(adaptive_draw){
             drew_previous=!skip_draw;
             if(drew_previous){
-                const auto work=std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now()-draw_start);
+                const auto work=std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now()-draw_start)-r165_self;
                 // React to a heavier scene immediately and relax as it gets cheaper.
                 draw_estimate=std::max(work,draw_estimate+(work-draw_estimate)/4);
             }
@@ -2060,6 +2155,8 @@ if(frames&&machine.sound_scsp_updates())std::fprintf(stderr,"Sound board: 68000 
         std::fprintf(stderr,"Checkpoint saved: %s (game frame %llu)\n",save_state_path.c_str(),(unsigned long long)machine.frame_number());
     }
     if(!capture_pixels.empty()){captured=write_png(capture.c_str(),capture_pixels.data(),egl.width,egl.height);if(!captured)std::fprintf(stderr,"Capture failed: %s\n",capture.c_str());}
+    if(r165_enabled)
+        std::fprintf(stderr,"Daytona ordered atlas preload warmed %zu keys\n",r165_total_warmed);
     double elapsed=std::chrono::duration<double>(measured_end-began).count();rusage usage{};getrusage(RUSAGE_SELF,&usage);
     if(early_tiles)std::fprintf(stderr,"VBLANK tiles: %llu prepared, %llu staged early, %llu staged after join, %llu ownership misses, %llu declines, %llu ineligible\n",
         (unsigned long long)tile_descriptors,(unsigned long long)early_tile_frames,(unsigned long long)joined_tile_frames,

@@ -37,7 +37,7 @@ static atomic_int lcd_period_ns=17386300;
 static atomic_int pan_phase_ns=INT_MAX;
 static int pace_period_ns=17386300,pace_error_ns=INT_MAX,pace_correction_ns;
 static pthread_t monitor;
-static int first_evdev=-1;
+static int first_evdev=-1,trace_input;
 static _Thread_local unsigned fbo,tid;
 static int (*next_ioctl)(int,unsigned long,...);
 static unsigned scanline(void);
@@ -101,12 +101,16 @@ void glClear(unsigned flags){
     }
 }
 
+__attribute__((constructor)) static void configure_trace(void){
+    trace_input=getenv("R270_PRESENT_CSV")!=NULL;
+}
+
 ssize_t read(int fd,void *buf,size_t bytes){
     static ssize_t (*fn)(int,void *,size_t);
     if(!fn)fn=dlsym(RTLD_NEXT,"read");
     ssize_t result=fn(fd,buf,bytes);
     int error=errno;
-    if(bytes==sizeof(struct input_event)&&((result<0&&error==EAGAIN)||result>0)){
+    if(trace_input&&bytes==sizeof(struct input_event)&&((result<0&&error==EAGAIN)||result>0)){
         if(first_evdev<0){
             char path[48],target[96];
             snprintf(path,sizeof(path),"/proc/self/fd/%d",fd);

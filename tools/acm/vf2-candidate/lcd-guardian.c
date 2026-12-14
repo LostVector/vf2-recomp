@@ -86,9 +86,18 @@ static int map(int writable){
     dsi=mmio[0];
     return 1;
 }
+static void protect_from_oom(void){
+    // The game forks this guardian. Change only the guardian's score.
+    const char score[]="-1000\n";
+    const int fd=open("/proc/self/oom_score_adj",O_WRONLY|O_CLOEXEC);
+    if(fd<0||write(fd,score,sizeof(score)-1)!=(ssize_t)(sizeof(score)-1))
+        fprintf(stderr,"VF2: could not protect lcd-guardian (PID %ld) from the OOM killer\n",(long)getpid());
+    if(fd>=0)close(fd);
+}
 int main(int argc,char **argv){
     const int verify=argc==2&&!strcmp(argv[1],"verify");
     if(!verify&&argc!=5)return 2;
+    if(!verify)protect_from_oom();
     setvbuf(stdout,0,_IONBF,0);
     signal(SIGPIPE,SIG_IGN);
     signal(SIGHUP,finish);signal(SIGINT,finish);signal(SIGTERM,finish);

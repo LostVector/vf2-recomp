@@ -17,6 +17,12 @@ job=
 game=
 watch=
 qos=
+protect_guardian() {
+    if ! printf '%s\n' -1000 2>/dev/null > "/proc/$2/oom_score_adj"; then
+        printf 'VF2: could not protect %s (PID %s) from the OOM killer\n' "$1" "$2" >&2
+    fi
+}
+
 cleanup() {
     result=$?
     trap - EXIT
@@ -55,6 +61,7 @@ echo "VF2 run directory $job" >&2
 : > "$job/lease"
 VF2_WATCH_ISOLATE=1 VF2_WATCH_SESSION=1 "$base/clock-watch" "$job/thermal" "$job/lease" "$job/done" "$job/pid" 0 1344000 -1 -1 &
 watch=$!
+protect_guardian clock-watch "$watch"
 active=
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
     if "$bb" grep -q ',active,[0-9]*,1344000,1344000,1344000,1344000,1344000,1460000$' "$job/thermal" 2>/dev/null; then active=1; break; fi
@@ -81,6 +88,7 @@ game=$!
 printf '%s\n' "$game" > "$job/pid"
 "$base/mbus-guardian" on-session "$game" "$job/lease" "$job/mbus.log" &
 qos=$!
+protect_guardian mbus-guardian "$qos"
 armed=
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
     if "$bb" grep -q '^APPLY 00000001$' "$job/mbus.log" 2>/dev/null; then armed=1; break; fi

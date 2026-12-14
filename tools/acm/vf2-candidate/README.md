@@ -19,8 +19,17 @@ bit 0. It restores and verifies that saved word when the game exits or its
 lease expires. For the optional LCD mode, a separate guardian restores the
 original LCD timing and verifies the display registers.
 
-Keep the stock 1200 MHz launcher available as rollback. The candidate
-launcher is separate from the existing menu entry.
+The release launcher sets the clock watchdog and MBUS guardian's
+`oom_score_adj` to `-1000` after starting them. The LCD guardian sets its
+own score before programming the display. If the kernel refuses a score
+change, the launcher or guardian logs the failure and continues. The
+game's OOM score, priorities, and CPU affinity are controlled as before.
+
+On the RAM-booted Mini, `/run/vf2/run-interactive` selects the staged
+57.52 Hz candidate. The R301 staging keeps the prior 57.52 Hz launcher
+available at `/run/vf2/run-interactive-pre-r301`. The stock 1200 MHz
+rollback is also available. The candidate launcher is separate from the
+existing menu entry.
 
 The release launcher uses no trace files. The LCD helper also supports
 the qualification harness. Set both R270_PRESENT_CSV and R270_IOCTL_CSV

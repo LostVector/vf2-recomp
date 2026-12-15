@@ -67,9 +67,11 @@ def game_logo(path, bounds, background, add_edge=False):
     return image
 
 
-def panel(path, logo=None):
+def panel(path, logo=None, crop=None):
     image = frame()
     shot = Image.open(path).convert("RGB")
+    if crop:
+        shot = shot.crop(crop)
     view = ImageOps.fit(shot, (VIEW[2] - VIEW[0], VIEW[3] - VIEW[1]), RESAMPLE)
     if logo is not None:
         view = ImageEnhance.Brightness(view).enhance(0.24)
@@ -89,9 +91,9 @@ def compose(folder, output):
     daytona_logo = game_logo(shot("daytona", 3200), (3, 65, 496, 311),
                              (255, 255, 255), add_edge=True)
     cards = (
-        (50, panel(shot("vf2", 4450), vf2_logo), panel(shot("vf2", 5400)),
-         panel(shot("vf2", 4780))),
-        (51, panel(shot("daytona", 1700), daytona_logo), panel(shot("expert", 2150)),
+        (50, panel(folder / "vf2-backdrop.png", vf2_logo),
+         panel(shot("vf2-credited", 1400)), panel(shot("vf2-credited", 1190), crop=(0, 0, 496, 356))),
+        (51, panel(shot("expert", 2150), daytona_logo, (0, 91, 386, 384)), panel(shot("expert", 2150)),
          panel(shot("beginner", 3770))),
     )
     output.mkdir(parents=True, exist_ok=True)
@@ -106,6 +108,7 @@ def main():
     parser.add_argument("output_dir", type=Path)
     parser.add_argument("--vf2-bin", type=Path)
     parser.add_argument("--vf2-rom", type=Path)
+    parser.add_argument("--vf2-backdrop", type=Path, help="upright, HUD-free VF2 fight capture")
     parser.add_argument("--daytona-bin", type=Path)
     parser.add_argument("--daytona-rom", type=Path)
     parser.add_argument("--beginner-script", type=Path)
@@ -116,10 +119,16 @@ def main():
     folder.mkdir(parents=True, exist_ok=True)
     if not args.compose_only:
         if not all([args.vf2_bin, args.vf2_rom, args.daytona_bin, args.daytona_rom,
-                    args.beginner_script, args.expert_script]):
-            parser.error("capture requires both binaries, both ROMs, and both Daytona replays")
-        capture(args.vf2_bin.resolve(), args.vf2_rom, folder, "vf2", (4100, 4450, 4780, 5400))
-        capture(args.daytona_bin.resolve(), args.daytona_rom, folder, "daytona", (1700, 3200))
+                    args.beginner_script, args.expert_script, args.vf2_backdrop]):
+            parser.error("capture requires both binaries, both ROMs, both Daytona replays, and a VF2 backdrop")
+        credits = "at 1020\npress coin1 4\nat 1040\npress coin1 4\nat 1060\npress coin1 4\nat 1090\npress start1 6\n"
+        credited = folder / "vf2-credited.txt"
+        credited.write_text(credits + "at 1200\npress p1right 5\nat 1250\npress p1punch 5\n")
+        with Image.open(args.vf2_backdrop) as backdrop:
+            backdrop.save(folder / "vf2-backdrop.png")
+        capture(args.vf2_bin.resolve(), args.vf2_rom, folder, "vf2", (4100,))
+        capture(args.vf2_bin.resolve(), args.vf2_rom, folder, "vf2-credited", (1190, 1400), credited)
+        capture(args.daytona_bin.resolve(), args.daytona_rom, folder, "daytona", (3200,))
         capture(args.daytona_bin.resolve(), args.daytona_rom, folder, "beginner", (3770,),
                 args.beginner_script)
         capture(args.daytona_bin.resolve(), args.daytona_rom, folder, "expert", (2150,),

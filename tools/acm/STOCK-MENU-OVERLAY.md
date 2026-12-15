@@ -957,9 +957,15 @@ control. Copy the resulting six PNGs into the stick tree under
 `vf2/stock/images`.
 
 The VF2 logo is the frame-4100 title capture, with a gray-background matte.
-The logo card uses Shun and Lion at 4450. Gameplay cards use frames 5400 and
-4780. Daytona's logo is the 3200 title frame with a white-background matte.
-The backdrop is attract-mode traffic at 1700. The gameplay images are the
-Expert replay at 2150 and the Beginner bonnet view at 3770. Capture ticks
-assume the existing default cabinet boot settings and the corresponding
-release replays.
+Provide the clean fight screenshot with `--vf2-backdrop`. The release
+carousel uses the archived stage-10 Dural replay, turned upright and cropped
+to the fight area. The two PC captures show Pai and Lau at READY on frame
+1400 and Akira's selection panel on frame 1190. The capture helper inserts
+coins before starting this replay. The character-select capture is framed
+just above the bottom coin prompt.
+
+Daytona's logo is the 3200 title frame with a white-background matte. Its
+backdrop is cropped from the Expert race at 2150 to remove the HUD. The
+gameplay images are the full Expert frame and the Beginner bonnet view at
+3770. Capture points assume the existing default cabinet boot settings and
+the corresponding release replays.

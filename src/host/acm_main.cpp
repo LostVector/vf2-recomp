@@ -1608,10 +1608,10 @@ int main(int argc,char **argv){
         const int direction=bool(machine.m_in2&1)-bool(machine.m_in2&2);
         if(cabinet_steering){
             const auto &ram=machine.workram();
-            const bool course_select=ram[0x10a0]==18;
-            steering=panel_steering.apply(steering,direction,course_select);
-            if(course_select)std::fprintf(stderr,"ACM_STEER tick=%llu dir=%d adc=%d guest_raw=%u guest_filtered=%u guest_signed=%d course=%u\n",
-                (unsigned long long)(f+1),direction,steering,unsigned(ram[0x1000]),unsigned(ram[0x1020]),
+            const int steering_menu=ram[0x10a0]==18?(ram[0x10a9]==2?2:1):0;
+            steering=panel_steering.apply(steering,direction,steering_menu);
+            if(steering_menu)std::fprintf(stderr,"ACM_STEER tick=%llu menu=%d dir=%d adc=%d guest_raw=%u guest_filtered=%u guest_signed=%d course=%u\n",
+                (unsigned long long)(frame+1),steering_menu,direction,steering,unsigned(ram[0x1000]),unsigned(ram[0x1020]),
                 int(int32_t(uint32_t(ram[0x1050])|(uint32_t(ram[0x1051])<<8)|(uint32_t(ram[0x1052])<<16)|(uint32_t(ram[0x1053])<<24))),
                 unsigned(ram[0x1460]));
         }else steering=daytona_panel_steering::legacy(steering,direction);

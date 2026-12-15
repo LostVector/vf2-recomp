@@ -1,0 +1,91 @@
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <errno.h>
+static int alive(pid_t pid){
+    if(kill(pid,0)<0)return 0;
+    char path[60],state=0;
+    snprintf(path,sizeof(path),"/proc/%ld/stat",(long)pid);
+    FILE *f=fopen(path,"r");
+    if(!f)return 0;
+    char s[350];
+    if(fgets(s,sizeof(s),f)){
+        char *end=strrchr(s,')');
+        if(end&&end[1]==' ')state=end[2];
+    }
+    fclose(f);
+    return state&&state!='Z'&&state!='X';
+}
+static const struct {unsigned block,word;uint32_t normal;} registers[]={
+ {1,0x000,0x80000000},{1,0x040,0x81000000},{1,0x044,0xf0000004},
+ {1,0x048,0x01df031f},{1,0x04c,0},{1,0x050,0},{1,0x054,0},
+ {2,0x010,0x92006200},{2,0x040,0x90c0042c},{2,0x118,0x84000000},{2,0x168,0x84008001},
+ {0,0x014,0x00003327},{0,0x018,0x00080009},{0,0x01c,SAVED}
+};
+static volatile uint32_t *mmio[3];
+static int check(void){
+    unsigned n=0;
+    for(unsigned i=0;i<sizeof(registers)/sizeof(registers[0]);++i){
+        uint32_t val=mmio[registers[i].block][registers[i].word/4];
+        if(val!=registers[i].normal){
+            printf("Mismatch block=%u offset=%03x value=%08x expected=%08x\n",
+                registers[i].block,registers[i].word,val,registers[i].normal);
+            ++n;
+        }
+    }
+    printf("VERIFY %s registers=14 timing=%08x\n",n?"FAIL":"PASS",dsi[TIMING]);
+    return n==0;
+}
+static int map(int writable){
+    int fd=open("/dev/mem",(writable?O_RDWR:O_RDONLY)|O_SYNC|O_CLOEXEC);
+    if(fd<0)return 0;
+    const off_t base[]={0x01ca0000,0x01c0c000,0x01c20000};
+    for(unsigned i=0;i<3;i++){
+        void *p=mmap(0,4096,PROT_READ|((i==0&&writable)?PROT_WRITE:0),MAP_SHARED,fd,base[i]);
+        if(p==MAP_FAILED){close(fd);return 0;}
+        mmio[i]=p;
+    }
+    close(fd);
+    dsi=mmio[0];
+    return 1;
+}
+int main(int argc,char **argv){
+    const int verify=argc==2&&!strcmp(argv[1],"verify");
+    if(!verify&&argc!=5)return 2;
+    setvbuf(stdout,0,_IONBF,0);
+    signal(SIGPIPE,SIG_IGN);
+    signal(SIGHUP,finish);signal(SIGINT,finish);signal(SIGTERM,finish);
+    if(!map(!verify)||!check())return 3;
+    if(verify)return 0;
+    pid_t pid=(pid_t)strtol(argv[1],0,10);
+    int ready=(int)strtol(argv[2],0,10);
+    struct stat lease;
+    if(pid<=1||ready<3||!alive(pid)||stat(argv[3],&lease))return 4;
+    if(!freopen(argv[4],"w",stdout))return 5;
+    if(stop||!blank(SAVED)||!alive(pid)||stop||dsi[TIMING]!=SAVED)return 6;
+    int64_t start=ns(),last=start;
+    dsi[TIMING]=TRIAL;
+    __sync_synchronize();
+    int good=dsi[TIMING]==TRIAL;
+    printf("APPLY %08x at %lld pid %ld\n",dsi[TIMING],(long long)start,(long)pid);
+    if(good)good=write(ready,"1",1)==1;
+    close(ready);
+    const struct timespec poll_interval={0,100000000};
+    const char *reason="fault";
+    while(good){
+        if(stop){reason="signal";break;}
+        if(!alive(pid)){reason="game exited";break;}
+        if(dsi[TIMING]!=TRIAL){reason="timing changed";break;}
+        struct stat changed;
+        if(!stat(argv[3],&changed)&&(changed.st_mtim.tv_sec!=lease.st_mtim.tv_sec||
+          changed.st_mtim.tv_nsec!=lease.st_mtim.tv_nsec)){
+            lease=changed;last=ns();
+        }
+        if(ns()-last>=30000000000ll){reason="lease timeout";break;}
+        nanosleep(&poll_interval,0);
+    }
+    int vblank=blank(TRIAL);
+    if(dsi[TIMING]==TRIAL)dsi[TIMING]=SAVED;
+    __sync_synchronize();
+    printf("RESTORE %08x at %lld blank=%d reason=%s\n",dsi[TIMING],(long long)ns(),vblank,reason);
+    return check()&&good&&!strcmp(reason,"game exited")?0:7;
+}

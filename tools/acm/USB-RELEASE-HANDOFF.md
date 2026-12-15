@@ -30,10 +30,10 @@ These paths are relative to the Windows user's home directory on the setup PC.
 
 | Reference | Path |
 | --- | --- |
-| Development harness and test ROM | `Downloads/astro-city-mini-tools/vf2-recomp`, with `roms/vf2.zip` under it |
-| Firmware backup | `Downloads/astro-city-mini-tools/backups/20261116-164406`, with `SHA256SUMS.txt` and `INSPECTION.txt` |
-| ACM-CFW tools | `Downloads/astro-city-mini-tools/package/acm-install_20221203` |
-| Interactive build, launch, and soak archive | `orca/archives/vf2-recomp/acm-detached-sound2-20261126` |
+| Development harness and test ROM | `<tools>/vf2-recomp`, with `roms/vf2.zip` under it |
+| Firmware backup | `<tools>/backups/20261116-164406`, with `SHA256SUMS.txt` and `INSPECTION.txt` |
+| ACM-CFW tools | `<tools>/package/acm-install_20221203` |
+| Interactive build, launch, and soak archive | `<archive>/acm-detached-sound2-20261126` |
 
 In the archive, start with `vf2-interactive-gpk-update.json` for exact launch flags, `build-interactive-gpk.sh` for the build, `acm_main-interactive-gpk.cpp` and `acm_volume_chord.h` for the overlay, and `vf2-live-atlas16-validation-20261127.json` for the soak.
 

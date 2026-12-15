@@ -2,7 +2,9 @@
 // game's native code are unchanged; desktop SDL3/RmlUi are not needed here.
 #include "../machine/model2a.h"
 #include "../gpu/gpu3d.h"
+#include "../gpu/r106_clip_gate.h"
 #include "egl_context.h"
+#include "daytona_atlas_preload.h"
 #include "gpu_frame_queue.h"
 #include "render_timing.h"
 #include "atlas_transition_plan.h"
@@ -19,6 +21,8 @@
 #include <GLES2/gl2.h>
 #include <alsa/asoundlib.h>
 #include <linux/input.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
 #include <pthread.h>
 #include <sys/resource.h>
 #include <sys/ioctl.h>
@@ -45,6 +49,17 @@
 namespace {
 volatile std::sig_atomic_t stopping=0;
 void stop(int){stopping=1;}
+// Frame-loop probes: read once, not per frame.
+const bool g_check_trace=std::getenv("VF2_CHECK_TRACE")!=nullptr;
+const bool g_check_regions=std::getenv("VF2_CHECK_REGIONS")!=nullptr;
+const bool g_check_trace_geometry=std::getenv("VF2_CHECK_TRACE_GEOMETRY")!=nullptr;
+const bool g_render_input_hash=std::getenv("VF2_RENDER_INPUT_HASH")!=nullptr;
+const bool g_direct_projection=std::getenv("VF2_DIRECT_PROJECTION")!=nullptr;
+const bool g_sync_gpu=std::getenv("VF2_SYNC_GPU")!=nullptr;
+// R15: two-slot submit ring. Off by default; the depth-1 path is unchanged.
+// R15 diagnostics: per-frame CPU and input-to-present latency.
+const bool r15_probe=std::getenv("VF2_R15_PROBE")!=nullptr;
+const bool g_rom_residency=std::getenv("VF2_ROM_RESIDENCY")!=nullptr;
 #ifdef MODEL2_ORIGINAL
 bool cabinet_nvram(model2a &board,const std::string &path,bool save)
 {
@@ -87,25 +102,16 @@ GLuint compile(GLenum type,const char *source){
     if(!ok){char log[2048];glGetShaderInfoLog(s,sizeof(log),nullptr,log);std::fprintf(stderr,"Compositor shader: %s\n",log);glDeleteShader(s);return 0;}return s;
 }
 class compositor {
-    GLuint program=0,vbo=0,textures[4]={},canvas_vbo=0;
-#ifdef MODEL2_ORIGINAL
-    const bool static_canvas_enabled=std::getenv("DAYTONA_STATIC_COMPOSITE")!=nullptr;
-#else
-    const bool static_canvas_enabled=std::getenv("VF2_STATIC_COMPOSITE")!=nullptr;
-#endif
-    bool static_canvas_active=false;
-    uint64_t static_canvas_frames=0;
-    static constexpr float canvas_vertices[]={-1.f,1.f,0.f,1.f, 1.f,1.f,1.f,1.f,
-                                               -1.f,-1.f,0.f,0.f, 1.f,-1.f,1.f,0.f};
+    GLuint program=0,vbo=0,textures[2][4]={};
     GLint swizzle=-1,rotation=-1;
     // The composed picture is drawn across the 640x480 panel viewport while the
     // source art is 496x384, a 1.29x step. Nearest-neighbour magnification
     // duplicates whole pixels unevenly; linear magnification is the display
     // default. VF2_NEAREST_UPSCALE=1 restores nearest (for pixel comparisons).
     const bool linear_upscale=std::getenv("VF2_NEAREST_UPSCALE")==nullptr;
-    int sizes[4][2]={};
+    int sizes[2][4][2]={};
 public:
-    ~compositor(){glDeleteTextures(4,textures);glDeleteBuffers(1,&vbo);if(canvas_vbo)glDeleteBuffers(1,&canvas_vbo);glDeleteProgram(program);}
+    ~compositor(){glDeleteTextures(8,&textures[0][0]);glDeleteBuffers(1,&vbo);glDeleteProgram(program);}
     bool init(){
         const char *vs="attribute vec2 aPosition;attribute vec2 aUV;uniform vec2 uRotation;varying mediump vec2 uv;void main(){vec2 p=vec2(aPosition.x*uRotation.x-aPosition.y*uRotation.y,aPosition.x*uRotation.y+aPosition.y*uRotation.x);gl_Position=vec4(p,0.,1.);uv=aUV;}";
         const char *fs="precision mediump float;varying mediump vec2 uv;uniform sampler2D uImage;uniform float uSwizzle;void main(){vec4 c=texture2D(uImage,uv);gl_FragColor=uSwizzle>.5?c.bgra:c;}";
@@ -113,60 +119,46 @@ public:
         program=glCreateProgram();glAttachShader(program,a);glAttachShader(program,b);glBindAttribLocation(program,0,"aPosition");glBindAttribLocation(program,1,"aUV");glLinkProgram(program);glDeleteShader(a);glDeleteShader(b);
         GLint ok;glGetProgramiv(program,GL_LINK_STATUS,&ok);if(!ok)return false;
         swizzle=glGetUniformLocation(program,"uSwizzle");rotation=glGetUniformLocation(program,"uRotation");
-        glGenBuffers(1,&vbo);glGenTextures(4,textures);
-        if(static_canvas_enabled){
-            glGenBuffers(1,&canvas_vbo);
-            if(!canvas_vbo)return false;
-            glBindBuffer(GL_ARRAY_BUFFER,canvas_vbo);
-            glBufferData(GL_ARRAY_BUFFER,sizeof(canvas_vertices),canvas_vertices,GL_STATIC_DRAW);
-            glBindBuffer(GL_ARRAY_BUFFER,0);
-            glUseProgram(program);
-            glUniform1i(glGetUniformLocation(program,"uImage"),0);
-        }
-        return true;
+        glGenBuffers(1,&vbo);glGenTextures(8,&textures[0][0]);return true;
     }
-    void begin(int w,int h,int angle,bool single_canvas=false){
-        static_canvas_active=static_canvas_enabled&&single_canvas;
+    void begin(int w,int h,int angle){
         glBindFramebuffer(GL_FRAMEBUFFER,0);glDisable(GL_SCISSOR_TEST);glViewport(0,0,w,h);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
         float aspect=(angle==90||angle==270)?.75f:4.f/3.f;
         int vw=w,vh=int(w/aspect);if(vh>h){vh=h;vw=int(h*aspect);}
         int x=(w-vw)/2,y=(h-vh)/2;glViewport(x,y,vw,vh);glScissor(x,y,vw,vh);glEnable(GL_SCISSOR_TEST);
-        glUseProgram(program);
-        if(!static_canvas_enabled)glUniform1i(glGetUniformLocation(program,"uImage"),0);
+        glUseProgram(program);glUniform1i(glGetUniformLocation(program,"uImage"),0);
         float c=angle==0?1.f:angle==180?-1.f:0.f,s=angle==90?1.f:angle==270?-1.f:0.f;glUniform2f(rotation,c,s);
         glDisable(GL_DEPTH_TEST);glDisable(GL_CULL_FACE);glEnable(GL_BLEND);glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
-        glBindBuffer(GL_ARRAY_BUFFER,static_canvas_active?canvas_vbo:vbo);glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
+        glBindBuffer(GL_ARRAY_BUFFER,vbo);glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
         glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,4*sizeof(float),nullptr);glVertexAttribPointer(1,2,GL_FLOAT,GL_FALSE,4*sizeof(float),(void*)(2*sizeof(float)));
     }
-    GLuint upload(int slot,const uint32_t *pixels,int w,int h){
-        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,textures[slot]);
+    // One texture set per frame slot so the next frame can upload its CPU
+    // layers while the previous frame's composition still samples them.
+    GLuint upload(int frame_slot,int layer,const uint32_t *pixels,int w,int h){
+        GLuint &tex=textures[frame_slot][layer];int *size=sizes[frame_slot][layer];
+        glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,tex);
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
-        if(sizes[slot][0]!=w||sizes[slot][1]!=h){glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);sizes[slot][0]=w;sizes[slot][1]=h;}
+        if(size[0]!=w||size[1]!=h){glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,w,h,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);size[0]=w;size[1]=h;}
         else glTexSubImage2D(GL_TEXTURE_2D,0,0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
-        return textures[slot];
+        return tex;
     }
     void canvas(GLuint texture,bool opaque){
         // The composed target is a full-screen picture: its size is the render
         // target's, not the 496x384 arcade canvas image() maps to. Drawing it
         // across the whole viewport makes a 640x480 target 1:1 on the panel
         // (the viewport is the 640x480 picture area, rotated).
+        float vertices[]={-1.f,1.f,0.f,1.f, 1.f,1.f,1.f,1.f, -1.f,-1.f,0.f,0.f, 1.f,-1.f,1.f,0.f};
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,texture);glUniform1f(swizzle,0.f);
         if(opaque){
             if(linear_upscale)glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
             glDisable(GL_BLEND);
         }
-        if(static_canvas_active)++static_canvas_frames;
-        else glBufferData(GL_ARRAY_BUFFER,sizeof(canvas_vertices),canvas_vertices,GL_STREAM_DRAW);
-        glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        glBufferData(GL_ARRAY_BUFFER,sizeof(vertices),vertices,GL_STREAM_DRAW);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
         if(opaque){
             glEnable(GL_BLEND);
             if(linear_upscale)glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
         }
-    }
-
-    void report_static_canvas()const{
-        if(static_canvas_enabled)std::fprintf(stderr,"Static compositor canvas: %llu\n",(unsigned long long)static_canvas_frames);
     }
     void image(GLuint texture,float x,float y,float w,float h,bool cpu,bool top_down=false,bool opaque=false){
         float x0=x/496*2-1,x1=(x+w)/496*2-1,y0=1-y/384*2,y1=1-(y+h)/384*2;
@@ -188,13 +180,11 @@ public:
     void end(){glDisable(GL_SCISSOR_TEST);glDisable(GL_BLEND);glDisableVertexAttribArray(0);glDisableVertexAttribArray(1);glBindBuffer(GL_ARRAY_BUFFER,0);}
 };
 class controls {
+#ifndef MODEL2_ORIGINAL
+    std::chrono::steady_clock::time_point quit_hold_start{};
+#endif
     std::vector<int> fds;
     bool keys[KEY_MAX+1]={};
-    // Stock astro requests its in-game menu when Start and Coin (the panel's
-    // F1 and F2) are held together; the menu then pauses the game. Use the
-    // same cabinet-reachable pair as a deliberate quit, but require a hold so
-    // a normal start/coin press during play cannot leave the game.
-    std::chrono::steady_clock::time_point quit_hold_start{};
 public:
     controls(){for(int n=0;n<32;n++){char p[64];std::snprintf(p,sizeof(p),"/dev/input/event%d",n);int fd=open(p,O_RDONLY|O_NONBLOCK);if(fd>=0){char name[128]={};ioctl(fd,EVIOCGNAME(sizeof(name)),name);std::fprintf(stderr,"Input %s: %s\n",p,name);fds.push_back(fd);}}}
     ~controls(){for(int fd:fds)close(fd);}
@@ -214,11 +204,12 @@ public:
         set(2,8,active(KEY_B)||active(KEY_Y)||active(KEY_DOWN));
         for(int gear=0;gear<=4;++gear)set(3,1<<gear,active(gear?KEY_1+gear-1:KEY_0));
 #else
-        set(1,4,active(KEY_A)||active(KEY_X)); // Guard
-        set(1,1,active(KEY_B)||active(KEY_Y)); // Punch
-        set(1,2,active(KEY_C)||active(KEY_Z)); // Kick
+        set(1,1,active(KEY_A)||active(KEY_X));set(1,2,active(KEY_B)||active(KEY_Y));set(1,4,active(KEY_C)||active(KEY_Z));
         set(1,0x10,active(KEY_DOWN));set(1,0x20,active(KEY_UP));set(1,0x40,active(KEY_RIGHT));set(1,0x80,active(KEY_LEFT));
 #endif
+#ifdef MODEL2_ORIGINAL
+        if(active(KEY_ESC)||active(KEY_POWER))stopping=1;
+#else
         const bool quit_combo=active(KEY_F1)&&active(KEY_F2);
         if(quit_combo){
             if(quit_hold_start==std::chrono::steady_clock::time_point{})quit_hold_start=std::chrono::steady_clock::now();
@@ -227,10 +218,14 @@ public:
         // ESC stays as a development escape. The power switch belongs to the
         // stock menu, so this frontend must not consume KEY_POWER.
         if(active(KEY_ESC))stopping=1;
+#endif
     }
 };
+#ifdef MODEL2_ORIGINAL
 class audio {
     snd_pcm_t *pcm=nullptr;
+    unsigned playback_rate=0;
+    snd_pcm_uframes_t playback_period=0,playback_buffer=0;
     // The frame loop must not wait on the device. A writer thread drains a
     // bounded queue; write() only enqueues. With the synchronous write, a
     // backed-up period added ~2.9 ms to the present-grid p95
@@ -280,9 +275,6 @@ public:
             enqueued,played,(unsigned long long)played_samples,dropped);
     }
     bool open(){
-        // Stock mode: the stock boot scripts and the menu own the mixer. Never
-        // change volume or routing when the stock menu launched us.
-        if(!std::getenv("VF2_STOCK_HOST")){
         // Match the stock gameapp's analog-codec initialization. Preserve a
         // nonzero setting; the RAM kernel commonly starts with this muted.
         snd_ctl_t *ctl=nullptr;
@@ -325,17 +317,9 @@ public:
             }
             snd_ctl_close(ctl);
         }
-        }
         const char *name=getenv("VF2_PCM");if(!name)name="default";
         int e=snd_pcm_open(&pcm,name,SND_PCM_STREAM_PLAYBACK,0);
-        unsigned buffer_us=100000;
-#ifndef MODEL2_ORIGINAL
-        if(direct) {
-            if(const char *ms=std::getenv("VF2_SOUND_BUFFER_MS"))
-                buffer_us=1000u*std::clamp(std::atoi(ms),80,220);
-        }
-#endif
-        if(e>=0)e=snd_pcm_set_params(pcm,SND_PCM_FORMAT_S16_LE,SND_PCM_ACCESS_RW_INTERLEAVED,2,44100,1,buffer_us);
+        if(e>=0)e=snd_pcm_set_params(pcm,SND_PCM_FORMAT_S16_LE,SND_PCM_ACCESS_RW_INTERLEAVED,2,44100,1,100000);
         if(e<0){std::fprintf(stderr,"ALSA: %s\n",snd_strerror(e));if(pcm)snd_pcm_close(pcm);pcm=nullptr;return false;}
         snd_pcm_hw_params_t *hp=nullptr;snd_pcm_hw_params_malloc(&hp);
         if(hp&&snd_pcm_hw_params_current(pcm,hp)>=0){
@@ -345,6 +329,7 @@ public:
             snd_pcm_hw_params_get_period_size(hp,&period,0);
             snd_pcm_hw_params_get_buffer_size(hp,&buffer);
             snd_pcm_hw_params_get_periods(hp,&periods,0);
+            playback_rate=rate;playback_period=period;playback_buffer=buffer;
             std::fprintf(stderr,"Audio: %u Hz, period %u frames, buffer %u frames, %u periods\n",
                 rate,period,buffer,periods);
         }
@@ -353,23 +338,17 @@ public:
         return true;
     }
     void set_direct(bool d){direct=d;}
+    unsigned rate()const{return playback_rate;}
+    snd_pcm_uframes_t period()const{return playback_period;}
+    snd_pcm_uframes_t buffer()const{return playback_buffer;}
 
-#ifndef MODEL2_ORIGINAL
-    // Keep a PCM reserve so a late video frame cannot starve ALSA
-    // while the board synthesizes the next block at the native sample rate.
-    std::chrono::microseconds time_until_refill()
-    {
+    snd_pcm_state_t playback_state() const {return pcm?snd_pcm_state(pcm):SND_PCM_STATE_DISCONNECTED;}
+    uint64_t recovery_epoch=0;
+    snd_pcm_sframes_t queued_frames()const{
         snd_pcm_sframes_t delay=0;
-        if(snd_pcm_delay(pcm,&delay)<0)return {};
-        static const snd_pcm_sframes_t reserve=[] {
-            const char *value=std::getenv("VF2_SOUND_RESERVE_MS");
-            const int ms=value?std::clamp(std::atoi(value),30,120):40;
-            return snd_pcm_sframes_t(ms*441/10);
-        }();
-        if(delay<=reserve)return {};
-        return std::chrono::microseconds((delay-reserve)*1000000ll/44100);
+        if(!pcm||snd_pcm_state(pcm)!=SND_PCM_STATE_RUNNING||snd_pcm_delay(pcm,&delay)<0)return -1;
+        return std::max<snd_pcm_sframes_t>(0,delay);
     }
-#endif
     // A synchronous write from the caller's thread: in detached mode that is
     // the sound worker, which owns the core the device is serviced on.
     void write_direct(const std::vector<int16_t> &block)
@@ -379,6 +358,7 @@ public:
         while(at<frames){
             snd_pcm_sframes_t n=snd_pcm_writei(pcm,block.data()+at*2,frames-at);
             if(n<0){
+                ++recovery_epoch;
                 if(n==-EPIPE)++underruns;
                 if(snd_pcm_recover(pcm,n,1)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
                 continue;
@@ -422,6 +402,13 @@ public:
             machine.on_68k_instruction = [this](u32 pc) { ++pc_hits[pc & 0xffff]; ++pc_total; };
         }
         if (trace) records.reserve(frames);
+        if(gate_stats)gate_records.reserve(frames);
+        if(delay_summary)delay_samples.reserve(frames);
+        if(clip_only&&gate_stats){
+            clip_sound.reserve(frames);
+            join_reasons.reserve(frames);
+            r106_clip::records.reserve(frames);
+        }
     }
 
     ~detached_sound() { finish(false); }
@@ -431,6 +418,27 @@ public:
         if (audible) {
             speaker.set_direct(true);
             if (!speaker.open()) return false;
+            if(gate_requested||gate_stats){
+                unsigned periods=3;
+                if(const char *value=std::getenv("DAYTONA_R106_MARGIN_PERIODS")){
+                    char *end=nullptr;
+                    const long parsed=std::strtol(value,&end,10);
+                    if(end==value||*end||parsed<1||parsed>8){
+                        std::fprintf(stderr,"R106 margin must be 1 to 8 ALSA periods\n");
+                        return false;
+                    }
+                    periods=unsigned(parsed);
+                }
+                margin=speaker.period()*periods;
+                gate_enabled=gate_requested&&speaker.rate()&&margin&&margin<speaker.buffer();
+                std::fprintf(stderr,"R106 config gate %d rate %u period %lu buffer %lu margin %lu\n",
+                    int(gate_enabled),speaker.rate(),(unsigned long)speaker.period(),
+                    (unsigned long)speaker.buffer(),(unsigned long)margin);
+            }
+        }
+        if(clip_only){
+            if(gate_enabled)r106_clip::phase=&clip_joins;
+            r106_clip::tracing=gate_stats;
         }
         worker = std::thread([this] {
             // The board is a whole-core job (synth 14.2 ms of a 17.4 ms tick).
@@ -452,11 +460,32 @@ public:
         return true;
     }
 
+    class render_scope {
+    public:
+        explicit render_scope(detached_sound *owner):sound(owner&&owner->gate_enabled&&!owner->clip_only?owner:nullptr){
+            if(sound)sound->render_phase.fetch_add(1,std::memory_order_release);
+        }
+        ~render_scope(){finish();}
+        render_scope(const render_scope &)=delete;
+        render_scope &operator=(const render_scope &)=delete;
+        void finish(){
+            if(!sound)return;
+            sound->render_phase.fetch_add(1,std::memory_order_release);
+            sound->wake_gate();
+            sound=nullptr;
+        }
+    private:
+        detached_sound *sound;
+    };
+
     bool submit(const std::vector<model2a::timed_midi_byte> &events)
     {
         {
             std::unique_lock lock(mutex);
-            if (pcm_proof) room.wait(lock, [&] { return failed || closing || queue.size() < maximum_queue; });
+            if(gate_enabled&&queue.size()>=maximum_queue){
+                interrupt_gate();
+                space_ready.wait(lock,[&]{return failed||closing||queue.size()<maximum_queue;});
+            }
             if (failed || closing) return false;
             // A playable run must not end because the worker fell behind for a
             // moment. The queue is bounded; on a stall drop the oldest tick
@@ -467,6 +496,7 @@ public:
                 ++rejected;
             }
             queue.push_back({events, queue.size()});
+            if(gate_enabled&&queue.size()>=2)interrupt_gate();
         }
         ready.notify_one();
         return true;
@@ -480,7 +510,19 @@ public:
             if (!drain) queue.clear();
         }
         ready.notify_one();
+        if(gate_enabled){
+            if(clip_only){
+                clip_shutdown.store(true,std::memory_order_release);
+                clip_joins.fetch_add(1,std::memory_order_release);
+                syscall(SYS_futex,&clip_joins,FUTEX_WAKE_PRIVATE,1,nullptr,nullptr,0);
+            }else interrupt_gate();
+        }
+        space_ready.notify_all();
         if (worker.joinable()) worker.join();
+        if(clip_only){
+            r106_clip::phase=nullptr;
+            r106_clip::tracing=false;
+        }
         return !failed;
     }
 
@@ -490,12 +532,23 @@ public:
             (unsigned long long)processed, (unsigned long long)midi_bytes, (unsigned long long)generated,
             (unsigned long long)speaker.submitted, (unsigned long long)speaker.underruns,
             (unsigned long long)speaker.errors, (unsigned long long)rejected);
-#ifndef MODEL2_ORIGINAL
-        if (run_ahead) std::fprintf(stderr, "Detached sound refill: %llu extra ticks\n",
-            (unsigned long long)refill_ticks);
-#endif
-        if(pcm_proof)std::fprintf(stderr,"Detached PCM proof: %016llx, %llu frames, %llu ticks\n",
-            (unsigned long long)pcm_hash,(unsigned long long)generated,(unsigned long long)processed);
+        for(const auto &clip:r106_clip::records)
+            std::fprintf(stderr,"R106CL %llu %lld %lld\n",(unsigned long long)clip.tick,
+                (long long)clip.begin,(long long)clip.end);
+        for(size_t i=0;i<clip_sound.size();++i){
+            const auto &row=clip_sound[i];
+            std::fprintf(stderr,"R106S %zu %lld %lld %lld\n",i+1,
+                (long long)row[0],(long long)row[1],(long long)row[2]);
+        }
+        for(size_t i=0;i<delay_samples.size();++i)
+            std::fprintf(stderr,"R106MIN %zu %ld\n",i+1,(long)delay_samples[i]);
+        for(size_t i=0;i<join_reasons.size();++i)
+            std::fprintf(stderr,"R106JOIN %zu %u\n",i+1,unsigned(join_reasons[i]));
+        for(size_t i=0;i<gate_records.size();++i){
+            const auto &r=gate_records[i];
+            std::fprintf(stderr,"R106 tick %zu %lld %ld %ld\n",i+1,
+                (long long)r.wait_ns,(long)r.before,(long)r.after);
+        }
         if (records.empty()) return;
         int64_t synth_total = 0, write_total = 0, synth_max = 0, write_max = 0;
         size_t queue_max = 0;
@@ -540,6 +593,149 @@ public:
     std::vector<observation> records;
 
 private:
+    struct gate_observation {int64_t wait_ns; snd_pcm_sframes_t before,after;};
+    static_assert(std::atomic<uint32_t>::is_always_lock_free&&sizeof(std::atomic<uint32_t>)==4);
+    alignas(4) std::atomic<uint32_t> render_phase{0};
+    const bool gate_requested=std::getenv("DAYTONA_R106_GATE")!=nullptr;
+    const bool gate_stats=std::getenv("DAYTONA_R106_STATS")!=nullptr;
+    const bool clip_only=std::getenv("DAYTONA_R106_CLIP_ONLY")!=nullptr;
+    std::vector<std::array<int64_t,3>> clip_sound;
+    alignas(4) std::atomic<uint32_t> clip_joins{0};
+    std::atomic<bool> clip_shutdown{false};
+    enum class join_reason : unsigned {control,joined,below_margin,unavailable,shutdown,time_cap};
+    std::vector<join_reason> join_reasons;
+    const bool delay_summary=std::getenv("DAYTONA_R106_DELAY_SUMMARY")!=nullptr;
+    std::vector<snd_pcm_sframes_t> delay_samples;
+
+
+    const bool robust_clip_gate=std::getenv("DAYTONA_R137_ROBUST_GATE")!=nullptr;
+    struct pcm_delay_anchor {
+        int64_t ns=0,nanoframes=0;
+        uint64_t written=0,epoch=0;
+        bool running=false;
+    } delay_anchor;
+
+    int64_t conservative_delay(snd_pcm_sframes_t driver,std::chrono::steady_clock::time_point at){
+        if(driver<0){delay_anchor={};return driver;}
+        constexpr int64_t unit=1000000000;
+        const auto ns=std::chrono::duration_cast<std::chrono::nanoseconds>(at.time_since_epoch()).count();
+        const bool running=speaker.playback_state()==SND_PCM_STATE_RUNNING;
+        const int64_t reported=int64_t(driver)*unit;
+        int64_t estimate=reported;
+        if(delay_anchor.ns&&delay_anchor.epoch==speaker.recovery_epoch&&delay_anchor.running&&running){
+            const int64_t elapsed=std::max<int64_t>(0,ns-delay_anchor.ns);
+            const int64_t written=int64_t(speaker.submitted-delay_anchor.written)*unit;
+            const int64_t drained=elapsed*speaker.rate();
+            estimate=std::clamp<int64_t>(delay_anchor.nanoframes+written-drained,0,
+                                          int64_t(speaker.buffer())*unit);
+        }
+        const auto conservative=std::min(reported,estimate);
+        // Carry fractional frames from one delay sample to the next.
+        delay_anchor={ns,conservative,speaker.submitted,speaker.recovery_epoch,running};
+        return conservative/unit;
+    }
+
+    void wait_for_clip_join(){
+        using clock=std::chrono::steady_clock;
+        using ns=std::chrono::nanoseconds;
+        const auto started=clock::now();
+        const uint32_t observed=clip_joins.load(std::memory_order_acquire);
+        const auto before=speaker.queued_frames();
+        auto after=before;
+        int64_t effective=robust_clip_gate?conservative_delay(before,clock::now()):before;
+        auto reason=join_reason::control;
+        const auto cap=started+ns(17384000);
+        if(gate_enabled){
+            for(;;){
+                if(clip_shutdown.load(std::memory_order_acquire)){
+                    reason=join_reason::shutdown;
+                    break;
+                }
+                if(after<0){
+                    reason=join_reason::unavailable;
+                    break;
+                }
+                if(snd_pcm_uframes_t(effective)<=margin){
+                    reason=join_reason::below_margin;
+                    break;
+                }
+                // Only accept a join that arrives while this tick is eligible.
+                // A tick already synthesizing cannot claim another join.
+                if(clip_joins.load(std::memory_order_acquire)!=observed){
+                    reason=join_reason::joined;
+                    break;
+                }
+
+                auto budget=(std::min<int64_t>(effective,speaker.buffer())-int64_t(margin))
+                    *1000000000/speaker.rate();
+                if(robust_clip_gate){
+                    const auto remaining=std::chrono::duration_cast<ns>(cap-clock::now()).count();
+                    if(remaining<=0){reason=join_reason::time_cap;break;}
+                    budget=std::min(budget,remaining);
+                }
+                const timespec timeout{time_t(budget/1000000000),long(budget%1000000000)};
+                syscall(SYS_futex,&clip_joins,FUTEX_WAIT_PRIVATE,observed,&timeout,nullptr,0);
+                after=speaker.queued_frames();
+                effective=robust_clip_gate?conservative_delay(after,clock::now()):after;
+            }
+        }
+        if(delay_summary){
+            const auto low=before<0?after:(after<0?before:std::min(before,after));
+            delay_samples.push_back(low);
+        }
+        if(gate_stats){
+            const auto waited=gate_enabled?std::chrono::duration_cast<ns>(clock::now()-started).count():0;
+            gate_records.push_back({waited,before,after});
+            join_reasons.push_back(reason);
+        }
+    }
+    static int64_t sound_cpu(){
+        timespec t{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);
+        return int64_t(t.tv_sec)*1000000000+t.tv_nsec;
+    }
+    bool gate_enabled=false;
+    snd_pcm_uframes_t margin=0;
+    std::vector<gate_observation> gate_records;
+    std::condition_variable space_ready;
+
+    void wake_gate(){
+        syscall(SYS_futex,&render_phase,FUTEX_WAKE_PRIVATE,1,nullptr,nullptr,0);
+    }
+    void interrupt_gate(){
+        // Bump the generation without changing the render-active parity.
+        if(render_phase.fetch_add(2,std::memory_order_release)&1)wake_gate();
+    }
+    void wait_for_render(bool backlog){
+        if(!audible||(!gate_enabled&&!gate_stats))return;
+        using clock=std::chrono::steady_clock;
+        using ns=std::chrono::nanoseconds;
+        const uint32_t observed=render_phase.load(std::memory_order_acquire);
+        if(!gate_stats&&(!(observed&1)||backlog))return;
+        const auto start=clock::now();
+        const auto before=speaker.queued_frames();
+        gate_observation observation{0,before,before};
+        if(gate_enabled&&(observed&1)&&!backlog&&before>0&&snd_pcm_uframes_t(before)>margin){
+            const auto budget=ns((std::min<int64_t>(before,speaker.buffer())-int64_t(margin))*1000000000/speaker.rate());
+            const auto deadline=start+budget;
+            const auto wait_start=clock::now();
+            bool waited=false;
+            while(render_phase.load(std::memory_order_acquire)==observed){
+                const auto remaining=std::chrono::duration_cast<ns>(deadline-clock::now()).count();
+                if(remaining<=0)break;
+                const timespec timeout{time_t(remaining/1000000000),long(remaining%1000000000)};
+                const long result=syscall(SYS_futex,&render_phase,FUTEX_WAIT_PRIVATE,observed,&timeout,nullptr,0);
+                if(result==0||errno==ETIMEDOUT||errno==EINTR)waited=true;
+                if(result<0&&errno!=EINTR)break;
+            }
+            if(waited){
+                observation.wait_ns=std::chrono::duration_cast<ns>(clock::now()-wait_start).count();
+                if(gate_stats)observation.after=speaker.queued_frames();
+            }
+        }
+        if(gate_stats)gate_records.push_back(observation);
+    }
+
     struct task {
         std::vector<model2a::timed_midi_byte> events;
         size_t queued;
@@ -559,55 +755,46 @@ private:
             }
         }
         for (;;) {
-            task next{};
-            bool refill = false;
+            task next;
+            bool backlog=false;
             {
                 std::unique_lock lock(mutex);
-                const auto has_work = [&] { return failed || closing || !queue.empty(); };
-#ifndef MODEL2_ORIGINAL
-                if (run_ahead && speaker.submitted && !speaker.errors && !has_work()) {
-                    lock.unlock();
-                    const auto wait = speaker.time_until_refill();
-                    lock.lock();
-                    refill = !ready.wait_for(lock, wait, has_work);
-                }
-#endif
-                if (!refill) {
-                    ready.wait(lock, has_work);
-                    if (failed || queue.empty()) return;
-                    next = std::move(queue.front());
-                    queue.pop_front();
-                }
+                ready.wait(lock, [&] { return closing || failed || !queue.empty(); });
+                if (failed || queue.empty()) return;
+                next = std::move(queue.front());
+                queue.pop_front();
+                backlog=!queue.empty();
             }
-            if (pcm_proof) room.notify_one();
+            if(gate_enabled)space_ready.notify_one();
+            if(clip_only)wait_for_clip_join();
+            else wait_for_render(backlog);
             const bool starve = throttle_mod && (processed % throttle_mod) < throttle_skip;
             if (starve) ++starved;
             machine.set_throttle_68k(starve);
+            const int64_t cpu_start=clip_only&&gate_stats?sound_cpu():0;
             const auto begin = clock::now();
             if (!machine.run_sound_frame(next.events)) {
                 std::lock_guard lock(mutex);
                 failed = true;
-                if (pcm_proof) room.notify_one();
+                space_ready.notify_all();
                 std::fprintf(stderr, "Detached sound rejected MIDI at tick %llu\n", (unsigned long long)processed+1);
                 return;
             }
             const auto synthesized = clock::now();
+            if(clip_only&&gate_stats)
+                clip_sound.push_back({r106_clip::ns(begin),r106_clip::ns(synthesized),sound_cpu()-cpu_start});
             const uint64_t samples = machine.m_audio_out.size()/2;
+            const uint64_t underruns_before = speaker.underruns;
             if (audible) speaker.write_direct(machine.m_audio_out);
+            if (trace_underruns && speaker.underruns != underruns_before)
+                std::fprintf(stderr, "UNDERRUN tick %llu game %llu\n",
+                    (unsigned long long)(processed+1), (unsigned long long)machine.frame_number());
             const auto written = clock::now();
-            if(pcm_proof)for(int16_t value:machine.m_audio_out){
-                const uint16_t sample=uint16_t(value);
-                pcm_hash=(pcm_hash^(sample&0xff))*1099511628211ull;
-                pcm_hash=(pcm_hash^(sample>>8))*1099511628211ull;
-            }
             machine.m_audio_out.clear();
             ++processed;
             midi_bytes += next.events.size();
             generated += samples;
-#ifndef MODEL2_ORIGINAL
-            if (refill) ++refill_ticks;
-#endif
-            if (trace && !refill) {
+            if (trace) {
                 const auto ns = [](auto span) { return std::chrono::duration_cast<std::chrono::nanoseconds>(span).count(); };
                 records.push_back({samples, speaker.submitted, speaker.underruns, speaker.errors,
                     next.events.size(), next.queued, ns(synthesized-begin), ns(written-synthesized)});
@@ -619,14 +806,12 @@ private:
     model2a machine;
     audio speaker;
     bool audible, trace;
+    // Per-underrun trace (VF2_TRACE_UNDERRUNS): print the sound tick and the game
+    // frame each time the device write runs dry, so an acceptance run can name
+    // the frames instead of only counting them.
+    const bool trace_underruns=std::getenv("VF2_TRACE_UNDERRUNS")!=nullptr;
     std::mutex mutex;
-#ifndef MODEL2_ORIGINAL
-    const bool run_ahead = audible && std::getenv("VF2_SOUND_REFILL");
-    uint64_t refill_ticks = 0;
-#endif
-    std::condition_variable ready, room;
-    const bool pcm_proof = !audible && std::getenv("VF2_SOUND_PCM_HASH");
-    uint64_t pcm_hash = 14695981039346656037ull;
+    std::condition_variable ready;
     std::deque<task> queue;
     bool failed = false, closing = false;
     uint64_t processed = 0, midi_bytes = 0, generated = 0, cycles_at_start = 0, pc_total = 0, rejected = 0, starved = 0;
@@ -634,7 +819,11 @@ private:
     std::vector<uint64_t> pc_hits;
     std::thread worker;
 };
+#else
+#include "acm_vf2_audio.h"
+#endif
 }
+#ifndef MODEL2_ORIGINAL
 // The stock menu sets the panel up before launching a game; record what it
 // gave us. Read-only: this frontend never writes the framebuffer or disp sysfs.
 static void log_fb_mode(){
@@ -674,17 +863,16 @@ static void poll_stock_menu(){
     else if(n<0&&errno!=EAGAIN&&errno!=EWOULDBLOCK&&errno!=EINTR)
         std::fprintf(stderr,"stock: menu command read errno=%d\n",errno);
 }
+#endif
+
+#ifndef MODEL2_ORIGINAL
+extern "C" int vf2_display_pace_period_ns() __attribute__((weak));
+extern "C" void vf2_mark_simulation_thread_creation(int) __attribute__((weak));
+#endif
+
 int main(int argc,char **argv){
-    // The stock menu execs this frontend with its own argv. Record it verbatim
-    // on stderr; gameapp sends that to /tmp/.game.log, which the diagnostic
-    // hooks copy to the stick.
-    std::fprintf(stderr,"vf2: stock argv:");
-    for(int a=1;a<argc;a++)std::fprintf(stderr," %s",argv[a]);
-    std::fputc('\n',stderr);
     arm_cpu_samples cpu_samples;
     std::string rom,capture,scriptpath,load_state_path,save_state_path,detached_audio;bool headless=false,mute=false,probe=false,uncapped=false,release_rom=false,release_state=false,no_sound_board=false,simulation_only=false,graphics_only=false;uint64_t frames=0,report_every=300;int rotate=0;unsigned draw_count=1,draw_period=1;
-    // The stock menu passes its own child-command socket as -d. Phase 1 keeps
-    // the inherited fd open and logs what arrives; see poll_stock_menu.
     std::vector<unsigned long long> capture_frames;
 #ifdef MODEL2_ORIGINAL
     std::string nvram_path;
@@ -717,10 +905,9 @@ int main(int argc,char **argv){
         else if(a=="--simulation-only"){simulation_only=true;mute=true;uncapped=true;}
         else if(a=="--graphics-only"){graphics_only=true;mute=true;uncapped=true;}
         else if(a=="--frames")frames=strtoull(next(),nullptr,10);else if(a=="--capture")capture=next();else if(a=="--capture-frames"){std::string v=next();size_t p=0;for(;;){size_t c=v.find(',',p);std::string tok=v.substr(p,c==std::string::npos?std::string::npos:c-p);if(!tok.empty())capture_frames.push_back(std::strtoull(tok.c_str(),nullptr,10));if(c==std::string::npos)break;p=c+1;}}else if(a=="--script")scriptpath=next();else if(a=="--rotate")rotate=atoi(next());
-        // Stock astro argv: `-b <rom> -o lcd|hdmi -d <fd> -e <n> -w <n>`.
-        // The dispatcher supplies the ROM path as the first positional
-        // argument and passes the stock options through; absorb them so they
-        // cannot be mistaken for unknown frontend flags.
+#ifdef MODEL2_ORIGINAL
+        else if(rom.empty()&&a[0]!='-')rom=a;else{std::fprintf(stderr,"Unknown argument %s\n",a.c_str());return 2;}
+#else
         else if(a=="-b"||a=="--rom-name"){next();}
         else if(a=="-o"||a=="--display"){const std::string v=next();
             // The stock menu passes either the lcd_para word or its value.
@@ -738,13 +925,16 @@ int main(int argc,char **argv){
             std::fprintf(stderr,"vf2: ignoring stock argument %s\n",a.c_str());
             if(i+1<argc&&argv[i+1][0]!='-')std::fprintf(stderr,"vf2: ignoring its value %s\n",argv[++i]);
         }
+#endif
     }
+#ifndef MODEL2_ORIGINAL
     log_fb_mode();
     if(stock_pause_fd>=0){
         int fl=fcntl(stock_pause_fd,F_GETFL,0);
         if(fl>=0)fcntl(stock_pause_fd,F_SETFL,fl|O_NONBLOCK);
         std::fprintf(stderr,"stock: menu command fd %d left open (non-blocking read)\n",stock_pause_fd);
     }
+#endif
 #ifdef MODEL2_ORIGINAL
     if((rom.empty()&&!probe)||(rotate!=0&&rotate!=90&&rotate!=180&&rotate!=270)){
         std::fprintf(stderr,"usage: daytona-acm daytona.zip [--nvram FILE] [--frames N] [--capture FILE] [--script FILE] [--rotate 0|90|180|270] [--adaptive-draw] [--uncapped] [--headless]\n       daytona-acm --probe [--headless]\n");return 2;
@@ -774,7 +964,9 @@ int main(int argc,char **argv){
     if(reduced_cadence&&(graphics_only||simulation_only||probe)){
         std::fprintf(stderr,"--draw-cadence requires normal gameplay\n");return 2;
     }
-    if(std::getenv("VF2_GUEST_COUNTS")&&(!frames||frames>1200)){std::fprintf(stderr,"Guest counting requires 1..1200 frames\n");return 2;}
+    // A checkpoint resumes at its saved frame, so --frames is an absolute end:
+    // allow a bounded in-race window after a load, not just a cold boot.
+    if(std::getenv("VF2_GUEST_COUNTS")&&(!frames||(frames>1200&&load_state_path.empty()))){std::fprintf(stderr,"Guest counting requires 1..1200 frames\n");return 2;}
     // Experiment only: the pipeline and the checkpoint loader were written with the
     // sound board held. The board's 68000/SCSP run on the simulation side and the host
     // only reads m_audio_out after the simulation job is joined, so enabling both is
@@ -846,6 +1038,25 @@ int main(int argc,char **argv){
         preload_progress.resize(state_prewarm.size());
         std::fprintf(stderr,"Atlas preload plan ready: %zu selections\n",state_prewarm.size());
     }
+    std::array<std::vector<uint64_t>,3> daytona_atlas_bank;
+#ifdef MODEL2_ORIGINAL
+    const char *daytona_preload=std::getenv("DAYTONA_ATLAS_PRELOAD");
+    bool r165_enabled=daytona_preload&&std::strcmp(daytona_preload,"1")==0;
+    if(daytona_preload&&!r165_enabled&&std::strcmp(daytona_preload,"0")){
+        std::fprintf(stderr,"DAYTONA_ATLAS_PRELOAD expects 0 or 1\n");return 2;
+    }
+    if(r165_enabled&&(!queued_gpu||!daytona_read_atlas_bank(std::getenv("DAYTONA_ATLAS_BANK"),daytona_atlas_bank))){
+        std::fprintf(stderr,"Daytona ordered atlas preload disabled: queued renderer and valid bank required\n");
+        r165_enabled=false;
+    }
+    if(r165_enabled)std::fprintf(stderr,"Daytona ordered atlas preload enabled\n");
+#else
+    constexpr bool r165_enabled=false;
+#endif
+    const bool r165_trace=std::getenv("DAYTONA_R165_LIVE_TRACE")!=nullptr;
+    int r165_last_gate=-1, r165_last_course=-1;
+    size_t r165_cursor=0, r165_total_warmed=0;
+    bool r165_suspend=false;
     render_timing timing;
     if(timing.serialized&&!timing.enabled){std::fprintf(stderr,"Serialized GPU passes require render-stage timing\n");return 2;}
     gpu_frame_queue gpu_queue;
@@ -878,6 +1089,9 @@ int main(int argc,char **argv){
     }
     const char *frame_trace_path=std::getenv("VF2_FRAME_TRACE");
     const bool trace_sim_waits=frame_trace_path&&std::getenv("VF2_TRACE_SIM_WAITS");
+    const bool tgp_state_probe=std::getenv("VF2_TGP_STATE_PROBE")!=nullptr;
+    // Probe only: a sampler window per frame instead of one per report block.
+    const bool sample_each_frame=std::getenv("VF2_CPU_SAMPLE_EACH_FRAME")!=nullptr;
     std::unique_ptr<detached_sound> detached;
 #ifdef MODEL2_ORIGINAL
     model2a machine(std::move(roms),coverage_path.empty());
@@ -1010,17 +1224,36 @@ int main(int argc,char **argv){
         return true;
     };
     bool canvas_ready=false,canvas_drawn=false;
+    // R15: the slot whose 3D target holds the canvas being presented. A repeat
+    // frame keeps the previous drawn slot instead of its own.
+    int canvas_slot=0;
+    // Render-skip (VF2_SKIP_REPEAT_FRAMES): when every render input counter is
+    // unchanged from the last presented frame, present its canvas again instead
+    // of preparing and submitting the same scene. The counters are read after
+    // the simulation joins and before the next one launches.
+    model2a::render_inputs presented_inputs{};
+    bool have_presented_inputs=false,presented_canvas=false,presented_separate=false;
+    uint64_t repeated_frames=0;
     auto layers=[&](gpu3d_frame &frame){
         if(!canvas_ready)return;
         frame.layers=tile_gpu.get();
-        frame.underlay=[](void *p,bool clear_depth){
-            auto *tiles=static_cast<gpu2d*>(p);
-            return tiles->paint(0,0,true,true,clear_depth)&&tiles->paint(1,0,true,false);
-        };
+        frame.underlay=[](void *p){auto *tiles=static_cast<gpu2d*>(p);return tiles->paint(0,0,true,true)&&tiles->paint(1,0,true,false);};
         frame.overlay=[](void *p){return static_cast<gpu2d*>(p)->paint(2,0,true,false);};
     };
+    // Probe only (VF2_SIM_GAP): the serial window between the end of the
+    // simulation job and the launch of the next one, per frame, in ns since
+    // gap_origin (a fixed point; only differences are used). ss/se are written
+    // by the simulation thread, the rest by the main thread; one line per
+    // drawn frame is printed at the end of the tick.
+    const bool sim_gap_trace=std::getenv("VF2_SIM_GAP")!=nullptr;
+    const auto gap_origin=clock::now();
+    auto gap_since=[&](clock::time_point t){return std::chrono::duration_cast<std::chrono::nanoseconds>(t-gap_origin).count();};
+    int64_t gap_ss=0,gap_se=0,gap_ss_tick=-1;
+    struct sim_gap_row{long long tick=0,fs=0,ss=0,se=0,jn=0,ps=0,pe=0,cs=0,ce=0,nx=0,sw=0;};
+    sim_gap_row gap_row;
     model2a::gpu3d_hook hook=[&](model2_video &video,int picture){
         const auto start=clock::now();
+        if(sim_gap_trace)gap_row.cs=gap_since(start);
         video.gpu_rams(rams);
         if(share_camera_colors)snapshot.capture(rams);
         camera_pending=video.capture_camera_picture(picture,camera_scene,
@@ -1029,6 +1262,7 @@ int main(int argc,char **argv){
         if(snapshot_render){
             if(share_camera_colors)shared_color_frames+=camera_pending&&camera_scene.has_shared_compact();
             else snapshot.capture(rams);
+            if(sim_gap_trace)gap_row.ce=gap_since(clock::now());
             snapshot_pending=true;scene_capture_ms+=milliseconds(start);return true;
         }
         gpu->set_rams(rams);
@@ -1079,22 +1313,21 @@ int main(int argc,char **argv){
     // the sleep makes the interval tick_period + swap jitter instead of
     // tick_period + frame work jitter.
     const bool present_at_tick=std::getenv("VF2_PRESENT_AT_TICK")!=nullptr;
-#ifdef MODEL2_ORIGINAL
-    const bool post_swap_fence=queued_gpu&&std::getenv("DAYTONA_POST_SWAP_FENCE");
-    const bool pace_preflush=present_at_tick&&post_swap_fence&&std::getenv("DAYTONA_PACE_PREFLUSH");
-    const bool move_sim_launch=std::getenv("DAYTONA_MOVE_ON_SIM_DISPATCH")!=nullptr;
-    cpu_set_t original_launch_mask{}, launch_mask{};
-    unsigned moved_sim_launches=0;
-    if(move_sim_launch){
-        if(simulation_core<0||!simulation_share||
-           sched_getaffinity(0,sizeof(original_launch_mask),&original_launch_mask)||
-           !CPU_ISSET(simulation_core,&original_launch_mask)||CPU_COUNT(&original_launch_mask)<2)
-            return 2;
-        launch_mask=original_launch_mask;
-        CPU_CLR(simulation_core,&launch_mask);
+    const bool repeat_enabled=std::getenv("VF2_SKIP_REPEAT_FRAMES")!=nullptr;
+    const bool repeat_trace=std::getenv("VF2_TRACE_REPEAT")!=nullptr;
+    const bool trace_input_time=std::getenv("VF2_TRACE_INPUT_TIME")!=nullptr;
+    const bool z80_slice_stats=std::getenv("VF2_Z80_SLICE_STATS")!=nullptr;
+#if defined(VF2_SCHED_DIAGNOSTICS)
+    const bool sched_tick_stats=std::getenv("VF2_SCHED_PER_TICK")!=nullptr;
+    // A whole run of per-tick lines costs an fprintf per frame on the render
+    // thread, which distorts exactly the stage timings these runs measure.
+    // VF2_SCHED_PER_TICK_FRAMES=lo-hi keeps the diagnostics to that window.
+    uint64_t sched_tick_first=0,sched_tick_last=~uint64_t(0);
+    if(const char *window=std::getenv("VF2_SCHED_PER_TICK_FRAMES")){
+        const char *dash=std::strchr(window,'-');
+        sched_tick_first=std::strtoull(window,nullptr,10);
+        sched_tick_last=dash?std::strtoull(dash+1,nullptr,10):sched_tick_first;
     }
-#else
-    constexpr bool post_swap_fence=false;
 #endif
     // Wake-up latency from sleep_until is the remaining cadence jitter once the
     // swap is on the grid (build/acm/present-times). Sleeping short of the
@@ -1122,8 +1355,21 @@ int main(int argc,char **argv){
     // host frame counter there so scripted inputs resume at the right tick
     // instead of replaying the coin/start/menu presses mid-race.
     auto began=clock::now();auto next_tick=began;uint64_t f=load_state_path.empty()?0:machine.frame_number(),presented=0;bool captured=false;
+    // A checkpoint starts the counter at its saved frame; the sound worker's
+    // records and the trace rows still count the ticks this process ran.
+    const uint64_t first_frame=f;
     auto since=[](auto end,auto start){return std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count();};
     double phase_ms[6]={};auto window_began=began;std::vector<uint32_t> capture_pixels;
+#ifdef MODEL2_ORIGINAL
+    const bool verify_midi=std::getenv("DAYTONA_VERIFY_MIDI")!=nullptr;
+    uint64_t midi_fingerprint=14695981039346656037ull;
+    const auto hash_midi_value=[&](uint64_t value,unsigned bytes){
+        for(unsigned i=0;i<bytes;++i){
+            midi_fingerprint=(midi_fingerprint^(value&255))*1099511628211ull;
+            value>>=8;
+        }
+    };
+#endif
     double simulation_job_ms=0,simulation_task_ms=0;uint64_t simulation_tasks=0;
     std::vector<model2a::timed_midi_byte> midi;
     if(detached)midi.reserve(64);
@@ -1168,6 +1414,15 @@ int main(int argc,char **argv){
         const auto cpu_before=trace_sim_waits?thread_cpu_ns():0;
         if(detached){
             machine.run_frame_capturing_midi(midi);
+#ifdef MODEL2_ORIGINAL
+            if(verify_midi){
+                hash_midi_value(midi.size(),8);
+                for(const auto &event:midi){
+                    hash_midi_value(event.offset_attoseconds,8);
+                    hash_midi_value(event.value,1);
+                }
+            }
+#endif
             audio_queued=detached->submit(midi);
         }else machine.run_frame();
         if(trace_video){
@@ -1176,6 +1431,12 @@ int main(int argc,char **argv){
         }
     };
     background_job simulation_job;bool simulation_pending=false;
+#ifndef MODEL2_ORIGINAL
+    bool simulation_thread_started=false;
+#endif
+    // R15 latency probe: the input sample that the simulation producing frame
+    // N consumed, paired with N's fence signal and swap in the queue.
+    int64_t last_input_ns=0;uint64_t last_input_frame=~0ull;
     auto inputs=[&](uint64_t frame){
 #ifdef MODEL2_ORIGINAL
         const auto &samples=machine.m_audio_out;
@@ -1197,34 +1458,70 @@ int main(int argc,char **argv){
         machine.m_driving_analog={uint8_t(steering),uint8_t(accelerator),uint8_t(brake)};
         for(unsigned gear=0;gear<=4;++gear)if(!(machine.m_sw&(1<<gear)))machine.m_driving_gear=gear;
 #endif
+        last_input_frame=frame+1;
+        last_input_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now().time_since_epoch()).count();
     };
     if(pipeline)std::fprintf(stderr,"Pipeline: next simulation overlaps current %s; CPU phase reports remaining wait\n",snapshot_render?"render preparation and presentation":"presentation");
     if(std::getenv("VF2_CPU_SAMPLES_RENDER")&&!cpu_samples.start_thread())return 1;
     for(;!stopping&&(!frames||f<frames);f++){
+#ifndef MODEL2_ORIGINAL
         poll_stock_menu();
+#endif
         timing.begin();
+        const int gpu_slot=0;
+        const int64_t probe_cpu_start=r15_probe?thread_cpu_ns():0;
+        const int64_t frame_input_ns=(last_input_frame==f)?last_input_ns:0;
         auto phase=clock::now();
         const auto frame_start=phase;
+        if(sim_gap_trace){gap_row=sim_gap_row{};gap_row.tick=(long long)f+1;gap_row.fs=since(frame_start,gap_origin);}
         bool waited_for_worker=false;
         auto mark=[&](int i){auto now=clock::now();phase_ms[i]+=std::chrono::duration<double,std::milli>(now-phase).count();phase=now;};
         if(!graphics_only){
-            if(simulation_pending){simulation_job.wait();simulation_pending=false;simulation_task_ms+=simulation_job_ms;++simulation_tasks;waited_for_worker=true;}
+            if(simulation_pending){simulation_job.wait();simulation_pending=false;simulation_task_ms+=simulation_job_ms;++simulation_tasks;waited_for_worker=true;
+                if(sim_gap_trace){gap_row.jn=since(clock::now(),gap_origin);gap_row.ss=gap_ss;gap_row.se=gap_se;}}
             else simulate();
             if(!audio_queued)return 1;
         }
+        machine.report_tgp_service_frame(stderr);
+        if(tgp_state_probe&&machine.frame_number()==4400)machine.report_tgp_service_state(stderr);
         mark(0);timing.mark(render_timing::simulation);
-        if(std::getenv("VF2_CHECK_TRACE")){
+#if defined(VF2_SCHED_DIAGNOSTICS)
+        if(sched_tick_stats){
+            const auto st=machine.take_scheduler_stats();
+            if(f+1>=sched_tick_first&&f+1<=sched_tick_last){
+                std::fprintf(stderr,"SCHEDTICK tick %llu game %llu slices %llu passes %llu scans %llu sync %llu single %llu batch %llu",
+                    (unsigned long long)(f+1),(unsigned long long)machine.frame_number(),
+                    (unsigned long long)st.slices,(unsigned long long)st.passes,(unsigned long long)st.head_scans,
+                    (unsigned long long)st.sync_calls,(unsigned long long)st.single_line,(unsigned long long)st.batched_line);
+                for(size_t i=0;i<model2a::scheduler_tick_stats::MAX_CPUS;i++)
+                    std::fprintf(stderr," c%zu %llu/%llu/%llu/%llu/%llu/%u",
+                        i,(unsigned long long)st.visits[i],(unsigned long long)st.dispatches[i],
+                        (unsigned long long)st.budget[i],(unsigned long long)st.advanced[i],
+                        (unsigned long long)st.early[i],unsigned(st.p50[i]));
+                for(size_t i=0;i<model2a::scheduler_tick_stats::MAX_TIMERS;i++)
+                    if(st.adjusted[i]||st.fired[i])
+                        std::fprintf(stderr," t%zu %llu/%llu",i,(unsigned long long)st.adjusted[i],(unsigned long long)st.fired[i]);
+                std::fputc('\n',stderr);
+            }
+        }
+#endif
+        if(z80_slice_stats){
+            const auto st=machine.take_z80_slice_stats();
+            std::fprintf(stderr,"Z80SLICE tick %llu game %llu slices %llu budget %llu p50 %u fastcalls %llu fastticks %llu fallback %llu\n",
+                (unsigned long long)(f+1),(unsigned long long)machine.frame_number(),
+                (unsigned long long)st.slices,(unsigned long long)st.budget,unsigned(st.p50),
+                (unsigned long long)st.fast_calls,(unsigned long long)st.fast_ticks,
+                (unsigned long long)(st.budget-st.fast_ticks));
+        }
+#ifdef MODEL2_ORIGINAL
+        if(g_check_trace){
             // Before anything is drawn: what the simulation alone made of the RAM.
             const auto &w=machine.workram();
-            std::fprintf(stderr,"CHECKPRE tick %llu game %llu ip %08x tgppc %04x",
-                (unsigned long long)(f+1),(unsigned long long)machine.frame_number(),machine.cpu().ip(),machine.tgp().pc());
-#ifdef MODEL2_ORIGINAL
-            std::fprintf(stderr," gear %u ana %u,%u,%u",unsigned(machine.m_driving_gear),
-                unsigned(machine.m_driving_analog[0]),unsigned(machine.m_driving_analog[1]),unsigned(machine.m_driving_analog[2]));
-#endif
-            std::fprintf(stderr," work %016llx\n",
+            std::fprintf(stderr,"CHECKPRE tick %llu game %llu ip %08x tgppc %04x gear %u ana %u,%u,%u work %016llx\n",
+                (unsigned long long)(f+1),(unsigned long long)machine.frame_number(),machine.cpu().ip(),machine.tgp().pc(),
+                unsigned(machine.m_driving_gear),unsigned(machine.m_driving_analog[0]),unsigned(machine.m_driving_analog[1]),unsigned(machine.m_driving_analog[2]),
                 (unsigned long long)m2::state_hash(w.data(),w.size()));
-            if(std::getenv("VF2_CHECK_REGIONS")){
+            if(g_check_regions){
                 std::fprintf(stderr,"REG");
                 const size_t n=16,per=(w.size()+n-1)/n;
                 for(size_t i=0;i<n;i++){
@@ -1233,6 +1530,23 @@ int main(int argc,char **argv){
                 }
                 std::fputc('\n',stderr);
             }
+        }
+#endif
+        if(g_check_trace_geometry&&model2a::check_frame_window(f+1)){
+            // Probe only: the geometry state the renderer would use for this
+            // frame, so we can tell whether a light simulation tick changed the
+            // displayed image at all.
+            std::vector<uint8_t> geometry;machine.video().save_geometry(geometry);
+            std::fprintf(stderr,"CHECKGEO tick %llu game %llu geo %016llx",
+                (unsigned long long)(f+1),(unsigned long long)machine.frame_number(),
+                (unsigned long long)m2::state_hash(geometry.data(),geometry.size()));
+            if(g_render_input_hash){
+                // Probe only: a hash per render input group, so a light frame can
+                // be shown to have the same inputs as the frame before it.
+                const auto in=machine.render_input_hashes();
+                for(size_t i=0;i<in.size();i++)std::fprintf(stderr," ri%zu %016llx",i,(unsigned long long)in[i]);
+            }
+            std::fputc('\n',stderr);
         }
         const auto wait_ns=since(phase,frame_start);
         const auto simulation_ns=waited_for_worker?int64_t(simulation_job_ms*1000000):wait_ns;
@@ -1246,22 +1560,19 @@ int main(int argc,char **argv){
             if(!pipeline||next_launched)return;
             next_launched=true;
             inputs(f);
+            const long long gap_tick=(long long)f;
+            if(trace_input_time)std::fprintf(stderr,"INPUTCALL tick %llu game %llu ns %lld\n",
+                (unsigned long long)(f+1),(unsigned long long)machine.frame_number(),
+                (long long)since(clock::now(),began));
             if(!stopping&&(!frames||f+1<frames)){
                 if(early_tiles){
                     tile_capture=model2a::vblank_tiles::unavailable;
                     tile_renderer_idle.store(false,std::memory_order_relaxed);
                 }
-#ifdef MODEL2_ORIGINAL
-                // Publishing a FIFO worker on the caller's core can preempt
-                // the caller before it continues to camera projection.
-                const bool move_launch=move_sim_launch&&sched_getcpu()==simulation_core;
-                if(move_launch){
-                    if(sched_setaffinity(0,sizeof(launch_mask),&launch_mask)){
-                        std::perror("simulation launch affinity");
-                        std::abort();
-                    }
-                    ++moved_sim_launches;
-                }
+                if(sim_gap_trace){gap_row.nx=since(clock::now(),gap_origin);}
+#ifndef MODEL2_ORIGINAL
+                if(!simulation_thread_started&&vf2_mark_simulation_thread_creation)
+                    vf2_mark_simulation_thread_creation(1);
 #endif
                 simulation_job.start([&]{
                     static thread_local bool pinned=false;
@@ -1277,16 +1588,19 @@ int main(int argc,char **argv){
                         // frames, so they run in the gap.
                         sched_param param{};param.sched_priority=simulation_prio;
                         if(pthread_setschedparam(pthread_self(),SCHED_FIFO,&param))std::perror("simulation priority");
+#ifdef MODEL2_ORIGINAL
+                        else acm_register_simulation_thread();
+#endif
                         prioritized=true;
                     }
                     if(!sample_geometry&&!cpu_samples.start_thread())std::abort();
+                    if(sim_gap_trace){gap_ss=since(clock::now(),gap_origin);gap_ss_tick=(long long)gap_tick;}
                     auto start=clock::now();simulate();simulation_job_ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();
                 });
-#ifdef MODEL2_ORIGINAL
-                if(move_launch&&sched_setaffinity(0,sizeof(original_launch_mask),&original_launch_mask)){
-                    std::perror("simulation launch affinity restore");
-                    std::abort();
-                }
+#ifndef MODEL2_ORIGINAL
+                if(!simulation_thread_started&&vf2_mark_simulation_thread_creation)
+                    vf2_mark_simulation_thread_creation(0);
+                simulation_thread_started=true;
 #endif
                 simulation_pending=true;
             }
@@ -1297,7 +1611,6 @@ int main(int argc,char **argv){
         // Reversible diagnostic: --capture-frames N,M,... forces a draw and writes
         // capture_path.NNNNNN.png at each listed frame, for exact-pixel A/B at
         // specific busy frames. Only active when the flag is passed.
-        bool fence_after_swap=false;
         const bool frame_capture=!capture.empty()&&!capture_frames.empty()&&
             std::find(capture_frames.begin(),capture_frames.end(),(unsigned long long)(f+1))!=capture_frames.end();
 #ifdef MODEL2_ORIGINAL
@@ -1311,11 +1624,53 @@ int main(int argc,char **argv){
 #else
         const bool skip_draw=reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count&&!(capture_tick||frame_capture);
 #endif
+        int r165_gate=-1,r165_course=-1,r165_mode=-1;
+        std::chrono::nanoseconds r165_self{};
+        if(r165_enabled||r165_trace){
+            // Simulation has handed off this tick and has not been launched
+            // for the next one. Read the board's published course and mode.
+            const auto &ram=machine.workram();
+            const auto mode=ram[0x10a0], course=ram[0x1460];
+            r165_mode=mode;
+            if(course<daytona_atlas_bank.size()){
+                const bool beginner_rolling=course==0&&mode>=19&&mode<=22&&ram[0x1854]==1;
+                if(mode==19||mode==20||beginner_rolling)r165_gate=0;
+                else if(mode==5&&ram[0x1092]==0)r165_gate=1;
+                if(r165_gate>=0)r165_course=course;
+            }
+            if(r165_gate!=r165_last_gate||r165_course!=r165_last_course){
+                if(r165_trace)std::fprintf(stderr,"R165GATE %llu %d %d %u %u cursor %zu\n",
+                    (unsigned long long)(f+1),r165_gate,r165_course,unsigned(mode),unsigned(ram[0x1854]),r165_cursor);
+                if(r165_gate>=0){r165_cursor=0;r165_suspend=false;}
+                r165_last_gate=r165_gate;
+                r165_last_course=r165_course;
+            }
+        }
+        if(r165_trace&&r165_gate>=0)
+            std::fprintf(stderr,"R165PHASE %llu %d %d\n",(unsigned long long)(f+1),r165_mode,r165_course);
+        const bool r165_need_bank=r165_enabled&&r165_gate>=0&&!r165_suspend&&gpu_queue.depth()==1&&
+            r165_cursor<daytona_atlas_bank[r165_course].size();
+        bool r165_snapshot_ready=false;
+        // Use the available render snapshot, or take one before the
+        // next simulation starts when there are no 3D packets.
+        auto capture_atlas_inputs=[&](){
+            if(!snapshot_pending){
+                gpu3d_rams live{};
+                machine.video().gpu_rams(live);
+                snapshot.capture(live);
+            }
+            r165_snapshot_ready=true;
+        };
+        const auto frame_inputs=machine.current_render_inputs();
+        const bool render_repeat=repeat_enabled&&!skip_draw&&!capture_tick&&
+            have_presented_inputs&&presented_canvas&&frame_inputs==presented_inputs;
+        if(repeat_trace)std::fprintf(stderr,"REPEAT tick %llu rep %d\n",(unsigned long long)(f+1),render_repeat?1:0);
         if(!simulation_only&&!skip_draw){
         model2a::picture_parts parts;
         canvas_drawn=false;
         snapshot_pending=false;
         const auto parts_start=clock::now();
+        if(sim_gap_trace)gap_row.ps=since(parts_start,gap_origin);
         if(tile_capture==model2a::vblank_tiles::decoded){
             // The prior frame and the simulation job have both joined.
             // Preserve the descriptor when retrying an early validation decline.
@@ -1326,8 +1681,15 @@ int main(int argc,char **argv){
         }
         canvas_ready=tile_capture==model2a::vblank_tiles::staged;
         const auto *capture_tiles=tile_gpu&&tile_capture!=model2a::vblank_tiles::decoded?&tile_hook:nullptr;
-        bool separate=machine.render_parts(-1,nullptr,0,false,parts,&hook,true,false,capture_tiles,tile_capture);
-        if(std::getenv("VF2_CHECK_TRACE")){
+        // A repeat does no render preparation: its inputs are the previous
+        // frame's, whose canvas is still the target. Start the next simulation
+        // now, so the whole tick overlaps a present that has no work to do.
+        if(render_repeat&&r165_need_bank)capture_atlas_inputs();
+        if(render_repeat)next_simulation();
+        bool separate=presented_separate;
+        if(!render_repeat){
+        separate=machine.render_parts(-1,nullptr,0,false,parts,&hook,true,false,capture_tiles,tile_capture);
+        if(g_check_trace){
             const auto &w=machine.workram();
             std::fprintf(stderr,"CHECK tick %llu game %llu shown %d polys %d separate %d has3d %d gpu3d %d cam %d mode %u gws %08x grs %08x work %016llx\n",
                 (unsigned long long)(f+1),(unsigned long long)machine.frame_number(),machine.video().shown_index(),
@@ -1335,8 +1697,11 @@ int main(int argc,char **argv){
                 machine.geo_write_start(),machine.geo_read_start(),
                 (unsigned long long)m2::state_hash(w.data(),w.size()));
         }
+        }
+        if(!render_repeat&&r165_need_bank)capture_atlas_inputs();
+        if(sim_gap_trace)gap_row.pe=since(clock::now(),gap_origin);
         parts_ms+=milliseconds(parts_start);timing.mark(render_timing::capture);
-        if(!state_prewarm.empty()){
+        if(!render_repeat&&!state_prewarm.empty()){
             const uint64_t tick=f+1;
             const auto &work=machine.workram();
             const std::array<unsigned,5> identity{machine.game_mode(),work[vf2net::STAGE],
@@ -1379,7 +1744,7 @@ int main(int argc,char **argv){
                 }
                 for(const auto &tile:batch)state_keys.push_back(tile.key);
                 if(!snapshot_pending)snapshot.capture(live);
-                if(!gpu_queue.drain())return 1;
+                for(int s=0;s<gpu_queue.depth();++s)if(!gpu_queue.drain(s,0,f))return 1;
                 if(!gles2_prewarm_atlas(*gpu,snapshot.rams(),state_keys.data(),state_keys.size())){
                     std::fprintf(stderr,"Atlas state preload stopped at tick %llu\n",(unsigned long long)tick);
                     progress.batch=recipe.batches.size();
@@ -1395,18 +1760,25 @@ int main(int argc,char **argv){
         }
         if(timing.enabled&&queued_gpu)timing.fence(0,gpu_queue.pending_status());
         if(separate&&parts.has3d&&!parts.gpu3d)separate=false;
-        if(separate&&snapshot_pending){
+        if(separate&&snapshot_pending&&!render_repeat){
             next_simulation();
             if(check_mesh_handoff&&(!camera_pending||!verify_mesh_handoff())){
                 std::fprintf(stderr,"Invalid native mesh handoff\n");
                 return 1;
             }
+#ifdef MODEL2_ORIGINAL
+            detached_sound::render_scope sound_scope(queued_gpu?detached.get():nullptr);
+#endif
+            static const bool fuse_projection=std::getenv("DAYTONA_R96_FUSED")!=nullptr;
+            bool fused=false;
             bool packed_projection=false;
             if(camera_pending){
                 const auto start=clock::now();
-                const bool direct=std::getenv("VF2_DIRECT_PROJECTION")!=nullptr;
-                packed_projection=use_projected_stream&&direct&&camera_scene.prepare_projected(projected);
-                if(!packed_projection)camera_scene.prepare(polygons,direct);
+                const bool direct=g_direct_projection;
+                fused=fuse_projection&&queued_gpu&&!draw_mesh&&!check_mesh_handoff&&use_projected_stream&&direct&&
+                    camera_scene.begin_projected();
+                packed_projection=!fused&&use_projected_stream&&direct&&camera_scene.prepare_projected(projected);
+                if(!fused&&!packed_projection)camera_scene.prepare(polygons,direct);
                 camera_prepare_ms+=milliseconds(start);
             }
             timing.mark(render_timing::camera);
@@ -1431,9 +1803,16 @@ int main(int argc,char **argv){
                 }
             }
             gpu3d_frame frame;frame.w=vf2_render_target_size().w;frame.h=vf2_render_target_size().h;layers(frame);
+            frame.resident_tick=f+1;
             if(draw_mesh&&camera_pending)frame.mesh_scene=&camera_scene;
             if(queued_gpu){
                 const auto packet_start=clock::now();
+                if(fused&&!gles2_prepare_fused(*gpu,camera_scene,frame,snapshot.rams())){
+                    fused=false;
+                    packed_projection=camera_scene.prepare_projected(projected);
+                    if(!packed_projection)camera_scene.prepare(polygons,g_direct_projection);
+                }
+                if(fused)++projected_frames;
                 if(packed_projection){
                     ++projected_frames;
                     full_projected_bytes+=projected.polygons.size()*sizeof(gpu3d_poly);
@@ -1445,51 +1824,65 @@ int main(int argc,char **argv){
                         packed_projection=false;
                     }
                 }
-                if(!packed_projection&&!gpu->prepare_frame_cpu(polygons.data(),polygons.size(),frame,snapshot.rams()))return 1;
+                if(!fused&&!packed_projection&&!gpu->prepare_frame_cpu(polygons.data(),polygons.size(),frame,snapshot.rams()))return 1;
+    #ifdef MODEL2_ORIGINAL
+            sound_scope.finish();
+#endif
                 packet_prepare_ms+=milliseconds(packet_start);timing.mark(render_timing::packets);
                 if(timing.enabled)timing.fence(2,gpu_queue.pending_status());
-                if(!gpu_queue.drain()){std::fprintf(stderr,"Queued renderer drain failed\n");return 1;}
+                if(!gpu_queue.drain(gpu_slot,1,f)){std::fprintf(stderr,"Queued renderer drain failed\n");return 1;}
                 timing.mark(render_timing::prior_gpu);
                 if(canvas_ready&&!tile_gpu->upload()){std::fprintf(stderr,"Queued renderer upload failed\n");return 1;}
                 timing.mark(render_timing::tile_upload);
             }
             const auto submit_start=clock::now();
             gpu->set_rams(snapshot.rams());
-            const bool submitted=packed_projection?gles2_submit_projected(*gpu,projected,frame,0):
-                gpu->submit(polygons.data(),polygons.size(),frame,0);
+            const bool submitted=fused?gles2_submit_fused(*gpu,camera_scene,frame,gpu_slot):
+                packed_projection?gles2_submit_projected(*gpu,projected,frame,gpu_slot):
+                gpu->submit(polygons.data(),polygons.size(),frame,gpu_slot);
             if(!submitted){std::fprintf(stderr,"Snapshot renderer submission failed\n");return 1;}
             submit_ms+=milliseconds(submit_start);timing.mark(render_timing::submit);
             if(timing.serialized)glFinish();
             timing.mark(render_timing::gpu_3d);
             if(canvas_ready)canvas_drawn=true;
+            canvas_slot=gpu_slot;
         }
+        // A repeat keeps the canvas painted for the previous frame; its inputs
+        // are unchanged, so the target still holds exactly this picture. The
+        // staged tiles are still uploaded: the staging ring is one frame deep,
+        // and paint() is what draws them, not upload().
+        if(render_repeat&&canvas_ready&&queued_gpu){
+            if(!gpu_queue.drain(gpu_slot,2,f)||!tile_gpu->upload())return 1;
+        }
+        if(render_repeat)canvas_drawn=true;
         if(separate&&canvas_ready&&!canvas_drawn){
-            if(queued_gpu&&(!gpu_queue.drain()||!tile_gpu->upload()))return 1;
-            next_simulation();uintptr_t target=reinterpret_cast<uintptr_t>(gpu->target_handle(0));
+            if(queued_gpu&&(!gpu_queue.drain(gpu_slot,3,f)||!tile_gpu->upload()))return 1;
+            next_simulation();uintptr_t target=reinterpret_cast<uintptr_t>(gpu->target_handle(gpu_slot));
             if(!tile_gpu->paint(0,target,true,true)||!tile_gpu->paint(1,target,true,false)||!tile_gpu->paint(2,target,true,false)){std::fprintf(stderr,"Tile canvas failed\n");return 1;}
-            canvas_drawn=true;
+            canvas_drawn=true;canvas_slot=gpu_slot;
         }
         mark(1);
+        const int present_slot=canvas_drawn?canvas_slot:gpu_slot;
         if(separate){
             next_simulation();
-            gpu->settle();mark(2);display.begin(egl.width,egl.height,rotate,canvas_drawn);
+            gpu->settle();mark(2);display.begin(egl.width,egl.height,rotate);
             constexpr int pad=model2a::picture_parts::PAD;
-            if(canvas_drawn)display.canvas(GLuint(reinterpret_cast<uintptr_t>(gpu->target_handle(0))),true);
+            if(canvas_drawn)display.canvas(GLuint(reinterpret_cast<uintptr_t>(gpu->target_handle(present_slot))),true);
             else {
             if(parts.gpu2d){
                 display.image(GLuint(tile_gpu->target_handle(0)),0,0,496,384,false,true);
                 display.image(GLuint(tile_gpu->target_handle(1)),0,0,496,384,false,true);
             }
-            if(parts.backdrop)display.image(display.upload(0,parts.backdrop,parts.w+2*pad,384+2*pad),-parts.bdx-pad,-parts.bdy-pad,parts.w+2*pad,384+2*pad,true);
-            if(parts.mid)display.image(display.upload(1,parts.mid,parts.w,384),0,0,496,384,true);
-            if(parts.gpu3d&&parts.has3d)display.image(GLuint(reinterpret_cast<uintptr_t>(gpu->target_handle(0))),0,0,496,384,false);
-            if(parts.top)display.image(display.upload(2,parts.top,parts.w,384),0,0,496,384,true);
+            if(parts.backdrop)display.image(display.upload(gpu_slot,0,parts.backdrop,parts.w+2*pad,384+2*pad),-parts.bdx-pad,-parts.bdy-pad,parts.w+2*pad,384+2*pad,true);
+            if(parts.mid)display.image(display.upload(gpu_slot,1,parts.mid,parts.w,384),0,0,496,384,true);
+            if(parts.gpu3d&&parts.has3d)display.image(GLuint(reinterpret_cast<uintptr_t>(gpu->target_handle(gpu_slot))),0,0,496,384,false);
+            if(parts.top)display.image(display.upload(gpu_slot,2,parts.top,parts.w,384),0,0,496,384,true);
             if(parts.gpu2d)display.image(GLuint(tile_gpu->target_handle(2)),0,0,496,384,false,true);
             }
         }else{
             if(camera_packets){std::fprintf(stderr,"Camera packet composition unavailable\n");return 1;}
-            if(queued_gpu&&!gpu_queue.drain())return 1;
-            const auto &picture=machine.render();display.begin(egl.width,egl.height,rotate);display.image(display.upload(3,picture.data(),picture.width(),picture.height()),0,0,496,384,true);
+            if(queued_gpu&&!gpu_queue.drain(present_slot,4,f))return 1;
+            const auto &picture=machine.render();display.begin(egl.width,egl.height,rotate);display.image(display.upload(present_slot,3,picture.data(),picture.width(),picture.height()),0,0,496,384,true);
             next_simulation();
         }
         display.end();
@@ -1498,13 +1891,9 @@ int main(int argc,char **argv){
         timing.mark(render_timing::composite);
         if(timing.serialized)glFinish();
         timing.mark(render_timing::gpu_composite);
-        // Swapping submits the current context's work. Create the completion
-        // fence afterward, before any next-frame texture use.
-        fence_after_swap=post_swap_fence&&!capture_tick&&!frame_capture;
-        if(queued_gpu){
-            if(!fence_after_swap&&!gpu_queue.end_frame())return 1;
-        }else if(std::getenv("VF2_SYNC_GPU"))glFinish();
-        if(!fence_after_swap)timing.mark(render_timing::flush);
+        if(queued_gpu){if(!gpu_queue.end_frame(gpu_slot,f,frame_input_ns))return 1;}
+        else if(g_sync_gpu)glFinish();
+        timing.mark(render_timing::flush);
         if(capture_tick||frame_capture){
             std::vector<uint32_t> px(size_t(egl.width)*egl.height);std::vector<uint8_t> bytes(px.size()*4);
             glReadPixels(0,0,egl.width,egl.height,GL_RGBA,GL_UNSIGNED_BYTE,bytes.data());
@@ -1518,29 +1907,71 @@ int main(int argc,char **argv){
             if(!egl.swap()){std::fprintf(stderr,"EGL swap failed: %x\n",eglGetError());return 1;}
             ++presented;
             mark(4);swapped=phase;timing.mark(render_timing::swap);
-            if(fence_after_swap){
-                if(!gpu_queue.end_frame())return 1;
-                timing.mark(render_timing::flush);
+            if(sim_gap_trace)gap_row.sw=since(swapped,gap_origin);
+        }
+        presented_inputs=frame_inputs;
+        have_presented_inputs=true;
+        presented_canvas=canvas_drawn;
+        presented_separate=separate;
+        if(render_repeat)++repeated_frames;
+        }else if(skip_draw){
+            if(r165_need_bank)capture_atlas_inputs();
+            next_simulation();
+        }
+        if(r165_snapshot_ready){
+            const auto &keys=daytona_atlas_bank[r165_course];
+            const bool static_load=r165_mode==19;
+            const auto next_present=next_tick+tick_period-std::chrono::nanoseconds(present_lead_ns);
+            const auto limit=uncapped||headless?frame_start+std::chrono::milliseconds(15):
+                next_present-std::chrono::microseconds(900);
+            const auto now=clock::now();
+            if(r165_cursor<keys.size()&&(static_load||limit-now>=std::chrono::microseconds(900))){
+                // Draw packets have been submitted. Retire their fence before
+                // reusing the atlas during the remaining pacing interval.
+                if(!gpu_queue.drain(gpu_slot,1,f))return 1;
+                const auto warm_start=clock::now();
+                const auto budget=static_load?std::chrono::microseconds(4000):std::chrono::microseconds(1800);
+                const auto end_time=static_load?warm_start+budget:std::min(warm_start+budget,limit);
+                const size_t end=std::min(keys.size(),r165_cursor+(static_load?24u:8u));
+                const size_t first=r165_cursor;
+                while(r165_cursor<end&&clock::now()+std::chrono::microseconds(250)<end_time){
+                    const size_t group=end_time-clock::now()<std::chrono::milliseconds(3)?1:2;
+                    const size_t count=std::min(group,end-r165_cursor);
+                    if(!gles2_prewarm_atlas(*gpu,snapshot.rams(),keys.data()+r165_cursor,count)){
+                        r165_suspend=true;
+                        std::fprintf(stderr,"Daytona atlas preload stopped at tick %llu\n",(unsigned long long)(f+1));
+                        break;
+                    }
+                    r165_cursor+=count;
+                }
+                r165_self=clock::now()-now;
+                r165_total_warmed+=r165_cursor-first;
+                if(r165_trace&&r165_cursor>first)
+                    std::fprintf(stderr,"R165WARM %llu %zu %.6f\n",(unsigned long long)(f+1),
+                                 r165_cursor-first,double(r165_self.count())/1e6);
             }
         }
-        }else if(skip_draw)next_simulation();
         if(!pipeline)inputs(f);
 #ifdef MODEL2_ORIGINAL
         if(adaptive_draw){
             drew_previous=!skip_draw;
             if(drew_previous){
-                const auto work=std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now()-draw_start);
+                const auto work=std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now()-draw_start)-r165_self;
                 // React to a heavier scene immediately and relax as it gets cheaper.
                 draw_estimate=std::max(work,draw_estimate+(work-draw_estimate)/4);
             }
         }
-        // Submit the complete frame before sleeping. Its fence still follows the swap.
-        if(pace_preflush&&fence_after_swap&&!skip_draw&&!headless&&!simulation_only&&!uncapped)glFlush();
 #endif
         int64_t deadline_ns=0;
         bool resynced=false;
         if(!uncapped&&!headless){
+#ifndef MODEL2_ORIGINAL
+            const auto pace_period=vf2_display_pace_period_ns
+                ?std::chrono::nanoseconds(vf2_display_pace_period_ns()):tick_period;
+            next_tick+=pace_period;
+#else
             next_tick+=tick_period;
+#endif
             if(frame_trace_path)deadline_ns=since(next_tick,began);
             const auto present_target=next_tick-std::chrono::nanoseconds(present_lead_ns);
             if(pace_spin_ns>0){
@@ -1551,14 +1982,15 @@ int main(int argc,char **argv){
             if(now-next_tick>std::chrono::milliseconds(100)){next_tick=now;resynced=true;}
         }
         if(present_at_tick&&!headless&&!simulation_only&&!skip_draw){
-            if(fence_after_swap)timing.mark(render_timing::input);
+            // The sleep is charged to the pace stage by the mark(5) below.
             if(frame_trace_path)swap_start_ns=since(clock::now(),began);
             if(!egl.swap()){std::fprintf(stderr,"EGL swap failed: %x\n",eglGetError());return 1;}
             ++presented;swapped=clock::now();timing.mark(render_timing::swap);
-            if(fence_after_swap){
-                if(!gpu_queue.end_frame())return 1;
-                timing.mark(render_timing::flush);
-            }
+            if(sim_gap_trace)gap_row.sw=since(swapped,gap_origin);
+        }
+        if(r15_probe&&swapped!=clock::time_point{}){
+            gpu_queue.note_swap(f,std::chrono::duration_cast<std::chrono::nanoseconds>(swapped.time_since_epoch()).count());
+            std::fprintf(stderr,"R15 frame f=%llu cpu_us=%.1f\n",(unsigned long long)f,double(thread_cpu_ns()-probe_cpu_start)/1000.0);
         }
         if(frame_trace_path){
             frame_observation row{wait_ns,simulation_ns,swapped==clock::time_point{}?0:since(swapped,began),deadline_ns,swap_start_ns,sleep_end_ns,resynced,{}};
@@ -1570,17 +2002,21 @@ int main(int argc,char **argv){
             frame_trace.push_back(row);
         }
         mark(5);timing.mark(render_timing::input);
+        if(sim_gap_trace)
+            std::fprintf(stderr,"SIMGAP %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld\n",
+                gap_row.tick,gap_row.fs,gap_row.ss,gap_row.se,gap_row.jn,gap_row.ps,gap_row.pe,gap_row.cs,gap_row.ce,gap_row.nx,gap_row.sw);
+        if(sample_each_frame)cpu_samples.dump_window(f+1);
         if(f%report_every==report_every-1){
             auto now=clock::now();rusage usage{};getrusage(RUSAGE_SELF,&usage);
             double elapsed=std::chrono::duration<double>(now-began).count(),window=std::chrono::duration<double>(now-window_began).count();
             std::fprintf(stderr,"Frame %llu; %.2f fps average, %.2f recent; peak RSS %ld KiB; ms/frame CPU %.2f render %.2f sync %.2f composite %.2f swap %.2f audio/input/pace %.2f\n",(unsigned long long)(f+1),(f+1)/elapsed,report_every/window,usage.ru_maxrss,phase_ms[0]/report_every,phase_ms[1]/report_every,phase_ms[2]/report_every,phase_ms[3]/report_every,phase_ms[4]/report_every,phase_ms[5]/report_every);
             std::fill(phase_ms,phase_ms+6,0);window_began=now;
             cpu_samples.dump(f+1);
-            if(std::getenv("VF2_ROM_RESIDENCY"))machine.rom_residency_report();
+            if(g_rom_residency)machine.rom_residency_report();
         }
     }
     if(simulation_pending){simulation_job.wait();simulation_pending=false;simulation_task_ms+=simulation_job_ms;++simulation_tasks;}
-    if(queued_gpu&&!gpu_queue.drain())return 1;
+    if(queued_gpu)gpu_queue.finish();
     auto measured_end=clock::now();cpu_samples.stop(f);
 #ifdef MODEL2_ORIGINAL
     if(!nvram_path.empty()&&!cabinet_nvram(machine,nvram_path,true))return 1;
@@ -1598,7 +2034,12 @@ int main(int argc,char **argv){
     if(detached){
         const bool finished=detached->finish(true);
         detached->report();
-        if(!finished||!audio_queued||(frame_trace_path&&detached->records.size()!=f))return 1;
+        // A resumed checkpoint runs a few warm-up ticks that the sound worker
+        // starts before, so allow that many fewer records; anything shorter is a
+        // truncated run and still fails.
+        const uint64_t traced=f-first_frame;
+        const size_t records=detached->records.size();
+        if(!finished||!audio_queued||(frame_trace_path&&(records+8<traced||records>traced)))return 1;
     }
     if(frame_trace_path){
         FILE *trace=std::fopen(frame_trace_path,"w");
@@ -1620,7 +2061,9 @@ int main(int argc,char **argv){
         std::fputc('\n',trace);
         for(size_t i=0;i<frame_trace.size();++i){
             const auto &row=frame_trace[i];
-            std::fprintf(trace,"%zu,%lld,%lld,%lld,%lld,%d,%lld,%lld",i+1,(long long)row.wait_ns,
+            // Absolute tick, so a checkpoint run's rows line up with a cold boot
+            // and with --capture-frames (cold boots start at first_frame 0).
+            std::fprintf(trace,"%llu,%lld,%lld,%lld,%lld,%d,%lld,%lld",(unsigned long long)(first_frame+i+1),(long long)row.wait_ns,
                 (long long)row.simulation_ns,(long long)row.swap_ns,(long long)row.deadline_ns,row.resynced,
                 (long long)row.swap_start_ns,(long long)row.sleep_end_ns);
             if(timing.enabled)for(double v:row.stage)std::fprintf(trace,",%.4f",v);
@@ -1645,11 +2088,7 @@ int main(int argc,char **argv){
         std::fprintf(stderr,"Projected stream: %llu frames, %llu plan fallbacks, %llu packed bytes, %llu full bytes\n",
             (unsigned long long)projected_frames,(unsigned long long)projected_fallbacks,
             (unsigned long long)projected_bytes,(unsigned long long)full_projected_bytes);
-    timing.report(f);
-    display.report_static_canvas();
-#ifdef MODEL2_ORIGINAL
-    if(move_sim_launch)std::fprintf(stderr,"Moved simulation launches: %u from CPU %d\n",moved_sim_launches,simulation_core);
-#endif
+    timing.report();
     if(camera_packets)std::fprintf(stderr,"Camera-space geometry preparation: %.2f ms/frame\n",camera_prepare_ms/(f?f:1));
     if(snapshot_render&&std::getenv("VF2_GLES_STATS"))std::fprintf(stderr,"Texture snapshot bytes copied: %llu\n",(unsigned long long)snapshot.copied_texture_bytes());
     if(snapshot_render&&std::getenv("VF2_GLES_STATS"))std::fprintf(stderr,"Render preparation ms/frame: tiles %.2f, scene capture %.2f, other board %.2f, CPU packets %.2f, GPU submit %.2f\n",tile_prepare_ms/(f?f:1),scene_capture_ms/(f?f:1),(parts_ms-tile_prepare_ms-scene_capture_ms)/(f?f:1),packet_prepare_ms/(f?f:1),submit_ms/(f?f:1));
@@ -1659,6 +2098,8 @@ int main(int argc,char **argv){
     machine.report_cooperative_fifo(stderr);
     if(pipeline&&simulation_tasks)std::fprintf(stderr,"Pipeline simulation tasks: %llu, %.2f ms/task\n",(unsigned long long)simulation_tasks,simulation_task_ms/simulation_tasks);
     if(machine.video().direct_geometry_polygons())std::fprintf(stderr,"Native geometry polygon submissions: %llu\n",(unsigned long long)machine.video().direct_geometry_polygons());
+    if(repeated_frames)std::fprintf(stderr,"Repeated frames presented: %llu\n",(unsigned long long)repeated_frames);
+    if(frames&&machine.z80_defer_calls())std::fprintf(stderr,"Cabinet Z80 deferred: %llu slices, %llu T-states\n",(unsigned long long)machine.z80_defer_calls(),(unsigned long long)machine.z80_defer_cycles());
     if(frames)std::fprintf(stderr,"State signature: game frame %llu, IP %08x, TGP %llu, work %016llx\n",(unsigned long long)machine.frame_number(),machine.cpu().ip(),(unsigned long long)machine.m_tgp_instructions,(unsigned long long)m2::state_hash(machine.workram().data(),machine.workram().size()));
     if(frames)std::fprintf(stderr,"TGP execution: %llu precompiled, %llu interpreted instructions\n",(unsigned long long)machine.tgp().compiled_instructions(),(unsigned long long)machine.tgp().interpreted_instructions());
     if(machine.modular_scheduler_frames())std::fprintf(stderr,"Modular scheduler frames: %llu\n",(unsigned long long)machine.modular_scheduler_frames());
@@ -1670,7 +2111,15 @@ int main(int argc,char **argv){
     if(machine.tgp().native_rotations())std::fprintf(stderr,"Native DSP rotations: %llu\n",(unsigned long long)machine.tgp().native_rotations());
     if(machine.tgp().resumed_rotations())std::fprintf(stderr,"Resumable DSP rotations: %llu\n",(unsigned long long)machine.tgp().resumed_rotations());
     if(machine.tgp().resumed_matrices())std::fprintf(stderr,"Resumable DSP matrix compositions: %llu\n",(unsigned long long)machine.tgp().resumed_matrices());
-    if(machine.tgp().native_matrices())std::fprintf(stderr,"Native DSP matrix compositions: %llu\n",(unsigned long long)machine.tgp().native_matrices());
+    if(machine.tgp().native_matrices())std::fprintf(stderr,"Native DSP matrix compositions: %llu (extended %llu)\n",(unsigned long long)machine.tgp().native_matrices(),(unsigned long long)machine.tgp().extended_matrices());
+    if(machine.tgp().private_4a_resumes())std::fprintf(stderr,"DSP 4a resumes: %llu\n",(unsigned long long)machine.tgp().private_4a_resumes());
+    if(machine.tgp().command32_regions())std::fprintf(stderr,"DSP command32 regions: %llu\n",(unsigned long long)machine.tgp().command32_regions());
+    if(machine.tgp().native_command37s())std::fprintf(stderr,"DSP native command37: %llu\n",(unsigned long long)machine.tgp().native_command37s());
+    if(machine.tgp().fused_intakes())std::fprintf(stderr,"DSP fused command intakes: %llu\n",(unsigned long long)machine.tgp().fused_intakes());
+    if(machine.tgp().resume_dispatches())std::fprintf(stderr,"DSP resumed dispatches: %llu\n",(unsigned long long)machine.tgp().resume_dispatches());
+    if(machine.tgp().packed_slices())std::fprintf(stderr,"DSP packed-handler slices: %llu\n",(unsigned long long)machine.tgp().packed_slices());
+    if(machine.tgp().stable_program_runs())std::fprintf(stderr,"DSP stable-program slices: %llu\n",(unsigned long long)machine.tgp().stable_program_runs());
+    if(machine.tgp().read_window_slices())std::fprintf(stderr,"DSP read-window slices: %llu\n",(unsigned long long)machine.tgp().read_window_slices());
     if(frames)std::fprintf(stderr,"Polygon count register reads: %llu\n",(unsigned long long)machine.polygon_count_reads());
     if(frames&&machine.tgp().compiled_blocks_run())std::fprintf(stderr,"TGP blocks: %llu runs, %llu instructions, %.2f instructions/run\n",(unsigned long long)machine.tgp().compiled_blocks_run(),(unsigned long long)machine.tgp().block_instructions(),double(machine.tgp().block_instructions())/machine.tgp().compiled_blocks_run());
 if(frames&&machine.sound_scsp_updates())std::fprintf(stderr,"Sound board: 68000 %.3f ms/frame (%llu cycles, %.0f/frame; real time is 196258), SCSP+convert %.3f ms/frame (%llu updates, %.3f ms/update), peak %d\n",
@@ -1686,6 +2135,10 @@ if(frames&&machine.sound_scsp_updates())std::fprintf(stderr,"Sound board: 68000 
     }
     if(frames){
         std::vector<uint8_t> state;machine.save_state(state);
+        if(tgp_state_probe)machine.report_tgp_service_state(stderr);
+#ifdef MODEL2_ORIGINAL
+        if(verify_midi)std::fprintf(stderr,"Daytona MIDI hash: %016llx\n",(unsigned long long)midi_fingerprint);
+#endif
         std::fprintf(stderr,"Core state hash: %016llx\n",(unsigned long long)m2::state_hash(state.data()+model2a::STATE_HEADER,state.size()-model2a::STATE_HEADER));
         std::vector<uint8_t> geometry;machine.video().save_geometry(geometry);
         std::fprintf(stderr,"Geometry state hash: %016llx\n",(unsigned long long)m2::state_hash(geometry.data(),geometry.size()));
@@ -1702,6 +2155,8 @@ if(frames&&machine.sound_scsp_updates())std::fprintf(stderr,"Sound board: 68000 
         std::fprintf(stderr,"Checkpoint saved: %s (game frame %llu)\n",save_state_path.c_str(),(unsigned long long)machine.frame_number());
     }
     if(!capture_pixels.empty()){captured=write_png(capture.c_str(),capture_pixels.data(),egl.width,egl.height);if(!captured)std::fprintf(stderr,"Capture failed: %s\n",capture.c_str());}
+    if(r165_enabled)
+        std::fprintf(stderr,"Daytona ordered atlas preload warmed %zu keys\n",r165_total_warmed);
     double elapsed=std::chrono::duration<double>(measured_end-began).count();rusage usage{};getrusage(RUSAGE_SELF,&usage);
     if(early_tiles)std::fprintf(stderr,"VBLANK tiles: %llu prepared, %llu staged early, %llu staged after join, %llu ownership misses, %llu declines, %llu ineligible\n",
         (unsigned long long)tile_descriptors,(unsigned long long)early_tile_frames,(unsigned long long)joined_tile_frames,

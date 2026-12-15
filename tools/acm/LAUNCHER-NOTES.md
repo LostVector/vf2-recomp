@@ -1,7 +1,7 @@
 # Launcher integration notes (VF2 as an astromenu entry)
 
 Source of truth: untouched stock rootfs backup
-`C:/Users/rkuo/Downloads/astro-city-mini-tools/backups/20261116-164406/nandd.img`.
+`<tools>/backups/20261116-164406/nandd.img`.
 The image is raw ext4 with no partition table. It was extracted offline with
 `debugfs -R 'rdump / /tmp/root'` into the `acm-vf2-armv7` container; all paths
 below are paths **inside nandd**, not the container. No NAND, FEL or Mini

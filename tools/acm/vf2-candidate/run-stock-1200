@@ -1,0 +1,18 @@
+#!/bin/ash
+# Archived Stock Menu VF2 binary, on the stock CPU clock and LCD timing.
+set -eu
+bb=/stock/bin/busybox
+base=$(cd "$("$bb" dirname "$0")" && pwd)
+for arg in "$@"; do
+    [ "$arg" != --release-rom ] || exit 64
+done
+cap=/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq
+rail=/sys/class/regulator/regulator.3/microvolts
+[ "$(cat "$cap")" = 1200000 ] && [ "$(cat "$rail")" = 1320000 ] || exit 65
+test ! -e /run/daytona/r181-clock.lock || exit 66
+
+. "$base/env.sh"
+unset LD_PRELOAD
+export VF2_STOCK_HOST=1 VF2_SWAP_INTERVAL=1 ALSA_CONFIG_PATH=/run/vf2/asound.conf HOME=/tmp
+exec /run/vf2/lib/ld-linux-armhf.so.3 --library-path /run/vf2/lib:/stock/usr/lib:/stock/lib \
+    "$base/vf2" "${ROM:-/boot/roms/vf2.zip}" --rotate 270 --no-sound-board --detached-audio speaker "$@"

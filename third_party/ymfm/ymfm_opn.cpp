@@ -28,6 +28,8 @@
 // OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+#include <algorithm>
+#include <cstdlib>
 #include "ymfm_opn.h"
 #include "ymfm_fm.ipp"
 
@@ -192,6 +194,30 @@ bool opn_registers_base<IsOpnA>::write(uint16_t index, uint8_t data, uint32_t &c
 //  handling clock division, depth, and waveform
 //  computations
 //-------------------------------------------------
+
+
+template<bool IsOpnA>
+void opn_registers_base<IsOpnA>::r131_advance_lfo(uint32_t n)
+{
+    if(!IsOpnA||!lfo_enable()){
+        m_lfo_counter=0;
+        m_lfo_am=IsOpnA?0x3f:0;
+        return;
+    }
+    static constexpr unsigned limit_by_rate[]={109,78,72,68,63,45,9,6};
+    const unsigned limit=limit_by_rate[lfo_rate()];
+    const unsigned low=uint8_t(m_lfo_counter);
+    const unsigned first_wrap=low<=limit?limit-low+1:1;
+    if(n<first_wrap)m_lfo_counter+=n;
+    else {
+        const unsigned remain=n-first_wrap;
+        const unsigned period=limit-1; // Each wrap resets the byte to 2.
+        m_lfo_counter=(m_lfo_counter&~uint32_t(255))
+            +256*(1+remain/period)+2+remain%period;
+    }
+    m_lfo_am=bitfield(m_lfo_counter,8,6);
+    if(!bitfield(m_lfo_counter,14))m_lfo_am^=0x3f;
+}
 
 template<bool IsOpnA>
 int32_t opn_registers_base<IsOpnA>::clock_noise_and_lfo()
@@ -2420,32 +2446,75 @@ void ym2612::generate(output_data *output, uint32_t numsamples)
 //  generate - generate one sample of sound
 //-------------------------------------------------
 
+inline void ym3438::generate_sample(output_data *output)
+{
+	// clock the system
+	m_fm.clock(fm_engine::ALL_CHANNELS);
+
+	// first do FM-only channels; OPN2C is 9-bit with intermediate clipping
+	if (!m_dac_enable)
+	{
+		// DAC disabled: all 6 channels sum together
+		m_fm.output(output->clear(), 5, 256, fm_engine::ALL_CHANNELS);
+	}
+	else
+	{
+		// DAC enabled: start with DAC value then add the first 5 channels only
+		int32_t dacval = int16_t(m_dac_data << 7) >> 7;
+		output->data[0] = m_fm.regs().ch_output_0(0x102) ? dacval : 0;
+		output->data[1] = m_fm.regs().ch_output_1(0x102) ? dacval : 0;
+		m_fm.output(*output, 5, 256, fm_engine::ALL_CHANNELS ^ (1 << 5));
+	}
+
+	// YM3438 doesn't have the same DAC discontinuity, though its output is
+	// multiplexed like the YM2612
+	output->data[0] = (output->data[0] * 128) / 6;
+	output->data[1] = (output->data[1] * 128) / 6;
+}
+
 void ym3438::generate(output_data *output, uint32_t numsamples)
 {
-	for (uint32_t samp = 0; samp < numsamples; samp++, output++)
-	{
-		// clock the system
-		m_fm.clock(fm_engine::ALL_CHANNELS);
+	for (uint32_t sample = 0; sample < numsamples; ++sample, ++output)
+		generate_sample(output);
+}
 
-		// first do FM-only channels; OPN2C is 9-bit with intermediate clipping
-		if (!m_dac_enable)
-		{
-			// DAC disabled: all 6 channels sum together
-			m_fm.output(output->clear(), 5, 256, fm_engine::ALL_CHANNELS);
+void ym3438::generate_timed(output_data *output, uint32_t numsamples, uint64_t first,
+	std::span<const timed_event> events)
+{
+	const auto apply_event = [this](const timed_event &event) {
+		if (event.address >= 0x200) {
+			assert(event.address <= 0x201);
+			m_fm.engine_timer_expired(event.address - 0x200);
+		} else if (event.address & 0x100) {
+			write_address_hi(uint8_t(event.address));
+			write_data_hi(event.data);
+		} else {
+			write_address(uint8_t(event.address));
+			write_data(event.data);
 		}
-		else
-		{
-			// DAC enabled: start with DAC value then add the first 5 channels only
-			int32_t dacval = int16_t(m_dac_data << 7) >> 7;
-			output->data[0] = m_fm.regs().ch_output_0(0x102) ? dacval : 0;
-			output->data[1] = m_fm.regs().ch_output_1(0x102) ? dacval : 0;
-			m_fm.output(*output, 5, 256, fm_engine::ALL_CHANNELS ^ (1 << 5));
-		}
-
-		// YM3438 doesn't have the same DAC discontinuity, though its output is
-		// multiplexed like the YM2612
-		output->data[0] = (output->data[0] * 128) / 6;
-		output->data[1] = (output->data[1] * 128) / 6;
+	};
+    static const bool fast=std::getenv("DAYTONA_R131_SILENT_YM")!=nullptr;
+    uint32_t sample=0;
+    while(sample<numsamples){
+        while(!events.empty()&&events.front().sample==first+sample){
+            apply_event(events.front());
+            events=events.subspan(1);
+        }
+        generate_sample(output+sample++);
+        if(!fast||m_dac_enable)continue;
+        const uint64_t end=events.empty()?first+numsamples:std::min(first+numsamples,events.front().sample);
+        const auto count=uint32_t(end-(first+sample));
+        if(count>=8&&m_fm.r131_advance_silent(count)){
+            std::fill_n(output+sample,count,output_data{});
+#ifdef DAYTONA_R131_AUDIT
+            r131_skipped+=count;
+#endif
+            sample+=count;
+        }
+    }
+	for (const auto &event : events) {
+		assert(event.sample == first + numsamples);
+		apply_event(event);
 	}
 }
 

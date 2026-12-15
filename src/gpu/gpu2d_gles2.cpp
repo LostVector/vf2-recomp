@@ -480,7 +480,7 @@ void main(){
         return ok;
     }
     bool prepare(const gpu2d_frame &f)override{return stage(f)&&upload();}
-    bool paint(unsigned pass,uintptr_t target,bool flip_y,bool clear,bool clear_depth)override{
+    bool paint(unsigned pass,uintptr_t target,bool flip_y,bool clear)override{
         if(pass>=3||version==~0ull||staged)return false;
         GLint prior=0;
         if(target){
@@ -491,8 +491,7 @@ void main(){
         glViewport(0,0,vf2_render_target_size().w,vf2_render_target_size().h);glDisable(GL_DEPTH_TEST);glDisable(GL_SCISSOR_TEST);glDisable(GL_BLEND);glDisable(GL_CULL_FACE);glDisable(GL_DITHER);
         if(clear){
             uint32_t pen=pass==0?last_pens[0]:0;
-            glClearColor(((pen>>16)&255)/255.f,((pen>>8)&255)/255.f,(pen&255)/255.f,(pen>>24)/255.f);
-            glClear(GL_COLOR_BUFFER_BIT|(clear_depth?GL_DEPTH_BUFFER_BIT:0));
+            glClearColor(((pen>>16)&255)/255.f,((pen>>8)&255)/255.f,(pen&255)/255.f,(pen>>24)/255.f);glClear(GL_COLOR_BUFFER_BIT);
         }
         glUseProgram(program);glUniform1f(flip_loc,flip_y?-1.f:1.f);
         if(gpu_line_scroll){glActiveTexture(GL_TEXTURE3);glBindTexture(GL_TEXTURE_2D,scroll_texture);}
@@ -514,7 +513,7 @@ void main(){
             glGenTextures(3,targets);glActiveTexture(GL_TEXTURE0);
             for(auto target:targets){glBindTexture(GL_TEXTURE_2D,target);params();glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,vf2_render_target_size().w,vf2_render_target_size().h,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);}
         }
-        for(unsigned i=0;i<3;i++)if(!paint(i,targets[i],false,true,false))return false;
+        for(unsigned i=0;i<3;i++)if(!paint(i,targets[i],false,true))return false;
         return true;
     }
 };

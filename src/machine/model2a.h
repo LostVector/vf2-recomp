@@ -29,11 +29,13 @@
 #include "scsp.h"
 #include "state_io.h"
 #include "word_fifo.h"
-#include <span>
 #include "../../third_party/mame/m68000/m68000.h"
 #include "hud_names.h"
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
+#include <utility>
 #include <deque>
 #include <map>
 #include <vector>
@@ -52,7 +54,11 @@ public:
 	static constexpr uint64_t VBLANK_CYCLES = CYCLES_PER_LINE * (LINES - VBLANK_LINE);
 	static constexpr int WIDTH = 496, HEIGHT = 384;
 
-	explicit model2a(romset::result &&roms, bool recompile = true, bool compact_rom = false);   // (recompile false: a sound board alone, set_sound_only, never runs the i960)
+	explicit model2a(romset::result &&roms, bool recompile = true
+#ifndef MODEL2_ORIGINAL
+        , bool compact_rom = false
+#endif
+    );   // (recompile false: a sound board alone, set_sound_only, never runs the i960)
 	~model2a() override;
 
 	void reset();
@@ -260,7 +266,58 @@ public:
 	// Drawing the polygons at every vblank, as MAME does (off: faster, for runs without pictures)
 	void set_draw_3d(bool on) { m_draw_3d = on; }
 	uint64_t frame_number() const { return m_frame_number; }
+	// Probe only: hashes of the state the frame's renderer reads (tile RAM,
+	// tile graphics, pens, palette, colour tables, luma RAM, texture RAM) plus
+	// the video-mode word. Used to show that a light simulation tick leaves
+	// every render input unchanged, so the frame can re-present the last one.
+	std::vector<uint64_t> render_input_hashes() const;
+	// The state the 2D/3D renderer reads, as counters that only move when an
+	// input changes. Equal snapshots mean the composited picture is identical,
+	// so the host may present the previous canvas again instead of redrawing.
+	struct render_inputs {
+		uint64_t geometry=0, tile_map=0, tile_chars=0, tile_draw=0, palette=0, framebuffer=0;
+		uint32_t tex0=0, tex1=0, luma=0, xlat=0, videocontrol=0;
+		bool operator==(const render_inputs &o) const {
+			return geometry==o.geometry && tile_map==o.tile_map && tile_chars==o.tile_chars &&
+				tile_draw==o.tile_draw && palette==o.palette && framebuffer==o.framebuffer &&
+				tex0==o.tex0 && tex1==o.tex1 && luma==o.luma && xlat==o.xlat &&
+				videocontrol==o.videocontrol;
+		}
+		bool operator!=(const render_inputs &o) const { return !(*this == o); }
+	};
+	render_inputs current_render_inputs() const;
+	struct z80_slice_stats {
+		uint64_t slices = 0, budget = 0, fast_calls = 0, fast_ticks = 0, fallback_calls = 0;
+		uint32_t p50 = 0;
+	};
+	uint64_t z80_defer_calls() const { return m_z80_defer_calls; }
+	uint64_t z80_defer_cycles() const { return m_z80_defer_cycles; }
+	z80_slice_stats take_z80_slice_stats();
+#if defined(VF2_SCHED_DIAGNOSTICS)
+	struct scheduler_tick_stats {
+		static constexpr int MAX_CPUS = 4, MAX_TIMERS = 32;
+		uint64_t slices = 0, passes = 0, head_scans = 0;
+		uint64_t visits[MAX_CPUS] = {}, dispatches[MAX_CPUS] = {}, active[MAX_CPUS] = {};
+		uint64_t budget[MAX_CPUS] = {}, advanced[MAX_CPUS] = {}, early[MAX_CPUS] = {};
+		uint64_t adjusted[MAX_TIMERS] = {}, fired[MAX_TIMERS] = {};
+		uint64_t sync_abort[MAX_CPUS] = {}, sync_calls = 0, single_line = 0, batched_line = 0;
+		uint32_t p50[MAX_CPUS] = {};
+	};
+	scheduler_tick_stats take_scheduler_stats();
+#endif
 	// Development diagnostics for checkpoint comparisons.
+	// Probe window for the development traces: VF2_CHECK_FRAMES="lo:hi" in
+	// game frames, hi exclusive (default 1700:1730, the Beginner race window).
+	static bool check_frame_window(uint64_t frame)
+	{
+		static const std::pair<uint64_t, uint64_t> window = [] {
+			unsigned long long lo = 1700, hi = 1730;
+			if (const char *v = std::getenv("VF2_CHECK_FRAMES"))
+				std::sscanf(v, "%llu:%llu", &lo, &hi);
+			return std::make_pair(uint64_t(lo), uint64_t(hi));
+		}();
+		return frame >= window.first && frame < window.second;
+	}
 	u32 geo_write_start() const { return m_geo_write_start; }
 	u32 geo_read_start() const { return m_video->m_geo_read_start_address; }
 	// The i960's time in its cycles (MAME's totalcycles for it), and the TGP's in its.
@@ -544,6 +601,8 @@ public:
 	// the sound board, for traces
 	uint64_t snd_cycles() const;   // the 68000's cycles since power-on
 	void report_cooperative_fifo(FILE *out)const;
+    void report_tgp_service_frame(FILE *out);
+    void report_tgp_service_state(FILE *out);
 	uint64_t scsp_samples() const { return m_scsp->samples_made(); }
 	scsp_device &scsp() { return *m_scsp; }   // (made again at each reset())
 	std::function<void(u8)> on_uart_tx;      // each byte the main board sends the sound board
@@ -584,10 +643,14 @@ private:
 	void setup_pages();
 
 	romset::result m_roms;
+#ifdef MODEL2_ORIGINAL
+	const std::vector<u8> &m_rom, &m_data;
+#else
 	const std::vector<u8> &m_rom;
 	struct compact_roms;
 	std::unique_ptr<compact_roms> m_compact_roms;
 	std::span<u8> m_data, m_texture_rom;
+#endif
 	// MAIN_DATA mirror geometry (from romset::result). Reads of a byte in
 	// [m_mirror_base, m_mirror_end) fold to the source block so the mirror
 	// physical pages can be discarded; 0 size means no mirrors (VF2).
@@ -643,12 +706,16 @@ private:
 		uint64_t visits[N_CPUS]={},dispatches[N_CPUS]={},active[N_CPUS]={},budget[N_CPUS]={},advanced[N_CPUS]={},early[N_CPUS]={};
 		uint64_t adjusted[N_TIMERS]={},fired[N_TIMERS]={};
         uint64_t sync_abort[N_CPUS]={},sync_calls=0,single_line=0,batched_line=0;
+		std::vector<uint32_t> lengths[N_CPUS];
 	};
 	mutable scheduler_diagnostics m_scheduler_diagnostics;
 #endif
 	struct timer { atime expire = 0, start = 0, period = 0; uint64_t seq = 0; bool enabled = false; u32 param = 0; };
 	struct cpu_sched
 	{
+		// Per-visit hot fields first, so the compare/dispatch code touches one
+		// cache line; the padded record is a power of two bytes, which turns
+		// m_sched[id] into a shift instead of a multiply-add on ARMv7.
 		atime local = 0;
 		atime period;          // attoseconds per cycle, as MAME computes it
 		uint64_t cycles = 0;   // local / period (local only ever moves by whole cycles)
@@ -658,8 +725,10 @@ private:
 		vf2::cycle_duration elapsed;
 		u32 suspend = 0, nextsuspend = 0;
 		bool eat = false, nexteat = false;
+		u8 _stride_pad[38];
 		void set_rate(uint64_t cycles_per_second);
 	};
+	static_assert(sizeof(cpu_sched) == 128, "cpu_sched is the scheduler's hot array element");
 	timer m_timer[N_TIMERS];
 	uint64_t m_timer_seq = 0;
 	cpu_sched m_sched[N_CPUS];
@@ -671,7 +740,12 @@ private:
 	atime m_callback_time = 0;
 	std::vector<int> m_line_queue[N_LINES];
 	uint64_t m_frame_number = 0;
+	uint64_t m_frame_cycle_base = 0;   // i960 cycles at the start of the current frame (probe)
 	uint64_t m_tgp_cycle_base = 0;   // MAME counts the TGP's cycles from its last reset
+	// Deferred cabinet Z80 bookkeeping (DAYTONA_TRACE_Z80_DEFER): the scheduler
+	// slices handed to original_io_board::schedule() instead of run(). Incremented
+	// only while the trace is enabled, so the hot path is untouched by default.
+	uint64_t m_z80_defer_calls = 0, m_z80_defer_cycles = 0;
 	atime time() const;
 	mutable int m_head = -1;          // the first timer to fire (cached; -1: work it out again)
 	int m_timer_first=-1;
@@ -712,10 +786,26 @@ private:
 	uint64_t m_cooperative_calls=0,m_cooperative_cycles=0,m_cooperative_max_input=0;
 	uint64_t m_cooperative_wait_cycles=0;
 	std::deque<atime> m_cooperative_output_ready;
+    std::deque<atime> m_cooperative_input_ready;
+    std::array<uint64_t,8> m_tgp_arrival_cycles{};
+    std::deque<uint64_t> m_tgp_arrival_overflow;
+    unsigned m_tgp_arrival_head=0;
+    bool m_tgp_clock_narrow=false;
+    uint64_t m_tgp_clock_low=0,m_tgp_arrival_origin=0;
+    atime m_tgp_shadow_clock=0;
+    uint64_t m_tgp_verified_arrivals=0;
 	atime m_cooperative_cpu_ready=0;
 	bool m_cooperative_read_waited=false;
 	void prepare_cooperative_fifo();
-	void service_cooperative_tgp();
+    enum class tgp_service_reason { push, pop_empty, status, shared, full, frame, quantum, control, count };
+    std::array<uint64_t,9> m_tgp_input_hist{},m_tgp_output_hist{};
+    std::array<uint64_t,size_t(tgp_service_reason::count)> m_tgp_service_reasons{};
+    uint64_t m_tgp_service_previous=0;
+    int m_tgp_last_input_cycle=0;
+    bool m_tgp_input_started=false;
+    void service_cooperative_tgp(tgp_service_reason reason);
+    void queue_cooperative_arrival(const gen_fifo &fifo);
+    void account_cooperative_arrival();
 	bool cooperative_wait_until(const atime &ready);
 	u32 fifo_pop(bool out);
 	void fifo_push(bool out, u32 v);
@@ -761,6 +851,7 @@ private:
 	// 2D video
 	std::array<uint32_t, 8192> m_pens{};
 	bool m_palette_dirty = false;
+	uint64_t m_palette_gen = 0, m_fbram_gen = 0;
 	u8 m_gamma[256];
 	// the screen; the tile layers: the backdrop (maps 2 and 3, opaque), the layers over it under the
 	// 3D, the layers over the 3D
@@ -953,6 +1044,9 @@ private:
 	std::string m_random_hud[2];   // (the names under the energy bars offline: hud_names, under m_hud_mx)
 
 	// handlers by dword, for everything that isn't plain memory
+	void geometry_command_w(u32 address,u32 data);
+	void geometry_data_w(u32 data);
+	void copro_port_w(u32 address,u32 data);
 	u32 dev_read(u32 a, u32 mem_mask);
 	void dev_write(u32 a, u32 data, u32 mem_mask);
 	void unmapped(u32 a, bool write);

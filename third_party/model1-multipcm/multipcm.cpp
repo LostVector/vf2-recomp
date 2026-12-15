@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace snd {
 
@@ -243,6 +244,40 @@ void MultiPcm::lfo_compute_step(Lfo &lfo, uint32_t lfo_frequency, uint32_t lfo_s
     }
 }
 
+static bool direct_fetch_enabled() {
+    static const bool enabled = std::getenv("DAYTONA_R72B_DIRECT_SPAN") != nullptr;
+    return enabled;
+}
+
+void MultiPcm::refresh_direct_span(Slot &slot) {
+    slot.direct_span = nullptr;
+    if (!slot.playing || !rom_) return;
+    // A non-vibrato step no larger than one loop length keeps the cursor in
+    // [0, end) after the original single wrap, including reverse playback.
+    const uint32_t end = slot.sample.end << TL_SHIFT;
+    if (slot.vibrato || slot.offset >= end || slot.sample.loop >= slot.sample.end ||
+        slot.step > ((slot.sample.end - slot.sample.loop) << TL_SHIFT)) return;
+    const uint32_t first = slot.sample.start;
+    const uint32_t bytes = slot.sample.format & 4
+        ? ((slot.sample.end + 1) / 2) * 3 : slot.sample.end;
+    const uint32_t last = first + bytes;
+    uint32_t physical;
+    if (last <= 0x100000) physical = first;
+    else if (first >= 0x100000 && last <= 0x200000)
+        physical = bank_ * 0x100000 + first - 0x100000;
+    else return;
+    if (physical >= rom_size_ || bytes > rom_size_ - physical) return;
+    slot.direct_span = rom_ + physical;
+}
+
+void MultiPcm::set_bank(unsigned bank) {
+    bank &= 3;
+    if (bank == bank_) return;
+    bank_ = bank;
+    if (direct_fetch_enabled())
+        for (auto &slot : slots_) refresh_direct_span(slot);
+}
+
 void MultiPcm::write_slot(Slot &slot, int32_t reg, uint8_t data) {
     slot.regs[reg] = data;
     switch (reg) {
@@ -306,6 +341,10 @@ void MultiPcm::write_slot(Slot &slot, int32_t reg, uint8_t data) {
         envelope_generator_calc(slot);
         break;
     }
+    // Sample selection, pitch, key state and LFO writes can invalidate
+    // the cursor invariant. A bank change refreshes all mapped ranges.
+    constexpr unsigned span_registers = (1u<<1)|(1u<<2)|(1u<<3)|(1u<<4)|(1u<<6)|(1u<<10);
+    if ((span_registers & (1u<<reg)) && direct_fetch_enabled()) refresh_direct_span(slot);
 }
 
 void MultiPcm::write(unsigned offset, uint8_t data) {
@@ -319,27 +358,45 @@ void MultiPcm::write(unsigned offset, uint8_t data) {
     }
 }
 
-void MultiPcm::generate(float *left, float *right, int n) {
-    for (int i = 0; i < n; ++i) {
-        int32_t sums[2][2] = {}; // music, effects; left, right
-        for (Slot &slot : slots_) {
-            if (!slot.playing) continue;
-            int32_t &smpl = sums[slot.effect][0], &smpr = sums[slot.effect][1];
-            const uint32_t vol = (slot.total_level >> TL_SHIFT) | (slot.pan << 7);
+void MultiPcm::defer_write(unsigned offset, uint8_t data, uint64_t sample) {
+    if (offset != 0) {
+        // Slot/address latches are sequential per chip and affect no samples.
+        write(offset, data);
+    } else if (address_ < 11 && cur_slot_ < uint32_t(kVoices)) {
+        deferred_[cur_slot_].push_back({sample, uint8_t(address_), data});
+        ++deferred_count_;
+    }
+}
+
+void MultiPcm::render_voice(Slot &slot, int32_t (*mix)[2], int count) {
+    if (!slot.playing || count == 0) return;
+    const uint8_t *span = slot.direct_span;
+    const auto render_voice = [&]<bool Packed, bool Ramping, bool Direct>() {
+        const auto fetch = [&](uint32_t offset) {
+            if constexpr (Direct) return span[offset];
+            else return read_byte(slot.sample.start + offset);
+        };
+        const uint32_t fixed_vol = (slot.total_level >> TL_SHIFT) | (slot.pan << 7);
+        const int32_t fixed_left = left_pan_table_[fixed_vol];
+        const int32_t fixed_right = right_pan_table_[fixed_vol];
+        for (int i = 0; i < count && slot.playing; ++i) {
             uint32_t spos = slot.offset >> TL_SHIFT;
             uint32_t step = slot.step;
-            int32_t csample = 0;
-            const int32_t fpart = int32_t(slot.offset & ((1 << TL_SHIFT) - 1));
+            int32_t csample;
+            constexpr int32_t fraction_mask = (1 << TL_SHIFT) - 1;
+            const int32_t fpart = int32_t(slot.offset & fraction_mask);
             if (slot.reverse) spos = slot.sample.end - spos - 1;
-            if (slot.sample.format & 4) { // 12-bit linear
-                const uint32_t adr = slot.sample.start + (spos >> 1) * 3;
-                if (!(spos & 1)) csample = int16_t(read_byte(adr) << 8 | ((read_byte(adr + 1) & 0xf) << 4)); // ab.c ..
-                else csample = int16_t((read_byte(adr + 2) << 8) | (read_byte(adr + 1) & 0xf0));             // ..C. AB
+            if constexpr (Packed) {
+                const uint32_t adr = (spos >> 1) * 3;
+                if (!(spos & 1)) csample = int16_t(fetch(adr) << 8 | ((fetch(adr + 1) & 0xf) << 4));
+                else csample = int16_t((fetch(adr + 2) << 8) | (fetch(adr + 1) & 0xf0));
             } else {
-                csample = int16_t(read_byte(slot.sample.start + spos) << 8);
+                csample = int16_t(fetch(spos) << 8);
             }
-            int32_t sample = (csample * fpart + slot.prev_sample * ((1 << TL_SHIFT) - fpart)) >> TL_SHIFT;
-            if (slot.vibrato) { // Vibrato enabled
+            // The previous sample's integer contribution factors out
+            // of the fixed-point shift. Both inputs are signed 16-bit.
+            int32_t sample = slot.prev_sample + (((csample - slot.prev_sample) * fpart) >> TL_SHIFT);
+            if (slot.vibrato) {
                 step = step * uint32_t(lfo_step(slot.pitch_lfo));
                 step >>= TL_SHIFT;
             }
@@ -349,23 +406,97 @@ void MultiPcm::generate(float *left, float *right, int n) {
                 slot.offset -= (slot.sample.end - slot.sample.loop) << TL_SHIFT;
                 slot.reverse = false;
             }
-            if ((slot.total_level >> TL_SHIFT) != slot.dest_total_level) slot.total_level += uint32_t(slot.total_level_step);
-            if (slot.tremolo) { // Tremolo enabled
+            int32_t left_gain = fixed_left;
+            int32_t right_gain = fixed_right;
+            if constexpr (Ramping) {
+                const uint32_t vol = (slot.total_level >> TL_SHIFT) | (slot.pan << 7);
+                left_gain = left_pan_table_[vol];
+                right_gain = right_pan_table_[vol];
+                if ((slot.total_level >> TL_SHIFT) != slot.dest_total_level)
+                    slot.total_level += uint32_t(slot.total_level_step);
+            }
+            if (slot.tremolo) {
                 sample = sample * lfo_step(slot.amplitude_lfo);
                 sample >>= TL_SHIFT;
             }
             sample = (sample * envelope_generator_update(slot)) >> 10;
-            smpl += (left_pan_table_[vol] * sample) >> TL_SHIFT;
-            smpr += (right_pan_table_[vol] * sample) >> TL_SHIFT;
+            mix[i][0] += (left_gain * sample) >> TL_SHIFT;
+            mix[i][1] += (right_gain * sample) >> TL_SHIFT;
         }
-        int32_t smpl = sums[0][0] + sums[1][0], smpr = sums[0][1] + sums[1][1];
-        if (music_ != 1.0f || effects_ != 1.0f) { // the launcher's balance; at 1 and 1 the sums as they are
-            smpl = int32_t(std::lround(float(sums[0][0]) * music_ + float(sums[1][0]) * effects_));
-            smpr = int32_t(std::lround(float(sums[0][1]) * music_ + float(sums[1][1]) * effects_));
+    };
+    const auto render_format = [&]<bool Direct>() {
+        const bool ramping = (slot.total_level >> TL_SHIFT) != slot.dest_total_level;
+        if (slot.sample.format & 4) {
+            if (ramping) render_voice.template operator()<true, true, Direct>();
+            else render_voice.template operator()<true, false, Direct>();
+        } else {
+            if (ramping) render_voice.template operator()<false, true, Direct>();
+            else render_voice.template operator()<false, false, Direct>();
         }
-        left[i] = float(clamp16(smpl)) / 32768.0f;
-        right[i] = float(clamp16(smpr)) / 32768.0f;
+    };
+    if (span) render_format.template operator()<true>();
+    else render_format.template operator()<false>();
+}
+
+template<bool Deferred>
+void MultiPcm::generate_span(float *left, float *right, int n, uint64_t first_sample) {
+    // Both modes use the same integer accumulation and per-chip clipping.
+    constexpr int block_size = 64;
+    unsigned cursors[kVoices] = {};
+    int first = 0;
+    do {
+        const int count = std::min(block_size, n - first);
+        int32_t sums[2][block_size][2] = {};
+        for (unsigned voice = 0; voice < kVoices; ++voice) {
+            auto &slot = slots_[voice];
+            auto &mix = sums[slot.effect];
+            if constexpr (Deferred) {
+                const auto &events = deferred_[voice];
+                unsigned &cursor = cursors[voice];
+                const uint64_t begin = first_sample + first;
+                int rendered = 0;
+                while (cursor < events.size() && events[cursor].sample <= begin + count) {
+                    const auto &event = events[cursor++];
+                    const int boundary = int(std::max(begin, event.sample) - begin);
+                    render_voice(slot, mix + rendered, boundary - rendered);
+                    write_slot(slot, event.reg, event.data);
+                    rendered = boundary;
+                }
+                render_voice(slot, mix + rendered, count - rendered);
+            } else {
+                render_voice(slot, mix, count);
+            }
+        }
+        for (int i = 0; i < count; ++i) {
+            const auto &music = sums[0][i], &effects = sums[1][i];
+            int32_t smpl = music[0] + effects[0], smpr = music[1] + effects[1];
+            if (music_ != 1.0f || effects_ != 1.0f) { // the launcher's balance; at 1 and 1 the sums as they are
+                smpl = int32_t(std::lround(float(music[0]) * music_ + float(effects[0]) * effects_));
+                smpr = int32_t(std::lround(float(music[1]) * music_ + float(effects[1]) * effects_));
+            }
+            left[first + i] = float(clamp16(smpl)) / 32768.0f;
+            right[first + i] = float(clamp16(smpr)) / 32768.0f;
+        }
+        first += count;
+    } while (first < n);
+    if constexpr (Deferred) {
+        for (unsigned voice = 0; voice < kVoices; ++voice) {
+            auto &events = deferred_[voice];
+            if (const auto consumed = cursors[voice]) {
+                if (consumed == events.size()) events.clear();
+                else events.erase(events.begin(), events.begin() + consumed);
+                deferred_count_ -= consumed;
+            }
+        }
     }
+}
+
+void MultiPcm::generate(float *left, float *right, int n) {
+    if (n > 0) generate_span<false>(left, right, n, 0);
+}
+
+void MultiPcm::generate_deferred(float *left, float *right, int n, uint64_t first_sample) {
+    generate_span<true>(left, right, n, first_sample);
 }
 
 } // namespace snd

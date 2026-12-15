@@ -7,7 +7,7 @@
 #include <iomanip>
 #include <string_view>
 int main(int argc,char **argv){
-#ifdef MODEL2_ORIGINAL
+#if defined(MODEL2_ORIGINAL)&&!defined(VF2_CHECKPOINT_CREATE)
     if(argc!=5||std::string_view(argv[1])!="dump-tgp"){
         std::fprintf(stderr,"usage: daytona-tgp-dump dump-tgp daytona.zip checkpoint output.bin\n");return 2;
     }

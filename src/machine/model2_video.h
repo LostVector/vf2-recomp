@@ -93,6 +93,11 @@ public:
     // keep mutable palette/texture rendering outside this execution stage.
     bool geometry_jobs(geometry_execution mode);
     void mark_geometry_page(uint32_t byte_offset){m_geometry_dirty_pages|=uint32_t(1)<<(byte_offset/4096);}
+    // The display-list address the geometrizer reads: it changes when the board
+    // publishes a new list, which is when the 3D image can change.
+    void set_geometry_read_start(uint32_t value){if(value!=m_geo_read_start_address){m_geo_read_start_address=value;++m_geometry_epoch;}}
+    uint64_t geometry_epoch()const{return m_geometry_epoch;}
+    uint32_t ram_generation(int which)const{return m_ram_gen[which];}
     void invalidate_geometry_pages(){m_geometry_dirty_pages=~uint32_t(0);}
     bool observe_geometry_worker(std::function<void()> observer);
     void geometry_wait();
@@ -332,6 +337,7 @@ private:
     struct geometry_job_state;
     std::unique_ptr<geometry_job_state> m_geometry_job;
     uint32_t m_geometry_dirty_pages=~uint32_t(0);
+    uint64_t m_geometry_epoch=0;
     geometry_execution m_geometry_execution=geometry_execution::synchronous;
     void execute_geometry_job();
     void geo_parse_list(u32 *buffer,u32 start,u64 frame);

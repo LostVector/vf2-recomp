@@ -23,16 +23,15 @@
 #   request_msg() until disptrans answers, and a launch killed mid-handshake
 #   leaves the daemon waiting for a completion message VF2 never sends (run 8:
 #   the panel stayed on VF2's last frame). Then the watchers and astromenu are
-#   restarted the way gameapp does. A one-line state snapshot is written to the
-#   stick at the VF2 exit and 3 s / 10 s after the menu restart; the full
-#   ps/dmesg/status dump was removed after run 9 proved this path.
+#   restarted the way gameapp does. Full state snapshots are flushed to the
+#   stick 3 s and 10 s after the menu restart so a hang there is visible.
 #
 # Stock games are untouched: the dispatcher execs astro.real and never asks the
 # supervisor for anything, so the menu stays resident.
 #
-# Nothing here writes NAND. State changes are logged under /tmp/vf2 and the
-# transition and snapshot lines are flushed to the stick when VF2 starts, when
-# it exits, and at the two return-path snapshots.
+# Nothing here writes NAND. State changes are logged under /tmp/vf2 and flushed
+# to the stick when VF2 starts, when it exits, and (as a full log copy) 3 s and
+# 10 s after the menu restart that follows a VF2 exit.
 #
 # /tmp/vf2, not /run: the stock root's overlay is remounted read-only by
 # S29read-only-rootfs-hook and the stock root has no tmpfs on /run. A run-7
@@ -103,21 +102,24 @@ flush_to_stick() {
     return 1
 }
 
-# Evidence for the next run if the menu does not come back: one small line with
-# the state, menu liveness/wait and disptrans pids. The full ps/status/dmesg
-# dump was removed after the run-9 return path proved it is not needed. Keep
-# every command non-fatal: this runs on the return path and must never wedge it.
-snapshot() {
-    tag=$1
-    snap_pids=$(disptrans_pids)
-    if alive "$menu_pid"; then
-        body="snapshot $tag state=$state menu_pid=$menu_pid alive=1 wchan=$(cat "/proc/$menu_pid/wchan" 2>/dev/null) syscall=$(cat "/proc/$menu_pid/syscall" 2>/dev/null) disptrans=${snap_pids:-none}"
-    else
-        body="snapshot $tag state=$state menu_pid=${menu_pid:-none} alive=0 disptrans=${snap_pids:-none}"
-    fi
-    say "$body"
-    flush_to_stick "[$(stamp)] $body"
-    say "snapshot $tag stick rc=$?"
+# Copy the whole supervisor log to the stick. The one-line transition records
+# stay in vf2-boot.log; this file is overwritten at each snapshot so it always
+# holds the latest state.
+flush_log_copy() {
+    for target in /boot /mnt/vf2; do
+        [ -d "$target" ] || continue
+        if cp "$log" "$target/vf2-supervisor.log" 2>/dev/null; then
+            sync
+            return 0
+        fi
+        mount -o remount,rw /dev/sda1 "$target" 2>/dev/null
+        if cp "$log" "$target/vf2-supervisor.log" 2>/dev/null; then
+            sync
+            mount -o remount,ro /dev/sda1 "$target" 2>/dev/null
+            return 0
+        fi
+    done
+    return 1
 }
 
 # PIDs of the stock display daemon. Exact match, so disptrans-cli and the
@@ -174,6 +176,56 @@ reset_display() {
         say "display reset: disptrans running pid=$pids"
     else
         say "display reset: disptrans NOT running"
+    fi
+}
+
+# Evidence for the next run if the menu does not come back. Appended to the
+# supervisor log only; snapshot() copies the log to the stick. Keep each
+# command non-fatal: this runs on the return path and must never wedge it.
+snap_data() {
+    tag=$1
+    say "=== snapshot $tag state=$state menu_pid=$menu_pid ==="
+    ps w >>"$log" 2>/dev/null
+    if alive "$menu_pid"; then
+        say "menu alive wchan=$(cat "/proc/$menu_pid/wchan" 2>/dev/null)"
+        say "menu syscall=$(cat "/proc/$menu_pid/syscall" 2>/dev/null)"
+        {
+            echo "--- menu status ---"
+            cat "/proc/$menu_pid/status"
+            echo "--- menu fd ---"
+            ls -l "/proc/$menu_pid/fd"
+        } >>"$log" 2>/dev/null
+    else
+        say "menu NOT alive"
+    fi
+    for pid in $(disptrans_pids); do
+        say "disptrans pid=$pid wchan=$(cat "/proc/$pid/wchan" 2>/dev/null) syscall=$(cat "/proc/$pid/syscall" 2>/dev/null)"
+    done
+    {
+        echo "--- game log tail ---"
+        tail -n 30 /tmp/.game.log
+        echo "--- dmesg tail ---"
+        dmesg | tail -n 40
+        echo "--- meminfo ---"
+        grep -E 'MemTotal|MemFree|MemAvailable|SwapTotal|SwapFree' /proc/meminfo
+        echo "--- vf2 state dir ---"
+        ls -l "$st"
+    } >>"$log" 2>/dev/null
+    for f in /sys/class/disp/disp/attr/* /sys/class/graphics/fb0/blank \
+             /sys/class/graphics/fb0/modes /sys/class/graphics/fb0/mode \
+             /sys/class/graphics/fb0/rotate /sys/class/graphics/fb0/name; do
+        [ -e "$f" ] || continue
+        say "$f=$(head -c 200 "$f" 2>/dev/null)"
+    done
+    say "=== end snapshot $tag ==="
+}
+
+snapshot() {
+    snap_data "$1"
+    if flush_log_copy; then
+        say "snapshot $1 log flushed to stick"
+    else
+        say "snapshot $1 log flush FAILED"
     fi
 }
 
@@ -407,8 +459,8 @@ while :; do
                 say "vf2 exit flush FAILED"
             fi
             rm -f "$ack"
-            # One-line snapshot of the display state VF2 left before resetting.
-            snapshot vf2-exit
+            # Capture the display state VF2 left before resetting anything.
+            snap_data vf2-exit
             reset_display
             start_menu
             snap_t0=$(uptime_s)

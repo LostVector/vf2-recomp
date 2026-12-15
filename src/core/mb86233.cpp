@@ -18,6 +18,12 @@ extern unsigned vf2_tgp_native(mb86233_device &) __attribute__((weak));
 #endif
 
 static const bool g_tgp_command_samples=std::getenv("VF2_TGP_COMMAND_SAMPLES")!=nullptr;
+// Engagement proof for the S6 screen: counters stay cold unless requested.
+#ifdef MODEL2_ORIGINAL
+static const bool g_tgp_engage=std::getenv("VF2_TGP_ENGAGE")!=nullptr;
+#else
+static constexpr bool g_tgp_engage=false;
+#endif
 
 static void mb_log(const char *fmt, ...)
 {
@@ -1162,7 +1168,10 @@ void mb86233_device::private_4a_resume_entry(mb86233_device *cpu)
 {
     constexpr u32 first_opcode[]={Opcodes...};
     static const bool enabled=std::getenv("VF2_TGP_4A_RESUME")!=nullptr;
-    if(enabled)private_region_entry<First,Opcodes...>(cpu);
+    if(enabled){
+        if(g_tgp_engage)++cpu->m_private_4a_resumes;
+        private_region_entry<First,Opcodes...>(cpu);
+    }
     else compiled_instruction<first_opcode[0]>(cpu);
 }
 
@@ -1172,7 +1181,10 @@ template<u16 First,u32... Opcodes>
 void mb86233_device::command32_region_entry(mb86233_device *cpu)
 {
     constexpr u32 first_opcode[]={Opcodes...};
-    if(g_command32_regions)private_region_entry_impl<true,First,Opcodes...>(cpu);
+    if(g_command32_regions){
+        if(g_tgp_engage)++cpu->m_command32_regions;
+        private_region_entry_impl<true,First,Opcodes...>(cpu);
+    }
     else compiled_instruction<first_opcode[0]>(cpu);
 }
 
@@ -1194,6 +1206,7 @@ void mb86233_device::command37_setup_entry(mb86233_device *cpu)
         compiled_instruction<0x1f5f1e10u>(cpu);
         return;
     }
+    if(g_tgp_engage)++cpu->m_native_command37s;
 
     // The two preceding FIFO reads and conditional branch already ran. Copy
     // in guest order in case the bus supplies overlapping internal windows.
@@ -1281,6 +1294,7 @@ void mb86233_device::command_suffix_entry(mb86233_device *cpu)
         compiled_instruction<Opcode>(cpu);
         return;
     }
+    if(g_tgp_engage)++cpu->m_resume_dispatches;
     const unsigned done=cpu->finish_command_dispatch<First>(0);
     cpu->m_icount-=int(done);
     cpu->m_compiled_instructions+=done-1;
@@ -1295,6 +1309,7 @@ void mb86233_device::command_intake_entry(mb86233_device *cpu)
     // Keep the RF read, including empty-FIFO stalls and timing callbacks.
     command_entry<255,0x1c1f2621u>(cpu);
     if(!eligible||cpu->m_pc!=0x36||cpu->m_icount<5)return;
+    if(g_tgp_engage)++cpu->m_fused_intakes;
 
     cpu->m_ppc=cpu->m_pc++;
     ++cpu->m_compiled_instructions;
@@ -1346,7 +1361,8 @@ bool mb86233_device::native_matrix()
     // committed together; all other inputs retain individual DSP execution.
     static const bool extended=std::getenv("VF2_TGP_EXTENDED_MATRIX")!=nullptr;
     if(m_ppc!=0xbc3&&m_ppc!=0xbfb&&m_ppc!=0xbfc)return false;
-    if(m_ppc==0xbfc&&!extended)return false;
+    const bool extended_entry=m_ppc==0xbfc;
+    if(extended_entry&&!extended)return false;
     const bool reverse=m_ppc!=0xbc3,load_left=m_ppc==0xbfb;
     const int cycles=reverse?(load_left?100:99):95;
     const unsigned left=load_left?0x20:m_x0;
@@ -1382,6 +1398,7 @@ bool mb86233_device::native_matrix()
     m_alu_r1=m_d;m_alu_r2=m_p;stset_set_sz_fp(m_d);alu_update_st();
     m_ppc=reverse?0xc34:0xbf9;m_pc=reverse?0xc35:0xbfa;m_icount-=cycles;
     m_compiled_instructions+=reverse?(load_left?57:56):54; // the entry dispatch already counted one
+    if(g_tgp_engage&&extended_entry)++m_extended_matrices;
     ++m_native_matrices;return true;
 }
 
@@ -1526,7 +1543,8 @@ const mb86233_device::compiled_entry *mb86233_device::compiled_program()
 
 bool mb86233_device::precompiled()const
 {
-	return compiled_program()!=nullptr&&std::getenv("VF2_TGP_INTERP")==nullptr;
+	static const bool interpreter=std::getenv("VF2_TGP_INTERP")!=nullptr;
+	return compiled_program()!=nullptr&&!interpreter;
 }
 
 void mb86233_device::execute_run()
@@ -1561,16 +1579,6 @@ struct tgp_slice_options {
 #else
     static constexpr bool profiled_regions=false;
 #endif
-#if defined(DAYTONA_TGP_COMMAND36_REGIONS)
-    bool daytona_fused_dispatch=std::getenv("DAYTONA_TGP_FUSED_DISPATCH")!=nullptr;
-    bool daytona_repeat_moves=std::getenv("DAYTONA_TGP_REPEAT_MOVES")!=nullptr;
-    bool daytona_cached_dispatch=std::getenv("DAYTONA_TGP_CACHED_DISPATCH")!=nullptr;
-    bool daytona_trace_cache=std::getenv("DAYTONA_TGP_TRACE_CACHED_DISPATCH")!=nullptr;
-    bool daytona_command36=[] {
-        const char *value=std::getenv("DAYTONA_TGP_COMMAND36");
-        return value&&value[0]=='1'&&value[1]=='\0';
-    }();
-#endif
     bool cached_entry=std::getenv("VF2_TGP_CACHED_ENTRY")&&!sample_pc&&!interpreter&&
         resume_native&&matrix_native&&single&&!guarded&&private_regions&&!reference_counts&&
         !native_jit&&!g_tgp_command_samples;
@@ -1584,34 +1592,29 @@ void mb86233_device::execute_run_impl(const u32 *mapped, const uint64_t *mapped_
     static const tgp_slice_options options;
     const bool sample_pc=options.sample_pc;
 #if defined(VF2_TGP_AOT)
-    const auto run_direct_handlers = [&](const compiled_entry *entries) {
-        uint32_t instructions=0;
-        while(m_icount>0) {
-            m_ppc=m_pc++;
-            ++instructions;
-            entries[m_ppc&0xfff].run(this);
-        }
-        m_compiled_instructions+=instructions;
-    };
-#if defined(DAYTONA_TGP_COMMAND36_REGIONS)
-    // Only the command table chosen after a complete uploaded-program
-    // comparison is cached. Hooks and live matrix continuations still
-    // enter through the general dispatcher.
-    if(m_cached_daytona_dispatch && mapped && mapped==m_checked_program &&
-       *mapped_revision && *mapped_revision==m_checked_revision &&
-       m_block_program_matches && m_fast_ram_checked && m_fast_ram.low && m_fast_ram.high &&
-       !on_instruction && !m_pending_matrix.active) {
-        m_private_regions_allowed=options.single&&options.private_regions;
-        m_native_matrix_allowed=options.matrix_native;
-        m_native_resume_allowed=options.matrix_native&&options.resume_native;
-        if(options.daytona_trace_cache&&!m_cached_daytona_reported) {
-            std::fprintf(stderr,"Daytona DSP cached dispatch hit\n");
-            m_cached_daytona_reported=true;
-        }
-        run_direct_handlers(m_cached_daytona_dispatch);
-        return;
+    if(g_tgp_engage){
+        // One line per process: which S6 path the launcher actually selected.
+        static const bool once=[](){
+            std::fprintf(stderr,"TGP engage: native_matrix=%d resumable_matrix=%d native_rotation=%d resumable_rotation=%d native_translation=%d extended=%d resume4a=%d native_dispatch=%d fused_intake=%d native_command37=%d resume_dispatch=%d command32=%d packed=%d read_window=%d stable_program=%d\n",
+                std::getenv("VF2_TGP_NATIVE_MATRIX")!=nullptr,
+                std::getenv("VF2_TGP_RESUMABLE_MATRIX")!=nullptr,
+                std::getenv("VF2_TGP_NATIVE_ROTATION")!=nullptr,
+                std::getenv("VF2_TGP_RESUMABLE_ROTATION")!=nullptr,
+                std::getenv("VF2_TGP_NATIVE_TRANSLATION")!=nullptr,
+                std::getenv("VF2_TGP_EXTENDED_MATRIX")!=nullptr,
+                std::getenv("VF2_TGP_4A_RESUME")!=nullptr,
+                std::getenv("VF2_TGP_NATIVE_DISPATCH")!=nullptr,
+                std::getenv("VF2_TGP_FUSED_COMMAND_INTAKE")!=nullptr,
+                std::getenv("VF2_TGP_NATIVE_COMMAND37")!=nullptr,
+                std::getenv("VF2_TGP_RESUME_DISPATCH")!=nullptr,
+                std::getenv("VF2_TGP_COMMAND32_REGIONS")!=nullptr,
+                std::getenv("VF2_TGP_PACKED_HANDLERS")!=nullptr,
+                std::getenv("VF2_TGP_READ_WINDOW")!=nullptr,
+                std::getenv("VF2_TGP_STABLE_PROGRAM")!=nullptr);
+            return true;
+        }();
+        (void)once;
     }
-#endif
     const compiled_entry *program=options.interpreter?nullptr:compiled_program();
     const auto run_compiled_handlers=[&] {
         // This counter is diagnostic; update it once after the slice.
@@ -1619,6 +1622,7 @@ void mb86233_device::execute_run_impl(const u32 *mapped, const uint64_t *mapped_
         if(options.packed_handlers){
             // Keep opcodes in the validation table and use half the ARMv7
             // stride for dispatch, including entry through the cached path.
+            if(g_tgp_engage)++m_packed_slices;
             static const auto handlers=[] {
                 const auto *entries=compiled_program();
                 std::array<decltype(compiled_entry::run),4096> packed{};
@@ -1626,8 +1630,10 @@ void mb86233_device::execute_run_impl(const u32 *mapped, const uint64_t *mapped_
                 return packed;
             }();
             while(m_icount>0){m_ppc=m_pc++;++instructions;handlers[m_ppc&0xfff](this);}
-            m_compiled_instructions+=instructions;
-        }else run_direct_handlers(program);
+        }else{
+            while(m_icount>0){m_ppc=m_pc++;++instructions;program[m_ppc&0xfff].run(this);}
+        }
+        m_compiled_instructions+=instructions;
     };
 #if defined(VF2_TGP_PROFILED_REGIONS)
     const auto profiled_handlers=[]() -> const compiled_entry * {
@@ -1655,13 +1661,11 @@ void mb86233_device::execute_run_impl(const u32 *mapped, const uint64_t *mapped_
     // A stable mapped image already selected these private handlers. A different
     // program or pending continuation still enters normal validation.
     if(cache_profiled&&options.profiled_regions&&options.cached_entry&&!options.packed_handlers&&
-#if defined(DAYTONA_TGP_COMMAND36_REGIONS)
-       !options.daytona_command36&&
-#endif
        program&&mapped&&mapped==m_checked_program&&m_block_program_matches&&
        *mapped_revision&&*mapped_revision==m_checked_revision&&!on_instruction&&
        m_fast_ram_checked&&m_private_regions_allowed&&m_native_resume_allowed&&!m_pending_matrix.active){
-        run_direct_handlers(profiled_handlers());
+        program=profiled_handlers();
+        run_compiled_handlers();
         return;
     }
 #endif
@@ -1680,6 +1684,7 @@ void mb86233_device::execute_run_impl(const u32 *mapped, const uint64_t *mapped_
         if(!m_fast_ram.low||!m_fast_ram.high)m_fast_ram={};
         m_fast_ram_checked=true;
     }
+    if(g_tgp_engage&&m_fast_ram.high)++m_read_window_slices;
 #if defined(VF2_TGP_AOT)
     const u32 *flat=nullptr;
     uint64_t revision=0;
@@ -1708,130 +1713,6 @@ void mb86233_device::execute_run_impl(const u32 *mapped, const uint64_t *mapped_
         if(options.profiled_regions&&m_private_regions_allowed&&!options.native_jit&&
            !options.packed_handlers&&!options.reference_counts&&!g_tgp_command_samples){
             program=profiled_handlers();
-        }
-#endif
-#if defined(DAYTONA_TGP_COMMAND36_REGIONS)
-        if(options.daytona_command36&&!sample_pc&&!options.native_jit&&!options.reference_counts&&
-           !options.packed_handlers&&m_fast_ram.low&&m_fast_ram.high){
-            // This alternate AOT table is selected only after verifying the entire
-            // uploaded DSP image and callback-free instruction fetches.
-            static const auto command36=[] {
-                std::array<compiled_entry,4096> table{};
-                std::copy_n(compiled_program(),table.size(),table.begin());
-                const auto region=[]<u16 First,u32... Words>() {
-                    static_assert((private_instruction(Words)&&...));
-                    static_assert(((Words>>26<0x10||Words>>26>0x1f||
-                                    private_register(Words>>24))&&...));
-                    constexpr int cycles=(private_cycles(Words)+...);
-                    constexpr u32 first[]={Words...};
-                    return +[](mb86233_device *cpu){
-                        if(cpu->m_ppc!=First||cpu->m_r!=1||cpu->m_stall||cpu->m_icount<cycles){
-                            cpu->execute_one(std::integral_constant<u32,first[0]>{});
-                            return;
-                        }
-                        (cpu->private_step<Words>(),...);
-                        cpu->m_pc=First+sizeof...(Words);
-                        cpu->m_ppc=cpu->m_pc-1;
-                        cpu->m_icount-=cycles;
-                        cpu->m_compiled_instructions+=sizeof...(Words)-1;
-                        cpu->m_block_instructions+=sizeof...(Words);
-                        ++cpu->m_blocks_run;
-                    };
-                };
-                const auto repeat=[]<u16 Address,u32 Word>() {
-                    return +[](mb86233_device *cpu){
-                        // Retain every external read and its precise guest timestamp.
-                        // Collapse repeated handler dispatch only while the original
-                        // instruction leaves the PC here and the slice can continue.
-                        constexpr auto word=std::integral_constant<u32,Word>{};
-                        unsigned count=1;
-                        cpu->execute_one(word);
-                        if(cpu->m_ppc==Address){
-                            while(cpu->m_icount>0&&cpu->m_pc==Address){
-                                cpu->m_ppc=cpu->m_pc++;
-                                cpu->execute_one(word);
-                                ++count;
-                            }
-                        }
-                        cpu->m_compiled_instructions+=count-1;
-                        if(count>1){
-                            cpu->m_block_instructions+=count;
-                            ++cpu->m_blocks_run;
-                        }
-                    };
-                };
-#define DAYTONA_REGION(first, ...) table[first].run=region.template operator()<first,__VA_ARGS__>();
-#define DAYTONA_REPEAT(address, word) table[address].run=repeat.template operator()<address,word>();
-                DAYTONA_TGP_COMMAND36_REGIONS(DAYTONA_REGION,DAYTONA_REPEAT)
-                const auto intake=[]<u16 First>(){
-                    static_assert(First==0x04d||First==0x054);
-                    constexpr int minimum=First==0x04d?7:4;
-                    constexpr u32 first_opcode=First==0x04d?0x1c1dc07fu:0x1c1f3214u;
-                    return +[](mb86233_device *cpu){
-                        if(cpu->m_ppc!=First||cpu->m_r!=1||cpu->m_stall||cpu->m_icount<minimum){
-                            cpu->execute_one(std::integral_constant<u32,first_opcode>{});
-                            return;
-                        }
-                        int done=0;
-                        if constexpr(First==0x04d){
-                            cpu->execute_one<true>(std::integral_constant<u32,0x1c1dc07fu>{});
-                            cpu->execute_one<true>(std::integral_constant<u32,0x3c000014u>{});
-                            cpu->execute_one<true>(std::integral_constant<u32,0x1c1f1815u>{});
-                            cpu->execute_one<true>(std::integral_constant<u32,0x1c1f320cu>{});
-                            cpu->execute_one<true>(std::integral_constant<u32,0x1c1f2014u>{});
-                            cpu->execute_one<true>(std::integral_constant<u32,0x1f7db800u>{});
-                            cpu->m_ppc=0x053;
-                            cpu->m_pc=0x054;
-                            cpu->execute_one<true>(std::integral_constant<u32,0xfe0000a1u>{});
-                            done=7;
-                        }
-                        if((First==0x054||cpu->m_pc==0x054)&&cpu->m_icount-done>=4){
-                            cpu->execute_one<true>(std::integral_constant<u32,0x1c1f3214u>{});
-                            cpu->execute_one<true>(std::integral_constant<u32,0x39000058u>{});
-                            cpu->execute_one<true>(std::integral_constant<u32,0x1f5db800u>{});
-                            cpu->m_ppc=0x057;
-                            cpu->m_pc=0x058;
-                            cpu->execute_one<true>(std::integral_constant<u32,0xbf624019u>{});
-                            done+=4;
-                            // All in-range entries are validated unconditional branches.
-                            if(cpu->m_icount>done&&cpu->m_pc>=0x058&&cpu->m_pc<=0x0a0){
-                                cpu->m_ppc=cpu->m_pc;
-                                cpu->m_pc=u16(compiled_program()[cpu->m_pc].opcode);
-                                ++done;
-                            }
-                        }
-                        cpu->m_icount-=done;
-                        cpu->m_compiled_instructions+=done-1;
-                        cpu->m_block_instructions+=done;
-                        ++cpu->m_blocks_run;
-                    };
-                };
-                constexpr std::array<u32,11> intake_words{
-                    0x1c1dc07f, 0x3c000014, 0x1c1f1815, 0x1c1f320c, 0x1c1f2014,
-                    0x1f7db800, 0xfe0000a1, 0x1c1f3214, 0x39000058, 0x1f5db800,
-                    0xbf624019
-                };
-                const bool exact_intake=
-                    std::equal(intake_words.begin(),intake_words.end(),table.begin()+0x04d,
-                               [](u32 word,const compiled_entry &entry){return entry.opcode==word;})&&
-                    std::all_of(table.begin()+0x058,table.begin()+0x0a1,
-                                [](const compiled_entry &entry){return entry.opcode>>16==0xbf60;});
-                if(options.daytona_fused_dispatch&&exact_intake){
-                    table[0x04d].run=intake.template operator()<0x04d>();
-                    table[0x054].run=intake.template operator()<0x054>();
-                }
-                if(options.daytona_repeat_moves&&table[0x0ea].opcode==0x1c1343a1u&&
-                   table[0x0f1].opcode==0x1c0f43a1u){
-                    table[0x0ea].run=&compiled_repeat_move<0x1c1343a1u,true>;
-                    table[0x0f1].run=&compiled_repeat_move<0x1c0f43a1u,true>;
-                }
-#undef DAYTONA_REPEAT
-#undef DAYTONA_REGION
-                return table;
-            }();
-            program=command36.data();
-            if(options.daytona_cached_dispatch&&mapped)
-                m_cached_daytona_dispatch=program;
         }
 #endif
         // The bus guarantees this revision cannot change within run(). The
@@ -1884,7 +1765,7 @@ void mb86233_device::execute_run_impl(const u32 *mapped, const uint64_t *mapped_
 #undef VF2_TGP_HELPER
 
 #if defined(VF2_TGP_AOT)
-template<u32 Opcode,bool TrustedRepeat> void mb86233_device::compiled_repeat_move(mb86233_device *cpu)
+template<u32 Opcode> void mb86233_device::compiled_repeat_move(mb86233_device *cpu)
 {
     constexpr bool high_to_low=Opcode==0x1c1343a1u;
     constexpr bool low_to_high=Opcode==0x1c0f43a1u;
@@ -1893,8 +1774,7 @@ template<u32 Opcode,bool TrustedRepeat> void mb86233_device::compiled_repeat_mov
     static_assert(high_to_low||low_to_high||ram_fill||a_fill);
     // A trusted, unobserved slice can take consecutive pure MOVs at once.
     // Keep each word's forward read/write order even if RAM windows alias.
-    if((TrustedRepeat||cpu->m_native_matrix_allowed)&&cpu->m_icount>0&&cpu->m_r!=1&&
-       !cpu->m_stall&&cpu->m_fast_ram.low&&cpu->m_fast_ram.high){
+    if(cpu->m_native_matrix_allowed&&cpu->m_icount>0&&cpu->m_r!=1&&!cpu->m_stall&&cpu->m_fast_ram.low){
         const unsigned remaining=cpu->m_r?cpu->m_r:256;
         const unsigned count=std::min(unsigned(cpu->m_icount),remaining);
         const unsigned x0=cpu->m_x0,x1=cpu->m_x1;
@@ -1916,10 +1796,6 @@ template<u32 Opcode,bool TrustedRepeat> void mb86233_device::compiled_repeat_mov
             cpu->m_icount-=int(count);
             cpu->m_compiled_instructions+=count-1; // The dispatch already counted one MOV.
             cpu->m_r=count==remaining?1:u8(remaining-count);
-            if constexpr(TrustedRepeat){
-                ++cpu->m_blocks_run;
-                cpu->m_block_instructions+=count;
-            }
             if(count!=remaining)cpu->m_pc=cpu->m_ppc;
             return;
         }

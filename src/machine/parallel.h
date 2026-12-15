@@ -17,12 +17,24 @@
 #include <pthread.h>
 #include <unistd.h>
 #endif
+#if defined(__linux__) && defined(__arm__) && defined(__ARM_PCS_VFP)
+#include <array>
+#include <pthread.h>
+#endif
 
 class row_pool
 {
 public:
 	static row_pool &get() { static row_pool p; return p; }
 	int threads() const { return int(m_workers.size()) + 1; }
+#if defined(__linux__) && defined(__arm__) && defined(__ARM_PCS_VFP)
+	bool two_worker_handles(std::array<pthread_t, 2> &handles)
+	{
+		if (m_workers.size() != handles.size()) return false;
+		for (size_t i = 0; i < handles.size(); ++i) handles[i] = m_workers[i].native_handle();
+		return true;
+	}
+#endif
 	class lock_wait_sample {
 	public:
 		explicit lock_wait_sample(int64_t *total) : previous(t_lock_wait_ns)

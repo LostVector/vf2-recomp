@@ -6,7 +6,7 @@ build recipe, boot log, and test plan. This document remains the research
 record that the implementation follows.
 
 Source of truth: the untouched stock rootfs backup
-`C:/Users/rkuo/Downloads/astro-city-mini-tools/backups/20261116-164406/nandd.img`.
+`<tools>/backups/20261116-164406/nandd.img`.
 It is a raw ext4 image (no partition table) and was extracted offline with
 `debugfs -R 'rdump / /tmp/root'`. Every path below that starts with `/` is a
 path **inside nandd**. The boot chain (nandb env, nandc boot image) is outside

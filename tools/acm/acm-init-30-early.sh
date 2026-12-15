@@ -1,17 +1,13 @@
 #!/bin/ash
 
-# Early-exit nandc init with an optional boot-status screen.
+# Early-exit variant of acm-init-30.sh (NOT installed yet).
 #
-# USB wait: polls /dev/sda1 once a second for at most 30 seconds. Once
-# /proc/uptime reaches USB_FALLBACK_UPTIME (5 s) it boots the internal NAND root
-# immediately if no interface with bInterfaceClass 08 (mass storage) exists.
-#
-# Boot-status screen: a small static /bootstatus daemon is started as early as
-# the framebuffer is available and killed just before either switch_root. It
-# draws the USB-found state, the live countdown and the boot target on /dev/fb0.
-# The loop only writes /bootstatus.state when the phase changes (wait ->
-# disk/usb/stock), so the USB fallback timing is unchanged. If the daemon or
-# the framebuffer fails, boot proceeds exactly as without it.
+# Differences from the installed 30-attempt init:
+#   - polls /dev/sda1 once a second for at most 30 seconds, as before;
+#   - once /proc/uptime reaches USB_FALLBACK_UPTIME (5 s) it boots the internal
+#     NAND root immediately if no interface with bInterfaceClass 08 (mass
+#     storage) exists;
+#   - everything else is byte-for-byte the installed init.
 #
 # Evidence from the December 7, 2026 NAND boot, with kernel timestamps:
 #   2.28 s  internal 4-port hub 1-1 (14cd:8601) appears
@@ -25,17 +21,10 @@
 
 USB_FALLBACK_UPTIME=5
 
-BOOTSTATUS=/bootstatus
-BOOTSTATUS_STATE=/bootstatus.state
-BOOTSTATUS_PID=
-BOOTSTATUS_PHASE=
-
 usb_mass_storage() {
     for f in /sys/bus/usb/devices/*/bInterfaceClass; do
         [ -f "$f" ] || continue
-        class=
-        read class < "$f" 2>/dev/null
-        [ "$class" = "08" ] && return 0
+        [ "$(cat "$f")" = "08" ] && return 0
     done
     return 1
 }
@@ -46,60 +35,13 @@ uptime_seconds() {
     echo "${up%%.*}"
 }
 
-# The framebuffer screen is optional.  The daemon is started once before the
-# USB polling loop and killed just before switch_root; the loop only writes the
-# small state file when the phase changes, so the 5 s fallback keeps its timing.
-status_set() {
-    [ -n "$BOOTSTATUS_PID" ] || return 0
-    [ "$1" = "$BOOTSTATUS_PHASE" ] && return 0
-    BOOTSTATUS_PHASE=$1
-    echo "$1 $2" 2>/dev/null > "$BOOTSTATUS_STATE" || true
-}
-
-status_start() {
-    [ -x "$BOOTSTATUS" ] || return 0
-    [ -n "$BOOTSTATUS_PID" ] && return 0
-    # The daemon opens /dev/fb0 itself.  When the kernel has already mounted
-    # devtmpfs this succeeds before our own mount below; otherwise the call is
-    # a no-op and status_start runs again after the mount.
-    [ -e /dev/fb0 ] || return 0
-    # Same LCD routing switch as the stock change_output.sh, minus the
-    # disptrans-cli scaler call (the framebuffer is set to 480x800 directly).
-    # Every write is best effort: the stock rootfs repeats this after
-    # switch_root, so a failure here cannot break the stock boot.
-    echo 0 2>/dev/null > /sys/class/disp/disp/attr/lcd_para || true
-    echo 1 2>/dev/null > /sys/class/lcd/reload_lcd_panel_func || true
-    echo 0 2>/dev/null > /sys/class/disp/disp/attr/lcd || true
-    echo 1 2>/dev/null > /sys/class/disp/disp/attr/lcd || true
-    echo "wait $USB_FALLBACK_UPTIME" 2>/dev/null > "$BOOTSTATUS_STATE" || return 0
-    BOOTSTATUS_PHASE=wait
-    "$BOOTSTATUS" "$BOOTSTATUS_STATE" >/dev/null 2>&1 &
-    BOOTSTATUS_PID=$!
-}
-
-status_stop() {
-    if [ -n "$BOOTSTATUS_PID" ]
-    then
-        kill "$BOOTSTATUS_PID" 2>/dev/null
-        BOOTSTATUS_PID=
-    fi
-    return 0
-}
-
 boot_internal() {
     echo "No USB found, booting internal"
-    if usb_mass_storage
-    then
-        status_set stock-disk 0
-    else
-        status_set stock 0
-    fi
     mkdir -p /tmp/nandd
     mount /dev/nandd   /tmp/nandd
     mount --move /sys  /tmp/nandd/sys
     mount --move /proc /tmp/nandd/proc
     sleep 3
-    status_stop
     exec switch_root   /tmp/nandd /sbin/init
 }
 
@@ -113,27 +55,13 @@ do_root() {
     mount -t proc  -o nodev,noexec,nosuid proc  /proc  	|| return 1
     mount -t sysfs -o nodev,noexec,nosuid sysfs /sys 	|| return 1
 
-    # Earliest possible start: if the kernel already mounted devtmpfs, the
-    # framebuffer node exists now and the daemon runs before our own devtmpfs
-    # mount below.  Otherwise status_start is a no-op here.
-    status_start
     mount -t devtmpfs none /dev
-    status_start
-    loop_start=$(uptime_seconds)
 
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do    
         if ! do_mount "/dev/sda1"
         then
             echo "Waiting for the root device"
-            found=0
-            if usb_mass_storage
-            then
-                found=1
-                status_set disk "$((loop_start + 30))"
-            else
-                status_set wait "$USB_FALLBACK_UPTIME"
-            fi
-            if [ "$(uptime_seconds)" -ge "$USB_FALLBACK_UPTIME" ] && [ "$found" -eq 0 ]
+            if [ "$(uptime_seconds)" -ge "$USB_FALLBACK_UPTIME" ] && ! usb_mass_storage
             then
                 echo "No mass-storage interface by uptime ${USB_FALLBACK_UPTIME}s, booting internal"
                 boot_internal
@@ -141,13 +69,17 @@ do_root() {
             sleep 1
         else
             echo "USB root device found... mounting"
-            status_set usb 0
             break
         fi
         if [[ $i -eq 30 ]];
         then
             echo "No USB found, booting internal"
-            boot_internal
+            mkdir -p /tmp/nandd
+            mount /dev/nandd   /tmp/nandd
+	    mount --move /sys  /tmp/nandd/sys 
+	    mount --move /proc /tmp/nandd/proc
+	    sleep 3
+            exec switch_root   /tmp/nandd /sbin/init
         fi
     done
 
@@ -197,13 +129,11 @@ do_root() {
     mount --move /dev  	       /new_root/dev  	 || return 1
 
     # switch to the new root
-    status_stop
     exec switch_root /new_root /sbin/init || return 1
 }
 
 if ! do_root
 then
-    status_stop
     echo "oooutch !"
     /bin/ash
 fi

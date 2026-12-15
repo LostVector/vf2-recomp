@@ -8,7 +8,9 @@
 // Giles), with machine/gen_fifo.cpp (Olivier Galibert) for the two FIFOs between i960 and TGP.
 // The sound board's 68000 is MAME's (cpu/m68000, Olivier Galibert), on the board's bus.
 #include "model2a.h"
+#ifndef MODEL2_ORIGINAL
 #include "rom_pages.h"
+#endif
 #include "../core/scheduler_gap.h"
 #include "../core/frame_clock.h"
 #include "parallel.h"
@@ -212,12 +214,15 @@ mb86233_device &model2a::tgp() { return m_tgp->cpu; }
 romset::result model2a::take_sound_regions()
 {
 	romset::result r;
+#ifdef MODEL2_ORIGINAL
+	if (m_original_sound) m_original_sound->detach_program_rom();
+#endif
 	r.regions[romset::AUDIOCPU]=std::move(m_roms.regions[romset::AUDIOCPU]);
 	r.regions[romset::SAMPLES]=std::move(m_roms.regions[romset::SAMPLES]);
 	return r;
 }
 
-#if defined(__linux__)
+#if defined(__linux__) && !defined(MODEL2_ORIGINAL)
 // Never discard allocator headers or adjoining allocations at the ends.
 static void discard_zero_rom_pages(std::span<const u8> region)
 {
@@ -313,23 +318,17 @@ static size_t share_region_pages(std::vector<u8> &region, const char *tag, const
 	}
 	if (backing.empty()) return 0;
 
-	std::string path = std::string(dir) + "/.romshare." + tag + ".XXXXXX";
-	int fd = mkstemp(path.data());
+	char path[256];
+	std::snprintf(path, sizeof path, "%s/.romshare.%d.%s", dir, int(getpid()), tag);
+	int fd = ::open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
 	if (fd < 0) return 0;
-	struct statfs fs{};
-	if (unlink(path.c_str()) != 0 || fstatfs(fd, &fs) != 0
-		|| (fs.f_type != TMPFS_MAGIC && fs.f_type != RAMFS_MAGIC)) {
-		close(fd);
-		return 0;
-	}
-	fcntl(fd, F_SETFD, FD_CLOEXEC);
 	// tmpfs: write the shared frames, then map them read-only over every member.
 	for (size_t done = 0; done < backing.size(); ) {
 		ssize_t n = ::pwrite(fd, backing.data() + done, backing.size() - done, off_t(done));
-		if (n < 0 && errno == EINTR) continue;
-		if (n <= 0) { ::close(fd); return 0; }
+		if (n <= 0) { ::close(fd); ::unlink(path); return 0; }
 		done += size_t(n);
 	}
+	::unlink(path);   // mappings below keep the inode and its pages alive
 	size_t freed = 0;
 	// Fold every member of a shared group, the canonical included: leaving the
 	// canonical as its own anon page would cost one anon + one shared frame per
@@ -355,11 +354,21 @@ void model2a::release_unused_roms()
 #endif
 			romset::OTHER_DATA, romset::VIDEO_UNK})
 		std::vector<u8>().swap(m_roms.regions[id]);
-#if defined(__linux__)
-	for (const auto &region : m_roms.regions) discard_zero_rom_pages(region);
-#ifdef MODEL2_ORIGINAL
-	const size_t page = size_t(sysconf(_SC_PAGESIZE));
-	if (!page || (page & (page - 1))) return;
+#if defined(__linux__) && defined(MODEL2_ORIGINAL)
+	// Discard zero-filled pages without touching adjoining allocations.
+	const size_t page=size_t(sysconf(_SC_PAGESIZE));
+	if (!page || (page & (page-1))) return;
+	std::vector<u8> zero(page,0);
+	for (auto &region : m_roms.regions) {
+		if(region.empty())continue;
+		uintptr_t begin=(reinterpret_cast<uintptr_t>(region.data())+page-1)&~uintptr_t(page-1);
+		uintptr_t end=(reinterpret_cast<uintptr_t>(region.data())+region.size())&~uintptr_t(page-1),run=0;
+		for(uintptr_t at=begin;at<end;at+=page){
+			if(!std::memcmp(reinterpret_cast<const void*>(at),zero.data(),page)){if(!run)run=at;}
+			else if(run){madvise(reinterpret_cast<void*>(run),at-run,MADV_DONTNEED);run=0;}
+		}
+		if(run)madvise(reinterpret_cast<void*>(run),end-run,MADV_DONTNEED);
+	}
 	// The MAIN_DATA mirrors fold to their source block (see fold_data), so their
 	// physical pages are never read once the region has been hashed. Discard the
 	// seven mirror pages: 7 MiB on Daytona. The source block stays resident.
@@ -388,14 +397,16 @@ void model2a::release_unused_roms()
 				s.tag, f, f * page / 1024);
 		}
 	}
-#endif
-
+#elif defined(__linux__)
+	for (const auto &region : m_roms.regions) discard_zero_rom_pages(region);
 #endif
 }
 
+#ifndef MODEL2_ORIGINAL
 struct model2a::compact_roms {
     rom_page_mapping data, polygons, textures;
 };
+#endif
 
 void model2a::rom_residency_report() const
 {
@@ -405,11 +416,15 @@ void model2a::rom_residency_report() const
 	std::fprintf(stderr,"ROM residency report (page %zu B):\n",page);
 	size_t total_virt=0,total_res=0;
 	for(int id=0;id<romset::N_REGIONS;++id){
+#ifdef MODEL2_ORIGINAL
+		const std::vector<u8> &region=m_roms.regions[id];
+#else
 		std::span<const u8> region=m_roms.regions[id];
 		if (id == romset::MAIN_DATA) region = m_data;
 		if (id == romset::TEXTURES) region = m_texture_rom;
 		if (id == romset::POLYGONS && m_compact_roms && !m_compact_roms->polygons.bytes().empty())
 			region = m_compact_roms->polygons.bytes();
+#endif
 		if(region.empty())continue;
 		uintptr_t begin=(reinterpret_cast<uintptr_t>(region.data())+page-1)&~uintptr_t(page-1);
 		uintptr_t end=(reinterpret_cast<uintptr_t>(region.data())+region.size())&~uintptr_t(page-1);
@@ -437,13 +452,20 @@ void model2a::rom_residency_report() const
 #endif
 }
 
-model2a::model2a(romset::result &&roms, bool recompile, bool compact_rom)
+model2a::model2a(romset::result &&roms, bool recompile
+#ifndef MODEL2_ORIGINAL
+    , bool compact_rom
+#endif
+)
 	: m_roms(std::move(roms)), m_rom(m_roms.regions[romset::MAINCPU]), m_data(m_roms.regions[romset::MAIN_DATA]),
+#ifndef MODEL2_ORIGINAL
 	  m_texture_rom(m_roms.regions[romset::TEXTURES]),
+#endif
 	  m_cpu(*this)
 {
 	if (m_roms.mirror_region == romset::MAIN_DATA) { m_mirror_base = m_roms.mirror_base; m_mirror_size = m_roms.mirror_size; m_mirror_end = m_roms.mirror_end; }
 	for (const std::vector<u8> &r : m_roms.regions) m_rom_hash = m_rom_hash * 0x100000001B3ull ^ m2::state_hash(r.data(), r.size());
+#ifndef MODEL2_ORIGINAL
     std::span<const u8> poly = m_roms.regions[romset::POLYGONS];
 #if defined(__linux__) && !defined(MODEL2_ORIGINAL)
     if (compact_rom) {
@@ -470,6 +492,7 @@ model2a::model2a(romset::result &&roms, bool recompile, bool compact_rom)
 #else
     (void)compact_rom;
 #endif
+#endif
 #ifdef MODEL2_ORIGINAL
 	m_rom_hash = m_rom_hash * 0x100000001B3ull ^ m2::state_hash(m_roms.io_firmware.data(), m_roms.io_firmware.size());
 	m_original_io = std::make_unique<original_io_board>(*this);
@@ -493,9 +516,13 @@ model2a::model2a(romset::result &&roms, bool recompile, bool compact_rom)
 	for (int i = 0; i < 256; i++)
 		m_gamma[i] = u8(std::max((double(i) - 64.0) * 255.0 / 191.0, 0.0));
 	m_pens.fill(0xff000000);   // rgb_t::black(), until the game writes them
+#ifdef MODEL2_ORIGINAL
+	const auto &tex = m_roms.regions[romset::TEXTURES], &poly = m_roms.regions[romset::POLYGONS];
+#else
+	const auto &tex = m_texture_rom;
+#endif
 	m_video = std::make_unique<model2_video>(reinterpret_cast<u32 *>(m_bufferram.data()), m_tex0.data(), m_tex1.data(),
-		m_lumaram.data(), m_palram.data(), m_colorxlat.data(), m_gamma,
-		m_texture_rom.data(), m_texture_rom.size(), poly.data(), poly.size());
+		m_lumaram.data(), m_palram.data(), m_colorxlat.data(), m_gamma, tex.data(), tex.size(), poly.data(), poly.size());
 	m_video->m_fbvramA = m_fbvram_a.data();
 	m_video->m_fbvramB = m_fbvram_b.data();
 	resize_screen();
@@ -767,7 +794,7 @@ void model2a::fight_cheats(int infinite, bool one_hit, bool no_time, int ring, i
 // 0x201e0bd printed by 0x8918: spaces.
 int model2a::hide_free_play_text()
 {
-	auto d = m_data;
+	auto &d = m_roms.regions[romset::MAIN_DATA];
 	// (each checked with what's around it: the image's whole record; the string with the credit
 	// texts before it, 0x201e09c-0x201e0c5)
 	if (!m_free_play_text.empty()) return 2;   // (hidden already)
@@ -785,7 +812,7 @@ int model2a::hide_free_play_text()
 
 void model2a::show_free_play_text()
 {
-	auto d = m_data;
+	auto &d = m_roms.regions[romset::MAIN_DATA];
 	for (const auto &[at, bytes] : m_free_play_text) memcpy(&d[at], bytes.data(), bytes.size());
 	m_free_play_text.clear();
 }
@@ -853,6 +880,16 @@ bool model2a::use_native(const std::string &map_path, i960rec::native_stats *sta
 	i960rec::native_stats st;
 #ifdef MODEL2_ORIGINAL
 	const u32 code_limit = i960rec::runtime::LIMIT;
+    if(std::getenv("VF2_REC_DAYTONA_PORTS")&&!std::getenv("VF2_TRACE_DEV")){
+        r->daytona_port_board=this;
+        r->daytona_port_write=[](void *board,u32 a,u32 value){
+            auto &m=*static_cast<model2a *>(board);
+            if(a>=0x00880000)m.copro_port_w(a,value);
+            else if(a>=0x00804000)m.geometry_data_w(value);
+            else m.geometry_command_w(a-0x00800000,value);
+        };
+        r->daytona_port_read=[](void *board){return static_cast<model2a *>(board)->copro_fifo_r();};
+    }
 #else
 	const u32 code_limit = u32(rom.size());
 #endif
@@ -1107,6 +1144,76 @@ template <class IO, class E> void enum32(IO &io, E &e, int32_t last)   // (one o
 }
 
 } // namespace
+
+#if defined(VF2_SCHED_DIAGNOSTICS)
+model2a::scheduler_tick_stats model2a::take_scheduler_stats()
+{
+	scheduler_tick_stats out;
+	auto &d = m_scheduler_diagnostics;
+	out.slices = d.slices; out.passes = d.passes; out.head_scans = d.head_scans;
+	out.sync_calls = d.sync_calls; out.single_line = d.single_line; out.batched_line = d.batched_line;
+	for (int i = 0; i < N_CPUS && i < scheduler_tick_stats::MAX_CPUS; ++i) {
+		out.visits[i] = d.visits[i]; out.dispatches[i] = d.dispatches[i]; out.active[i] = d.active[i];
+		out.budget[i] = d.budget[i]; out.advanced[i] = d.advanced[i]; out.early[i] = d.early[i];
+		out.sync_abort[i] = d.sync_abort[i];
+		auto &v = d.lengths[i];
+		if (!v.empty()) { std::sort(v.begin(), v.end()); out.p50[i] = v[v.size() / 2]; }
+	}
+	for (int i = 0; i < N_TIMERS && i < scheduler_tick_stats::MAX_TIMERS; ++i) { out.adjusted[i] = d.adjusted[i]; out.fired[i] = d.fired[i]; }
+	m_scheduler_diagnostics = {};
+	return out;
+}
+#endif
+
+model2a::z80_slice_stats model2a::take_z80_slice_stats()
+{
+#ifdef MODEL2_ORIGINAL
+	auto s = m_original_io->take_slice_stats();
+	z80_slice_stats out;
+	out.slices = s.slices;
+	out.budget = s.budget;
+	out.fast_calls = s.fast_calls;
+	out.fast_ticks = s.fast_ticks;
+	out.fallback_calls = s.fallback_calls;
+	if (!s.lengths.empty()) out.p50 = s.lengths[s.lengths.size() / 2];
+	return out;
+#else
+	return {};
+#endif
+}
+
+model2a::render_inputs model2a::current_render_inputs() const
+{
+	render_inputs r;
+	r.geometry = m_video->geometry_epoch();
+	r.tile_map = m_tiles.map_version;
+	r.tile_chars = m_tiles.char_version;
+	r.tile_draw = m_tiles.draw_version;
+	r.palette = m_palette_gen;
+	r.framebuffer = m_fbram_gen;
+	r.tex0 = m_video->ram_generation(model2_video::GPU_TEX0);
+	r.tex1 = m_video->ram_generation(model2_video::GPU_TEX1);
+	r.luma = m_video->ram_generation(model2_video::GPU_LUMA);
+	r.xlat = m_video->ram_generation(model2_video::GPU_XLAT);
+	r.videocontrol = m_videocontrol;
+	return r;
+}
+
+std::vector<uint64_t> model2a::render_input_hashes() const
+{
+	auto h = [](const void *p, size_t n) { return m2::state_hash(static_cast<const uint8_t *>(p), n); };
+	std::vector<uint64_t> out;
+	out.push_back(h(m_tiles.tile_ram.data(), m_tiles.tile_ram.size() * 2));
+	out.push_back(h(m_tiles.char_ram.data(), m_tiles.char_ram.size() * 2));
+	out.push_back(h(m_pens.data(), m_pens.size() * sizeof(m_pens[0])));
+	out.push_back(h(m_palram.data(), m_palram.size() * 2));
+	out.push_back(h(m_colorxlat.data(), m_colorxlat.size() * 2));
+	out.push_back(h(m_lumaram.data(), m_lumaram.size()));
+	out.push_back(h(m_tex0.data(), m_tex0.size() * sizeof(m_tex0[0])));
+	out.push_back(h(m_tex1.data(), m_tex1.size() * sizeof(m_tex1[0])));
+	out.push_back(uint64_t(m_videocontrol));
+	return out;
+}
 
 u8 *model2a::paged_base(int r)
 {
@@ -1454,6 +1561,55 @@ static const bool g_reference_duration = getenv("VF2_REFERENCE_DURATION") != nul
 static const bool g_lazy_aux_clocks = getenv("VF2_LAZY_AUX_CLOCKS") != nullptr;
 static const bool g_cooperative_fifo = getenv("VF2_COOPERATIVE_FIFO") != nullptr;
 static const bool g_cooperative_timed = getenv("VF2_COOPERATIVE_TIMED") != nullptr;
+#ifdef MODEL2_ORIGINAL
+static const bool g_tgp_lazy_service=g_cooperative_fifo&&!g_cooperative_timed&&getenv("VF2_TGP_LAZY_SERVICE");
+#else
+static constexpr bool g_tgp_lazy_service=false;
+#endif
+static const bool g_tgp_service_stats=getenv("VF2_TGP_SERVICE_STATS")!=nullptr;
+static const bool g_tgp_fast_clock=g_tgp_lazy_service&&getenv("VF2_TGP_FAST_CLOCK");
+static const bool g_tgp_verify_clock=g_tgp_fast_clock&&getenv("VF2_TGP_VERIFY_CLOCK");
+// Read once at namespace scope rather than in a function-local static: a
+// function-local static costs a guard-variable acquire load and a dmb on every
+// pass (or every CPU visit), which is the whole point of these flags being
+// constants. A namespace-scope dynamic initializer runs before main and
+// before any thread, so the hot path is a plain load.
+#ifdef MODEL2_ORIGINAL
+// A pass otherwise runs on to the next timer event, which is a whole frame
+// here. Daytona's display-list handshake is a shared-RAM flag that the TGP
+// clears (i960 PC 0x11c74 spins on 0x91fff0 until the DSP writes it back), so
+// at one pass per frame the i960 only gets one handshake per frame; the build
+// needs about five, and the race then presents one new frame in five. Capping
+// a pass lets the DSP answer inside the frame. The cap costs emulated cycles
+// only while a guest waits (the wait is charged to the waiter), so keep it
+// small; DAYTONA_TGP_QUANTUM_US=0 restores the uncapped pass.
+static const unsigned long g_tgp_quantum_us = [] {
+    const char *value = std::getenv("DAYTONA_TGP_QUANTUM_US");
+    return value ? std::min(std::strtoul(value, nullptr, 10), 1000ul) : 100ul;
+}();
+// VF2_NO_CABINET_DEFER is the A/B kill switch, because the release launcher
+// exports the defer flag unconditionally.
+static const bool g_defer_cabinet_z80 = std::getenv("DAYTONA_DEFER_CABINET_Z80") != nullptr &&
+    std::getenv("VF2_NO_CABINET_DEFER") == nullptr;
+static const bool g_z80_defer_trace = std::getenv("DAYTONA_TRACE_Z80_DEFER") != nullptr;
+static const bool g_sound_profile = std::getenv("VF2_SOUND_PROFILE") != nullptr;
+#endif
+static const bool g_force_lazy_aux = std::getenv("VF2_FORCE_LAZY_AUX") != nullptr;
+// The device-read/write and timer-poll probes live on the hottest paths. Read
+// their flags once: a getenv() per access cost ~17 ms/frame in-race (sim 19.8
+// -> 37 ms), which is far more than any probe is worth.
+#ifdef MODEL2_ORIGINAL
+static const bool g_trace_dev = std::getenv("VF2_TRACE_DEV") != nullptr;
+static const bool g_trace_irq_ack = std::getenv("VF2_TRACE_IRQ_ACK") != nullptr;
+static const bool g_trace_timer_poll = std::getenv("VF2_TRACE_TIMER_POLL") != nullptr;
+static const bool g_no_timer_poll_collapse = std::getenv("VF2_NO_TIMER_POLL_COLLAPSE") != nullptr;
+#else
+static constexpr bool g_trace_dev=false;
+static constexpr bool g_trace_irq_ack=false;
+static constexpr bool g_trace_timer_poll=false;
+static constexpr bool g_no_timer_poll_collapse=false;
+#endif
+static const bool g_68k_irq_log = std::getenv("VF2_SND_LOG") != nullptr;
 static const unsigned g_cooperative_batch = unsigned(std::clamp(getenv("VF2_COOPERATIVE_BATCH")?atoi(getenv("VF2_COOPERATIVE_BATCH")):1,1,8));
 static bool sched_log_on(double ns)
 {
@@ -1636,8 +1792,7 @@ void model2a::apply_line_state(int line,int state)
 		break;
 	case L_68K_IRQ0 + 0: case L_68K_IRQ0 + 1: case L_68K_IRQ0 + 2: case L_68K_IRQ0 + 3:
 	case L_68K_IRQ0 + 4: case L_68K_IRQ0 + 5: case L_68K_IRQ0 + 6: case L_68K_IRQ0 + 7: {
-		static const bool log = getenv("VF2_SND_LOG") != nullptr;
-		if (log) fprintf(stderr, "68k line %d %d at %llu (pc %06x, frame %llu)\n", line - L_68K_IRQ0, state, (unsigned long long)(time() / m_sched[CPU_68K].period), m_68k->pc(), (unsigned long long)m_frame_number);
+		if (g_68k_irq_log) fprintf(stderr, "68k line %d %d at %llu (pc %06x, frame %llu)\n", line - L_68K_IRQ0, state, (unsigned long long)(time() / m_sched[CPU_68K].period), m_68k->pc(), (unsigned long long)m_frame_number);
 		m_68k->set_input_line(line - L_68K_IRQ0, state);
 		break;
 	}
@@ -1745,8 +1900,7 @@ void model2a::timeslice()
 	// Cost probe only: take the lazy-aux path even with the board on, so a held
 	// 68000 is not visited for every synchronization. The board is independent
 	// of the i960, so the game still runs.
-	static const bool force_lazy_aux=std::getenv("VF2_FORCE_LAZY_AUX")!=nullptr;
-	if((g_lazy_aux_clocks&&!m_sound_on&&!m_sound_only)||(force_lazy_aux&&!m_sound_only)){
+	if((g_lazy_aux_clocks&&!m_sound_on&&!m_sound_only)||(g_force_lazy_aux&&!m_sound_only)){
         if(g_scheduler_gaps)timeslice_impl<true,true,false>();else timeslice_impl<true,false,false>();
     }else{
         if(g_scheduler_gaps)timeslice_impl<false,true,false>();else timeslice_impl<false,false,false>();
@@ -1775,10 +1929,7 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
     // With byte-level UART, idle serial clocks no longer bound scheduler
     // passes. Daytona also polls DSP results in shared RAM without a FIFO
     // stall, so cap a pass while the DSP can make progress.
-    static const atime tgp_quantum=[] {
-        const char *value=std::getenv("DAYTONA_TGP_QUANTUM_US");
-        return value?atime(std::min(std::strtoul(value,nullptr,10),1000ul))*(AS_PER_SEC/1000000):atime(0);
-    }();
+    const atime tgp_quantum=g_tgp_quantum_us?atime(g_tgp_quantum_us*(uint64_t(AS_PER_SEC)/1000000)):atime(0);
 #endif
     using clock_type=std::conditional_t<Modular,uint64_t,atime>;
     auto clock=[](atime t)->clock_type {if constexpr(Modular)return uint64_t(t);else return t;};
@@ -1792,11 +1943,14 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
 		const atime initial_target=m_timer[head].expire;
         clock_type target=clock(initial_target);
         auto absolute_target=[&]()->atime{if constexpr(Modular)return vf2::frame_clock::restore(initial_target,target);else return target;};   // (MAME's 1/60 s quantum never comes first here)
+        const bool suspension_pending=m_suspend_changes;
 		if (m_suspend_changes) apply_suspend_changes();
+        clock_type quantum_deadline=target;
+        bool quantum_cap=false;
 #ifdef MODEL2_ORIGINAL
         if(tgp_quantum&&m_link_fast&&!m_sound_only&&!m_sched[CPU_TGP].suspend){
             const auto deadline=clock(m_base+tgp_quantum);
-            if(less(deadline,target))target=deadline;
+            if(less(deadline,target)){target=quantum_deadline=deadline;quantum_cap=true;}
         }
 #endif
         if constexpr(SkipInert){
@@ -1808,7 +1962,10 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
                 const auto &c=m_sched[id];
                 return std::bit_cast<int64_t>(target-uint64_t(c.local))<int64_t(uint64_t(c.period));
             };
-            if(new_head&&target==clock(initial_target)&&short_of_cycle(CPU_I960)&&short_of_cycle(CPU_TGP)&&short_of_cycle(CPU_Z80)){
+            // With no suspension change, the same proof also applies to
+            // a pass at the existing timer head.
+            if((new_head||!suspension_pending)&&target==clock(initial_target)&&
+                short_of_cycle(CPU_I960)&&short_of_cycle(CPU_TGP)&&short_of_cycle(CPU_Z80)){
                 m_base=initial_target;
                 break;
             }
@@ -1821,9 +1978,20 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
 			cpu_sched &c = m_sched[id];
 			if constexpr(!Modular)if (m_sound_only && id != CPU_68K) { c.local = std::max(c.local, target); continue; }   // (a sound board alone)
 			if (!(c.suspend == 0 || c.eat)) continue;
+#ifdef MODEL2_ORIGINAL
+            // The modular path compares its own low-limb target, and the
+            // non-modular path takes the ordering test from scheduler_gap_low
+            // together with the gap below; only the cooperative probe needs
+            // the ordering test here.
+            if constexpr(!NarrowGap && Modular)if(less(target,clock(c.local)))continue;
+#else
             if constexpr(!NarrowGap)if(less(target,clock(c.local)))continue;
+#endif
 			if constexpr(!Modular)if(g_cooperative_fifo&&g_cooperative_timed&&id==CPU_I960&&m_cooperative_cpu_ready>c.local){
                 if constexpr(NarrowGap)if(target<c.local)continue;
+#ifdef MODEL2_ORIGINAL
+                else if(less(target,clock(c.local)))continue;
+#endif
                 const uint64_t available=div_atime(target-c.local,c.period);
                 if(!available)continue;
                 const uint64_t needed=div_atime(m_cooperative_cpu_ready-c.local+c.period-1,c.period);
@@ -1832,6 +2000,20 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
                 if(c.local<target)target=std::max(c.local,m_base);
                 continue;
             }
+#ifdef MODEL2_ORIGINAL
+			uint64_t delta_lo;
+            if constexpr(Modular){
+                const uint64_t local=uint64_t(c.local);
+                if(less(target,local))continue;
+                delta_lo=target-local;
+                if(delta_lo<uint64_t(c.period))continue;
+            }else if constexpr(NarrowGap){
+                if(!vf2::scheduler_gap_low(target,c.local,uint64_t(c.period),delta_lo))continue;
+            }else{
+                if(!vf2::scheduler_gap_low(target,c.local,uint64_t(c.period),delta_lo))continue;
+            }
+			const uint64_t dividend=delta_lo>>c.divshift;
+#else
 			clock_type delta;
             if constexpr(Modular){
                 const uint64_t local=uint64_t(c.local);
@@ -1842,18 +2024,38 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
                 if(!vf2::scheduler_gap(target,c.local,uint64_t(c.period),delta))continue;
             }else{delta=target-c.local;if(delta<c.period)continue;}
 			const uint64_t dividend=uint64_t(delta)>>c.divshift;
+#endif
 			const int cycles=int(u32(FrameDivision?c.divide_cycles.divide_frame(dividend):
                 g_reference_division?dividend/c.divisor:c.divide_cycles(dividend)));
-			SCHED_COUNT(++m_scheduler_diagnostics.dispatches[id];m_scheduler_diagnostics.budget[id]+=uint64_t(cycles));
+			SCHED_COUNT(++m_scheduler_diagnostics.dispatches[id];m_scheduler_diagnostics.budget[id]+=uint64_t(cycles);m_scheduler_diagnostics.lengths[id].push_back(uint32_t(cycles)));
 			int ran = cycles;
 			if (c.suspend == 0) {
 				SCHED_COUNT(++m_scheduler_diagnostics.active[id]);
 				if (id == CPU_Z80) {
 #ifdef MODEL2_ORIGINAL
                     if constexpr (Modular) {
-                        static const bool defer_io = std::getenv("DAYTONA_DEFER_CABINET_Z80") != nullptr;
-                        if (defer_io) m_original_io->schedule(cycles, c.cycles);
-                        else m_original_io->run(cycles, c.cycles);
+                        if (g_defer_cabinet_z80) {
+                            if (g_z80_defer_trace) {
+                                ++m_z80_defer_calls;
+                                m_z80_defer_cycles += uint64_t(cycles);
+                            }
+                            m_original_io->schedule(cycles, c.cycles);
+                        } else {
+                            m_original_io->run(cycles, c.cycles);
+                        }
+                    } else if (g_defer_cabinet_z80) {
+                        // The cooperative FIFO disables the modular clock, so
+                        // this is the path the release actually runs. Deferring
+                        // is not modular-specific: the cabinet Z80 has no
+                        // events of its own and its outputs are observed only
+                        // through shared RAM, so the same schedule()/flush()
+                        // split is exact here too. c.cycles is the same uint64
+                        // cycle count in both paths.
+                        if (g_z80_defer_trace) {
+                            ++m_z80_defer_calls;
+                            m_z80_defer_cycles += uint64_t(cycles);
+                        }
+                        m_original_io->schedule(cycles, c.cycles);
                     } else {
                         m_original_io->run(cycles, c.cycles);
                     }
@@ -1868,18 +2070,30 @@ template<bool LazyAux,bool NarrowGap,bool Modular,bool FrameDivision,bool SkipIn
 					if constexpr(!Modular)if (id == CPU_68K && bool(m_68k->on_instruction) != bool(on_68k_instruction))
 						sync_instruction_hook(id);
 					if (id == CPU_68K) {
-						static const bool sound_prof=getenv("VF2_SOUND_PROFILE")!=nullptr;
-						const uint64_t snd_t0=sound_prof?now_ns():0;
+#ifndef MODEL2_ORIGINAL
+						static const bool g_sound_profile=std::getenv("VF2_SOUND_PROFILE")!=nullptr;
+#endif
+						const uint64_t snd_t0=g_sound_profile?now_ns():0;
 						m_68k->set_total_base(c.cycles);
 						// Starvation probe: consume the cycles without executing,
 						// so the clock and timers stay exact but no bus traffic or
 						// interpreter work is produced.
 						ran = m_throttle_68k ? cycles : m_68k->run(cycles);
-						if(sound_prof){m_sound_68k_ns+=now_ns()-snd_t0;++m_sound_68k_runs;}
+						if(g_sound_profile){m_sound_68k_ns+=now_ns()-snd_t0;++m_sound_68k_runs;}
 					} else
 						ran = id == CPU_I960 ? m_cpu.run(cycles) : m_tgp->run(cycles);
 					// Complete partial command batches before timers can parse a frame.
-					if constexpr(!Modular)if(g_cooperative_fifo&&g_cooperative_batch>1&&id==CPU_I960&&!m_fifo_in.values.empty())service_cooperative_tgp();
+#ifdef MODEL2_ORIGINAL
+					if constexpr(!Modular)if(id==CPU_I960&&!m_fifo_in.values.empty()){
+                        if(g_tgp_lazy_service&&quantum_cap&&target==quantum_deadline&&
+                           ran==cycles)
+                            service_cooperative_tgp(tgp_service_reason::quantum);
+                        else if(!g_tgp_lazy_service&&g_cooperative_fifo&&g_cooperative_batch>1)
+                            service_cooperative_tgp(tgp_service_reason::quantum);
+                    }
+#else
+					if constexpr(!Modular)if(g_cooperative_fifo&&g_cooperative_batch>1&&id==CPU_I960&&!m_fifo_in.values.empty())service_cooperative_tgp(tgp_service_reason::quantum);
+#endif
 					m_executing = -1;
 					if (id == CPU_TGP) m_tgp_instructions += uint64_t(ran);
 				}
@@ -1953,6 +2167,7 @@ void model2a::timer_fired(int id)
 		else uart_clock_tick();
 		break;
 	case T_VBLANK_START: {   // screen_vblank(1)
+        if(g_tgp_lazy_service&&!m_sound_only&&!m_fifo_in.values.empty())service_cooperative_tgp(tgp_service_reason::frame);
 		timer_adjust(T_VBLANK_START, atime(CYCLES_PER_FRAME) * m_sched[CPU_I960].period);
 		timer_adjust(T_VBLANK_END, atime(VBLANK_CYCLES) * m_sched[CPU_I960].period);
 		m_framenum = u32(m_frame_number);
@@ -1969,11 +2184,15 @@ void model2a::timer_fired(int id)
 		break;
 	}
 	case T_VBLANK_END:   // MAME draws the screen here, then counts the frame
+        if(g_tgp_lazy_service&&!m_sound_only&&!m_fifo_in.values.empty())service_cooperative_tgp(tgp_service_reason::frame);
 		if(m_modular_frame&&m_vblank_tile_hook)(*m_vblank_tile_hook)();
 		m_video->geometry_wait();
 		render_wait();   // (a picture still being drawn: its polygons, before the next frame's)
 		if (m_draw_3d) m_video->frame_end(m_render_test_mode, m_frame_number);
 		m_frame_number++;
+		// Probe: the i960 cycle count at the start of the next frame, so a
+		// shared-RAM read can be reported as an offset inside its frame.
+		m_frame_cycle_base = m_sched[CPU_I960].cycles;
 		break;
 	case T_TIMER0: case T_TIMER1: case T_TIMER2: case T_TIMER3: timer_fire(id - T_TIMER0); break;
 	case T_IRQ_DELAY: {   // irq_mask_delayed_update
@@ -2026,6 +2245,18 @@ void model2a::run_until(uint64_t cycle)
 // the signed low-limb half-range. Long future timers remain ordered in 128 bits.
 bool model2a::modular_frame_ready()const
 {
+    // Live proof for the S6 screen: print why the modular frame path is (not)
+    // taken in this process. A detached sound board and the cooperative FIFO
+    // both disqualify it, so MODULAR_SOUND must not be counted as engaged.
+    static const bool modular_probe=std::getenv("VF2_MODULAR_SOUND")!=nullptr;
+    if(modular_probe){
+        static bool once=false;
+        if(!once){
+            once=true;
+            std::fprintf(stderr,"MODULAR_SOUND probe: modular_clock=%d lazy_aux=%d sound_on=%d sound_only=%d coop_fifo=%d\n",
+                g_modular_clock,g_lazy_aux_clocks,m_sound_on,m_sound_only,g_cooperative_fifo);
+        }
+    }
     // Cost probe only: the board's presence disables this fast path. Take it
     // away from the sound-off arm instead, to see whether the tail follows the
     // path rather than the board.
@@ -2144,6 +2375,14 @@ void model2a::prepare_cooperative_fifo()
     m_fifo_out.empty_triggered=m_fifo_out.full_triggered=false;
     m_cooperative_ready=true;m_cooperative_pumping=m_cooperative_wait_input=false;
     m_cooperative_cpu_ready=0;m_cooperative_output_ready.clear();
+    m_cooperative_input_ready.clear();
+    if(g_tgp_lazy_service&&(!g_tgp_fast_clock||g_tgp_verify_clock))
+        m_cooperative_input_ready.resize(m_fifo_in.values.size()+m_fifo_in.extra.size(),m_sched[CPU_I960].local);
+    if(g_tgp_fast_clock){
+        m_tgp_arrival_head=0;
+        m_tgp_arrival_cycles.fill(m_sched[CPU_I960].cycles);
+        m_tgp_arrival_overflow.assign(m_fifo_in.extra.size(),m_sched[CPU_I960].cycles);
+    }
     if(g_cooperative_timed)for(size_t i=0;i<m_fifo_out.values.size()+m_fifo_out.extra.size();++i)m_cooperative_output_ready.push_back(m_base);
 }
 
@@ -2159,19 +2398,129 @@ bool model2a::cooperative_wait_until(const atime &ready)
     m_cooperative_cpu_ready=ready;return false;
 }
 
-void model2a::service_cooperative_tgp()
+void model2a::queue_cooperative_arrival(const gen_fifo &fifo)
 {
-    if(m_cooperative_pumping||m_executing!=CPU_I960||m_fifo_out.is_full()||(m_coproctl&0x80000000))return;
+    if(g_tgp_fast_clock){
+        const uint64_t cycle=now();
+        if(fifo.is_full())m_tgp_arrival_overflow.push_back(cycle);
+        else m_tgp_arrival_cycles[(m_tgp_arrival_head+fifo.values.size())&7]=cycle;
+    }
+    if(!g_tgp_fast_clock||g_tgp_verify_clock)m_cooperative_input_ready.push_back(time());
+}
+
+void model2a::account_cooperative_arrival()
+{
+    const int cycle=m_tgp->cpu.cycles_used();
+    auto &clock=m_sched[CPU_TGP];
+    const int elapsed=m_tgp_input_started?cycle-m_tgp_last_input_cycle+1:cycle;
+    const auto advance_wide=[&](atime &local,atime arrival){
+        if(m_tgp_input_started)local=std::max(local+clock.elapsed(elapsed),arrival);
+        else local=std::max(local,arrival)+clock.elapsed(elapsed);
+    };
+
+    if(g_tgp_fast_clock){
+        const auto &cpu=m_sched[CPU_I960];
+        const uint64_t raw=m_tgp_arrival_cycles[m_tgp_arrival_head];
+        if(!m_tgp_arrival_overflow.empty()){
+            m_tgp_arrival_cycles[m_tgp_arrival_head]=m_tgp_arrival_overflow.front();
+            m_tgp_arrival_overflow.pop_front();
+        }
+        m_tgp_arrival_head=(m_tgp_arrival_head+1)&7;
+
+        if(m_tgp_clock_narrow){
+            const uint64_t arrival=m_tgp_arrival_origin+raw*uint64_t(cpu.period);
+            const uint64_t duration=uint64_t(unsigned(elapsed))*uint64_t(clock.period);
+            if(m_tgp_input_started)m_tgp_clock_low+=duration;
+            if(vf2::frame_clock::less(m_tgp_clock_low,arrival))m_tgp_clock_low=arrival;
+            if(!m_tgp_input_started)m_tgp_clock_low+=duration;
+        }
+        if(!m_tgp_clock_narrow||g_tgp_verify_clock){
+            const atime arrival=cpu.local+atime(std::bit_cast<int64_t>(raw-cpu.cycles))*cpu.period;
+            if(!m_tgp_clock_narrow)advance_wide(clock.local,arrival);
+            if(g_tgp_verify_clock){
+                const atime original=m_cooperative_input_ready.front();
+                m_cooperative_input_ready.pop_front();
+                advance_wide(m_tgp_shadow_clock,original);
+                if(arrival!=original||
+                   (m_tgp_clock_narrow?m_tgp_clock_low!=uint64_t(m_tgp_shadow_clock):clock.local!=m_tgp_shadow_clock)){
+                    std::fprintf(stderr,"R24c clock mismatch at frame %llu, i960 cycle %llu\n",
+                        (unsigned long long)m_frame_number,(unsigned long long)raw);
+                    std::abort();
+                }
+                ++m_tgp_verified_arrivals;
+            }
+        }
+    }else{
+        advance_wide(clock.local,m_cooperative_input_ready.front());
+        m_cooperative_input_ready.pop_front();
+    }
+    m_tgp_input_started=true;
+    m_tgp_last_input_cycle=cycle;
+}
+
+void model2a::service_cooperative_tgp(tgp_service_reason reason)
+{
+    const bool frame_callback=g_tgp_lazy_service&&reason==tgp_service_reason::frame&&m_in_callback;
+    if(m_cooperative_pumping||(m_executing!=CPU_I960&&!frame_callback)||m_fifo_out.is_full()||(m_coproctl&0x80000000))return;
     auto &c=m_sched[CPU_TGP];
     if((c.suspend|c.nextsuspend)&SUSPEND_RESET)return;
     if(m_cooperative_wait_input&&m_fifo_in.values.empty())return;
-    c.local=std::max(c.local,time());
+    const atime service_time=time();
+    const uint64_t i960_cycle=g_tgp_fast_clock?now():0;
+    if(!g_tgp_lazy_service)c.local=std::max(c.local,service_time);
     const int saved=m_executing;m_executing=CPU_TGP;m_cooperative_pumping=true;
     for(unsigned batch=0;batch<16;++batch){
         m_cooperative_wait_input=false;
+        const auto input_before=(g_tgp_service_stats||g_tgp_lazy_service)?m_fifo_in.values.size()+m_fifo_in.extra.size():0;
+        const auto output_before=g_tgp_service_stats?m_fifo_out.values.size()+m_fifo_out.extra.size():0;
+        m_tgp_input_started=false;
+        if(g_tgp_fast_clock){
+            const auto &cpu=m_sched[CPU_I960];
+            // The queued timestamps are monotonic. With the oldest and
+            // newest within two seconds of this epoch, low-limb comparisons
+            // remain ordered throughout a bounded 65,536-cycle TGP run.
+            constexpr uint64_t cycle_window=50000000;
+            const uint64_t oldest=m_fifo_in.values.empty()?i960_cycle:m_tgp_arrival_cycles[m_tgp_arrival_head];
+            const uint64_t newest=i960_cycle;
+            m_tgp_clock_narrow=vf2::frame_clock::near(c.local,cpu.local,uint64_t(1)<<61)&&
+                oldest-cpu.cycles+cycle_window<=2*cycle_window&&
+                newest-cpu.cycles+cycle_window<=2*cycle_window;
+            if(m_tgp_clock_narrow){
+                m_tgp_clock_low=uint64_t(c.local);
+                m_tgp_arrival_origin=uint64_t(cpu.local)-cpu.cycles*uint64_t(cpu.period);
+            }
+            if(g_tgp_verify_clock)m_tgp_shadow_clock=c.local;
+        }
         const int ran=m_tgp->run(65536);
-        c.local+=c.elapsed(ran);c.cycles+=uint64_t(ran);m_tgp_instructions+=uint64_t(ran);
-        ++m_cooperative_calls;m_cooperative_cycles+=uint64_t(ran);
+        const auto consumed=(g_tgp_service_stats||g_tgp_lazy_service)?input_before-m_fifo_in.values.size()-m_fifo_in.extra.size():0;
+        size_t retries=0;
+        if(g_tgp_lazy_service&&consumed>1){
+            retries=consumed-1;
+            m_tgp->cpu.account_batched_fifo_retries(retries,m_tgp_last_input_cycle);
+        }
+        if(g_tgp_service_stats){
+            const auto produced=m_fifo_out.values.size()+m_fifo_out.extra.size()-output_before;
+            ++m_tgp_input_hist[std::min<size_t>(8,consumed)];
+            ++m_tgp_output_hist[std::min<size_t>(8,produced)];
+            ++m_tgp_service_reasons[size_t(reason)];
+        }
+        const uint64_t accounted=uint64_t(ran)+retries;
+        if(g_tgp_lazy_service){
+            // Input reads accounted for the completed logical eager slices.
+            // Charge the tail of the last slice here, or the whole slice
+            // when the service resumed solely to produce output.
+            if(!m_tgp_input_started)c.local=std::max(c.local,service_time);
+            const auto tail=c.elapsed(ran-(m_tgp_input_started?m_tgp_last_input_cycle:0));
+            if(g_tgp_fast_clock&&m_tgp_clock_narrow&&m_tgp_input_started)
+                vf2::frame_clock::advance(c.local,m_tgp_clock_low-uint64_t(c.local));
+            c.local+=tail;
+            if(g_tgp_verify_clock&&m_tgp_input_started&&c.local!=m_tgp_shadow_clock+tail){
+                std::fprintf(stderr,"R24c absolute clock mismatch at frame %llu\n",(unsigned long long)m_frame_number);
+                std::abort();
+            }
+        }else c.local+=c.elapsed(accounted);
+        c.cycles+=accounted;m_tgp_instructions+=accounted;
+        ++m_cooperative_calls;m_cooperative_cycles+=accounted;
         if(m_cooperative_wait_input||m_fifo_out.is_full())break;
         if(batch==15){std::fprintf(stderr,"Cooperative DSP budget exhausted at PC %04x\n",m_tgp->cpu.pc());std::abort();}
     }
@@ -2180,7 +2529,89 @@ void model2a::service_cooperative_tgp()
 
 void model2a::report_cooperative_fifo(FILE *out)const
 {
+#ifdef MODEL2_ORIGINAL
+    if(m_rec&&m_rec->daytona_port_board)
+        std::fprintf(out,"R23 direct ports: geometry command %llu, geometry data %llu, encoded FIFO %llu, raw FIFO writes %llu, raw FIFO reads %llu\n",
+            (unsigned long long)m_rec->daytona_port_writes[0],(unsigned long long)m_rec->daytona_port_writes[1],
+            (unsigned long long)m_rec->daytona_port_writes[2],(unsigned long long)m_rec->daytona_port_writes[3],
+            (unsigned long long)m_rec->daytona_fifo_reads);
+#endif
+    if(g_tgp_service_stats){
+        const auto print=[&](const char *name,const auto &counts){
+            std::fprintf(out,"R24 %s",name);
+            for(const auto value:counts)std::fprintf(out," %llu",(unsigned long long)value);
+            std::fputc('\n',out);
+        };
+        print("input_hist",m_tgp_input_hist);
+        print("output_hist",m_tgp_output_hist);
+        print("reasons",m_tgp_service_reasons);
+        if(g_tgp_verify_clock)
+            std::fprintf(out,"R24c verified arrivals: %llu\n",(unsigned long long)m_tgp_verified_arrivals);
+    }
     if(g_cooperative_fifo)std::fprintf(out,"Cooperative FIFO: %llu DSP services, %llu cycles, max queued input %llu words, %llu i960 virtual wait cycles, input batch threshold %u\n",(unsigned long long)m_cooperative_calls,(unsigned long long)m_cooperative_cycles,(unsigned long long)m_cooperative_max_input,(unsigned long long)m_cooperative_wait_cycles,g_cooperative_batch);
+}
+
+#ifdef MODEL2_ORIGINAL
+static FILE *const g_fifo_trace = [] {
+    const char *name = std::getenv("DAYTONA_FIFO_PC_TRACE");
+    return name ? std::fopen(name, "w") : nullptr;
+}();
+static FILE *daytona_fifo_trace() { return g_fifo_trace; }
+#else
+static constexpr FILE *daytona_fifo_trace() { return nullptr; }
+#endif
+
+// Probe only: every i960 read of the cabinet board's shared RAM, in the race
+// window, with the offset from the start of that frame in i960 cycles. This is
+// what tells us where in the 3-tick cadence the game polls the cabinet inputs.
+static FILE *const g_shared_trace = [] {
+    const char *name = std::getenv("VF2_TRACE_SHARED_INPUT");
+    return name ? std::fopen(name, "w") : nullptr;
+}();
+static FILE *daytona_shared_trace() { return g_shared_trace; }
+
+void model2a::report_tgp_service_state(FILE *out)
+{
+    std::vector<uint8_t> bytes;
+    std::vector<m2::StateSection> sections;
+    m2::StateWriter writer(bytes,&sections);
+    state(writer);
+    const auto hash=[&](const char *name,const void *data,size_t size){
+        std::fprintf(out,"R24HASH %llu %s %016llx\n",(unsigned long long)m_frame_number,name,
+            (unsigned long long)m2::state_hash(static_cast<const uint8_t *>(data),size));
+    };
+    hash("ram 200000",m_ram200.data(),m_ram200.size());
+    hash("work ram",m_workram.data(),m_workram.size());
+    hash("buffer ram",m_bufferram.data(),m_bufferram.size());
+    hash("cpu control",m_cpuctl.data(),m_cpuctl.size());
+    hash("m2comm",m_m2comm_share.data(),m_m2comm_share.size());
+    hash("backup ram",m_backup.data(),m_backup.size());
+    for(int r=0;r<PAGED;++r)hash(PAGED_NAMES[r],paged_base(r),paged_bytes(r));
+    for(size_t i=0;i+1<sections.size();++i){
+        const auto &section=sections[i];
+        const size_t size=sections[i+1].offset-section.offset;
+        const auto *data=bytes.data()+section.offset;
+        hash(section.name,data,size);
+        static constexpr char hex[]="0123456789abcdef";
+        std::string encoded(size*2,'0');
+        for(size_t j=0;j<size;++j){
+            encoded[2*j]=hex[data[j]>>4];
+            encoded[2*j+1]=hex[data[j]&15];
+        }
+        std::fprintf(out,"R24BYTES %llu %s %s\n",(unsigned long long)m_frame_number,section.name,encoded.c_str());
+    }
+    for(int i=0;i<N_CPUS;++i)
+        std::fprintf(out,"R24CLOCK %llu %d %llu %llu %llu\n",(unsigned long long)m_frame_number,i,
+            (unsigned long long)uint64_t(m_sched[i].local>>64),(unsigned long long)uint64_t(m_sched[i].local),
+            (unsigned long long)m_sched[i].cycles);
+}
+
+void model2a::report_tgp_service_frame(FILE *out)
+{
+    if(!g_tgp_service_stats)return;
+    std::fprintf(out,"R24FRAME %llu %llu\n",(unsigned long long)m_frame_number,
+        (unsigned long long)(m_cooperative_calls-m_tgp_service_previous));
+    m_tgp_service_previous=m_cooperative_calls;
 }
 
 u32 model2a::fifo_pop(bool out)
@@ -2188,7 +2619,7 @@ u32 model2a::fifo_pop(bool out)
 	gen_fifo &f = out ? m_fifo_out : m_fifo_in;
 	if(g_cooperative_fifo){
         if(out)m_cooperative_read_waited=false;
-        if(out&&f.values.empty())service_cooperative_tgp();
+        if(out&&f.values.empty())service_cooperative_tgp(tgp_service_reason::pop_empty);
         if(f.values.empty()){
             if(!out){m_cooperative_wait_input=true;m_tgp->cpu.stall();m_tgp->cpu.abort_timeslice();return 0;}
             std::fprintf(stderr,"Cooperative output starvation at i960 PC %08x DSP PC %04x input %zu\n",m_cpu.pip(),m_tgp->cpu.pc(),m_fifo_in.values.size()+m_fifo_in.extra.size());std::abort();
@@ -2196,16 +2627,35 @@ u32 model2a::fifo_pop(bool out)
         if(out&&g_cooperative_timed&&!cooperative_wait_until(m_cooperative_output_ready.front())){
             m_cooperative_read_waited=true;m_cpu.i960_stall();return 0;
         }
+        if(!out&&g_tgp_lazy_service)account_cooperative_arrival();
         const u32 value=f.values.front();f.values.pop_front();
         if(out&&g_cooperative_timed)m_cooperative_output_ready.pop_front();
         if(!f.extra.empty()){f.values.push_back(f.extra.front());f.extra.pop_front();}
         return value;
     }
 	if (f.values.empty()) {
+
+        if (out && m_frame_number >= 1700) {
+            if (auto *trace = daytona_fifo_trace())
+                std::fprintf(trace, "%llu read-empty %d %08x %04x %llu %zu %zu %zu %zu\n",
+                    (unsigned long long)m_frame_number + 1, m_executing,
+                    unsigned(m_cpu.pip()), unsigned(m_tgp->cpu.pc()), (unsigned long long)time(),
+                    m_fifo_in.values.size(), m_fifo_in.extra.size(),
+                    m_fifo_out.values.size(), m_fifo_out.extra.size());
+        }
 		timer_sync(out ? T_FOUT_EMPTY : T_FIN_EMPTY);
 		if (out) m_cpu.i960_stall(); else m_tgp->cpu.stall();   // on_fifo_empty_pre_sync
 		return 0;
 	}
+
+        if (out && m_frame_number >= 1700) {
+            if (auto *trace = daytona_fifo_trace())
+                std::fprintf(trace, "%llu read-ok %d %08x %04x %llu %zu %zu %zu %zu\n",
+                    (unsigned long long)m_frame_number + 1, m_executing,
+                    unsigned(m_cpu.pip()), unsigned(m_tgp->cpu.pc()), (unsigned long long)time(),
+                    m_fifo_in.values.size(), m_fifo_in.extra.size(),
+                    m_fifo_out.values.size(), m_fifo_out.extra.size());
+        }
 	const u32 v = f.values.front();
 	f.values.pop_front();
 	if (!f.extra.empty()) {
@@ -2224,12 +2674,16 @@ void model2a::fifo_push(bool out, u32 v)
 	gen_fifo &f = out ? m_fifo_out : m_fifo_in;
 	if(g_cooperative_fifo){
         if(out&&g_cooperative_timed)m_cooperative_output_ready.push_back(time());
+        if(!out&&g_tgp_lazy_service)queue_cooperative_arrival(f);
         if(f.is_full()||!f.extra.empty())f.extra.push_back(v);else f.values.push_back(v);
         if(out){if(f.is_full())m_tgp->cpu.abort_timeslice();}
         else{
             m_cooperative_max_input=std::max(m_cooperative_max_input,uint64_t(f.values.size()+f.extra.size()));
             if(f.extra.size()>65536){std::fprintf(stderr,"Cooperative input queue limit\n");std::abort();}
-            if(f.values.size()+f.extra.size()>=g_cooperative_batch)service_cooperative_tgp();
+            if(g_tgp_lazy_service){
+                if(f.is_full())service_cooperative_tgp(tgp_service_reason::full);
+            }else if(f.values.size()+f.extra.size()>=g_cooperative_batch)
+                service_cooperative_tgp(tgp_service_reason::push);
         }
         return;
     }
@@ -2237,6 +2691,15 @@ void model2a::fifo_push(bool out, u32 v)
 		f.extra.push_back(v);
 	else if (f.is_full()) {
 		f.extra.push_back(v);
+
+        if (!out && m_frame_number >= 1700) {
+            if (auto *trace = daytona_fifo_trace())
+                std::fprintf(trace, "%llu write-full %d %08x %04x %llu %zu %zu %zu %zu\n",
+                    (unsigned long long)m_frame_number + 1, m_executing,
+                    unsigned(m_cpu.pip()), unsigned(m_tgp->cpu.pc()), (unsigned long long)time(),
+                    m_fifo_in.values.size(), m_fifo_in.extra.size(),
+                    m_fifo_out.values.size(), m_fifo_out.extra.size());
+        }
 		timer_sync(out ? T_FOUT_FULL : T_FIN_FULL);
 	} else {
 		f.values.push_back(v);
@@ -2251,6 +2714,11 @@ void model2a::fifo_clear(bool out)
 {
 	gen_fifo &f = out ? m_fifo_out : m_fifo_in;
 	if(g_cooperative_fifo&&out)m_cooperative_output_ready.clear();
+    if(g_tgp_lazy_service&&!out){
+        m_cooperative_input_ready.clear();
+        m_tgp_arrival_head=0;
+        m_tgp_arrival_overflow.clear();
+    }
 	f.values.clear();
 	f.extra.clear();
 	timer_disable(out ? T_FOUT_EMPTY : T_FIN_EMPTY);
@@ -2354,7 +2822,7 @@ u16 model2a::flags(offs_t a)
 	MEM_2M(a, P, ROM)                                                                        \
 	else if (a >= 0x00500000 && a < 0x00600000) P = &m_workram[a - 0x00500000];                \
 	else if (a >= 0x00900000 && a < 0x00980000) {                                           \
-        if(g_cooperative_fifo&&g_cooperative_batch>1&&!m_fifo_in.values.empty())service_cooperative_tgp(); \
+        if((g_tgp_lazy_service||(g_cooperative_fifo&&g_cooperative_batch>1))&&!m_fifo_in.values.empty())service_cooperative_tgp(tgp_service_reason::shared); \
         if constexpr(TrackWrite)if(g_track_geometry_pages)m_video->mark_geometry_page(a&0x1ffff); \
         P = &m_bufferram[a & 0x1ffff]; }                                                   \
 	else if (a >= 0x00e00000 && a < 0x00e00038) P = &m_cpuctl[a - 0x00e00000];                 \
@@ -2374,7 +2842,7 @@ void model2a::map_plain_pages(i960rec::runtime &r)
 		const u32 a = pg << 12, z = a + 0xfff;
 		// Deferred DSP commands must complete before either side of an i960
 		// shared-buffer access. Route these pages through the memory helpers.
-		if(g_cooperative_fifo&&g_cooperative_batch>1&&a>=0x00900000&&a<0x00980000)continue;
+		if((g_tgp_lazy_service||(g_cooperative_fifo&&g_cooperative_batch>1))&&a>=0x00900000&&a<0x00980000)continue;
 		u8 *p = nullptr, *q = nullptr; bool rom = false, rom2 = false;
 		MEM_CASES(a, p, rom, false)
 		MEM_CASES(z, q, rom2, false)
@@ -2384,7 +2852,10 @@ void model2a::map_plain_pages(i960rec::runtime &r)
         if (!rom && (!g_track_geometry_pages || a-0x00900000u>=0x80000u))
             r.wpage[pg]=p;
 	}
-	r.timer_poll_context=this; r.collapse_timer_poll=collapse_i960_timer_poll;
+	r.timer_poll_context=this;
+	// Probe only: VF2_NO_TIMER_POLL_COLLAPSE turns the 0x4cb7c poll collapse
+	// off, so its effect on the race frame cadence can be measured.
+	if(!g_no_timer_poll_collapse)r.collapse_timer_poll=collapse_i960_timer_poll;
 }
 u8 *model2a::direct_register_frame(offs_t a)
 {
@@ -2487,6 +2958,13 @@ template <typename W> static void write16_halves(u32 data, u32 mem_mask, W w)
 
 u32 model2a::dev_read(u32 a, u32 mem_mask)
 {
+	// Probe only: every device read with the i960's PC, to find what the
+	// race-mode path tests before it rebuilds the 3D list.
+	if (g_trace_dev && check_frame_window(m_frame_number))
+		std::fprintf(stderr,"DREAD frame %llu cyc %llu a %08x ip %08x mask %08x\n",
+			(unsigned long long)m_frame_number,
+			(unsigned long long)(m_sched[CPU_I960].cycles - m_frame_cycle_base),
+			unsigned(a), unsigned(m_cpu.ip()), unsigned(mem_mask));
 	// geometrizer
 	if (a >= 0x00800000 && a < 0x00804000) {
 		if (a - 0x00800000 == 0x2008) return m_geo_write_start;
@@ -2499,7 +2977,8 @@ u32 model2a::dev_read(u32 a, u32 mem_mask)
 		switch (a & 0x3f) {
 		case 0x00: return m_coproctl;
 		case 0x04:   // fifo_control_r: the TGP's output FIFO is empty
-			if(g_cooperative_fifo&&m_fifo_out.values.empty())service_cooperative_tgp();
+			if(g_cooperative_fifo&&(m_fifo_out.values.empty()||(g_tgp_lazy_service&&!m_fifo_in.values.empty())))
+                service_cooperative_tgp(tgp_service_reason::status);
 			if(g_cooperative_fifo&&g_cooperative_timed&&!m_fifo_out.values.empty()&&!cooperative_wait_until(m_cooperative_output_ready.front()))return 1;
 			return m_fifo_out.values.empty() ? 1 : 0;
 		case 0x0c: {
@@ -2564,8 +3043,17 @@ u32 model2a::dev_read(u32 a, u32 mem_mask)
 	if (a >= 0x01c00000 && a < 0x01c01000) {
 		const u32 offset = (a - 0x01c00000) >> 1;
 		m_original_io->flush();
-		return ((mem_mask & 0xff) ? m_original_io->shared[offset] : 0) |
+		const u32 value = ((mem_mask & 0xff) ? m_original_io->shared[offset] : 0) |
 			((mem_mask & 0xff0000) ? u32(m_original_io->shared[offset + 1]) << 16 : 0);
+		if (FILE *trace = daytona_shared_trace()) {
+			if (check_frame_window(m_frame_number))
+				std::fprintf(trace, "%llu %llu %03x %02x %02x %08x\n",
+					(unsigned long long)m_frame_number,
+					(unsigned long long)(m_sched[CPU_I960].cycles - m_frame_cycle_base),
+					unsigned(offset), unsigned(mem_mask & 0xff), unsigned(mem_mask >> 16 & 0xff),
+					unsigned(value));
+		}
+		return value;
 	}
 #else
 	if (a >= 0x01c00000 && a < 0x01c00020) {   // 315-5649, umask32 0x00ff00ff
@@ -2600,49 +3088,57 @@ u32 model2a::dev_read(u32 a, u32 mem_mask)
 	return 0;
 }
 
+// Full-word geometry and copro accesses share the same handlers in the bus
+// and the opt-in Daytona JIT path.
+void model2a::geometry_command_w(u32 address,u32 data)
+{
+    if(g_tgp_lazy_service&&!m_fifo_in.values.empty())service_cooperative_tgp(tgp_service_reason::shared);
+    u32 word=(data&0x800fffff)|(((address>>4)&0x3f)<<23);
+    if(!(data&0x80000000)){
+        if(address&0xf)return;
+        if(((address>>4)&0xc0)&&((address>>4)&0x3f)==1)word|=((address>>10)&3)<<29;
+    }
+    const u32 offset=m_geo_write_start&0x1fffc;
+    if(g_track_geometry_pages)m_video->mark_geometry_page(offset);
+    memcpy(&m_bufferram[offset],&word,4);
+    m_geo_write_start+=4;
+}
+
+void model2a::geometry_data_w(u32 data)
+{
+    if(g_tgp_lazy_service&&!m_fifo_in.values.empty())service_cooperative_tgp(tgp_service_reason::shared);
+    if(m_geoctl&0x80000000){++m_geocnt;return;}
+    const u32 offset=m_geo_write_start&0x1fffc;
+    if(g_track_geometry_pages)m_video->mark_geometry_page(offset);
+    memcpy(&m_bufferram[offset],&data,4);
+    m_geo_write_start+=4;
+}
+
+void model2a::copro_port_w(u32 a,u32 data)
+{
+    const u32 offset=a-0x00880000;
+    if(on_copro)on_copro('w',offset,data);
+    if(offset<0x4000)fifo_push(false,(data&0x800fffff)|(((offset>>4)&0xff)<<23));
+    else copro_fifo_w(data);
+}
+
 void model2a::dev_write(u32 a, u32 data, u32 mem_mask)
 {
-	if (a >= 0x00800000 && a < 0x00804000) {   // geo_w: the geometrizer's command port (no 3D yet)
-		const u32 address = a - 0x00800000;
-		if (address < 0x1000) {
-			if (data & 0x80000000) {
-				u32 r = (data & 0x800fffff) | (((address >> 4) & 0x3f) << 23);
-				if(g_track_geometry_pages)m_video->mark_geometry_page(m_geo_write_start&0x1fffc);
-				memcpy(&m_bufferram[(m_geo_write_start / 4 * 4) & 0x1fffc], &r, 4);
-				m_geo_write_start += 4;
-			} else if ((address & 0xf) == 0) {
-				u32 r = (data & 0x000fffff) | (((address >> 4) & 0x3f) << 23);
-				if ((address >> 4) & 0xc0) {
-					u8 function = (address >> 4) & 0x3f;
-					if (function == 1) r |= ((address >> 10) & 3) << 29;
-				}
-				if(g_track_geometry_pages)m_video->mark_geometry_page(m_geo_write_start&0x1fffc);
-				memcpy(&m_bufferram[(m_geo_write_start / 4 * 4) & 0x1fffc], &r, 4);
-				m_geo_write_start += 4;
-			}
-		} else if (address == 0x1008) m_geo_write_start = data & 0xfffff;
-		else if (address == 0x3008) m_video->m_geo_read_start_address = data & 0xfffff;
-		else fprintf(stderr, "geo_w: %08x = %08x\n", address, data);
-		return;
-	}
-	if (a >= 0x00804000 && a < 0x00808000) {   // geo_prg_w
-		if (m_geoctl & 0x80000000) m_geocnt++;
-		else {
-            const u32 offset=m_geo_write_start&0x1fffc;
-            if(g_track_geometry_pages)m_video->mark_geometry_page(offset);
-            memcpy(&m_bufferram[offset],&data,4);
-            m_geo_write_start+=4;
-        }
-		return;
-	}
-	if (a >= 0x00880000 && a < 0x00888000 && on_copro) on_copro('w', a - 0x00880000, data);
-	if (a >= 0x00880000 && a < 0x00884000) {   // copro_function_port_w
-		const u32 offset = (a - 0x00880000) >> 2;
-		u32 d = (data & 0x800fffff) | (((offset >> 2) & 0xff) << 23);
-		fifo_push(false, d);
-		return;
-	}
-	if (a >= 0x00884000 && a < 0x00888000) { copro_fifo_w(data); return; }
+	if (g_trace_dev && check_frame_window(m_frame_number))
+		std::fprintf(stderr,"DWRITE frame %llu cyc %llu a %08x ip %08x data %08x mask %08x\n",
+			(unsigned long long)m_frame_number,
+			(unsigned long long)(m_sched[CPU_I960].cycles - m_frame_cycle_base),
+			unsigned(a), unsigned(m_cpu.ip()), unsigned(data), unsigned(mem_mask));
+	if (a >= 0x00800000 && a < 0x00804000) {
+        const u32 address=a-0x00800000;
+        if(address<0x1000)geometry_command_w(address,data);
+        else if(address==0x1008)m_geo_write_start=data&0xfffff;
+        else if(address==0x3008)m_video->set_geometry_read_start(data&0xfffff);
+        else std::fprintf(stderr,"geo_w: %08x = %08x\n",address,data);
+        return;
+    }
+    if(a>=0x00804000&&a<0x00808000){geometry_data_w(data);return;}
+    if(a>=0x00880000&&a<0x00888000){copro_port_w(a,data);return;}
 	if (a >= 0x00980000 && a < 0x00980040) {
 		switch (a & 0x3f) {
 		case 0x00: copro_ctl1_w(data, mem_mask); return;
@@ -2656,6 +3152,11 @@ void model2a::dev_write(u32 a, u32 data, u32 mem_mask)
 		return;
 	}
 	if (a == 0x00e80000) {   // irq_ack_w
+		if (g_trace_irq_ack && check_frame_window(m_frame_number))
+			std::fprintf(stderr,"IACK frame %llu cyc %llu data %08x intreq %08x\n",
+				(unsigned long long)m_frame_number,
+				(unsigned long long)(m_sched[CPU_I960].cycles - m_frame_cycle_base),
+				unsigned(data), unsigned(m_intreq));
 		m_intreq &= data;
 		irq_update();
 		if (m_link_fast) link_schedule();   // (an idle transmitter's next step can ask again)
@@ -2670,6 +3171,11 @@ void model2a::dev_write(u32 a, u32 data, u32 mem_mask)
 	if (a >= 0x00f00000 && a < 0x00f00010) {   // timers_w: they count down at 25 MHz
 		int n = (a >> 2) & 3;
 		COMBINE_DATA(&m_timervals[n]);
+		if (g_trace_irq_ack && check_frame_window(m_frame_number))
+			std::fprintf(stderr,"TWRITE frame %llu cyc %llu n %d value %06x\n",
+				(unsigned long long)m_frame_number,
+				(unsigned long long)(m_sched[CPU_I960].cycles - m_frame_cycle_base),
+				n, unsigned(m_timervals[n]));
 		m_timerorig[n] = m_timervals[n];
 		timer_adjust(T_TIMER0 + n, atime(m_timerorig[n]) * (AS_PER_SEC / 25000000));
 		m_timerrun[n] = true;
@@ -2745,11 +3251,13 @@ void model2a::dev_write(u32 a, u32 data, u32 mem_mask)
 	}
 	if (a >= 0x11600000 && a < 0x11680000) {
 		const offs_t o = (a - 0x11600000) >> 1;
+		++m_fbram_gen;
 		write16_halves(data, mem_mask, [&](int h, u16 d, u16 m) { touch(P_FB_A, (o + h) * 2); m_fbvram_a[o + h] = (m_fbvram_a[o + h] & ~m) | (d & m); });
 		return;
 	}
 	if (a >= 0x11680000 && a < 0x11700000) {
 		const offs_t o = (a - 0x11680000) >> 1;
+		++m_fbram_gen;
 		write16_halves(data, mem_mask, [&](int h, u16 d, u16 m) { touch(P_FB_B, (o + h) * 2); m_fbvram_b[o + h] = (m_fbvram_b[o + h] & ~m) | (d & m); });
 		return;
 	}
@@ -2784,6 +3292,7 @@ void model2a::dev_write(u32 a, u32 data, u32 mem_mask)
 
 void model2a::copro_ctl1_w(u32 data, u32 mem_mask)
 {
+    if(g_tgp_lazy_service&&!m_fifo_in.values.empty())service_cooperative_tgp(tgp_service_reason::control);
 	if ((data ^ m_coproctl) == 0x80000000) {
 		if (data & 0x80000000) {
 			m_coprocnt = 0;
@@ -2852,6 +3361,7 @@ void model2a::palette_w(offs_t offset, u16 data, u16 mem_mask)
 	touch(P_PAL, offset * 2);
 	m_palram[offset] = v;
 	set_pen(int(offset));
+	++m_palette_gen;
 }
 
 // MAME's screen_update: the screen filled with pen 0, the tile layers' first pass over it
@@ -3113,6 +3623,7 @@ void model2a::swap_2d(frame_2d &f)
 	f.char_ram = chars;
 	m_tiles.mark_dirty();
 	m_palette_dirty = true;
+	++m_palette_gen;
 }
 
 // The picture `pic` again, at the scale and width now, from what was kept: nothing of the game
@@ -4106,7 +4617,7 @@ void model2a::freecam_fighters()
 {
 	constexpr u32 RECORDS = 0x0200620c, MODELS = 0x020e0004;   // (random_fighter.cpp's: the fighters' records, the models' table)
 	auto rd = [&](u32 a) -> u32 {
-		const std::span<const u8> r = a >= 0x02000000 ? std::span<const u8>(m_data) : std::span<const u8>(m_rom);
+		const std::vector<u8> &r = a >= 0x02000000 ? m_roms.regions[romset::MAIN_DATA] : m_roms.regions[romset::MAINCPU];
 		const u32 o = a >= 0x02000000 ? a - 0x02000000 : a;
 		if (size_t(o) + 4 > r.size()) return 0;
 		u32 v; memcpy(&v, &r[a >= 0x02000000 ? fold_data(o) : o], 4); return v;
@@ -4528,7 +5039,6 @@ void model2a::sound_reset()
 	m_audio_out.clear();
 	m_sound_peak = 0;
 	m_68k = std::make_unique<m68000_device>(*m_original_sound, SOUND_CPU_CLOCK);
-	if (m_sound_only) m_68k->set_daytona_voice_ram(m_original_sound->verified_voice_scan_ram());
 	m_68k->start();
 	m_68k->reset();
 #else
@@ -4818,7 +5328,8 @@ void model2a::uart_transmit_clock()
 
 void model2a::uart_write(int offset, u8 data)
 {
-	if (getenv("VF2_UART_LOG")) fprintf(stderr, "uart %s %02x at frame %llu\n", offset ? "ctl" : "data", data, (unsigned long long)m_frame_number);
+	static const bool uart_log = std::getenv("VF2_UART_LOG") != nullptr;
+	if (uart_log) fprintf(stderr, "uart %s %02x at frame %llu\n", offset ? "ctl" : "data", data, (unsigned long long)m_frame_number);
 	uart8251 &u = m_uart;
 	if (offset == 0) {   // data_w
 		u.tx_data = data;
@@ -4953,6 +5464,12 @@ void model2a::collapse_i960_timer_poll(void *context,u32 limit,u32 &counter,int 
     // The preceding real iteration sampled the countdown at the same cycle
     // offset. Update the board's latched timer value as the last read would.
     const auto elapsed=i960rec::timer_poll_elapsed(counter,limit,budget);
+    if(g_trace_timer_poll)
+        std::fprintf(stderr,"TPOLL frame %llu cyc %llu counter %06x limit %06x budget %d elapsed %u timer %06x\n",
+            (unsigned long long)board.m_frame_number,
+            (unsigned long long)board.m_sched[CPU_I960].cycles,
+            unsigned(counter),unsigned(limit),budget,unsigned(elapsed),
+            unsigned(board.m_timervals[2]));
     board.m_timervals[2]-=elapsed;
     counter-=elapsed;
     budget-=int(elapsed);

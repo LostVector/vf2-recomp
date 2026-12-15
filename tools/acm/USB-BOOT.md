@@ -4,6 +4,10 @@
 > documented in [STOCK-MENU-OVERLAY.md](STOCK-MENU-OVERLAY.md). This file
 > remains the standalone-payload and boot-chain record.
 
+Paths: `<tools>` is the local `astro-city-mini-tools` workspace (this repo is
+checked out at `<tools>/vf2-recomp`), and `<archive>` is the local folder that
+holds archived builds. Neither is part of the repository.
+
 Updated December 6, 2026. The RAM-only diagnostic test passed: `/dev/sda1`
 appeared on attempt 6 at 7.6 s, VF2 ran from the xz squashfs, and our init
 handled input, audio, and volume. The stock 5-attempt window was the only
@@ -110,7 +114,7 @@ The launcher runs:
 ```
 
 `env.sh` is generated from
-`orca/archives/vf2-recomp/acm-detached-sound2-20261126/vf2-interactive-gpk-update.json`
+`<archive>/acm-detached-sound2-20261126/vf2-interactive-gpk-update.json`
 and keeps the archived values, including `VF2_ATLAS_LIMIT_MB=16`,
 `VF2_LINEOUT=32`, `VF2_SOUND_CPU=3`, `VF2_SIM_PRIO=5`, and
 `VF2_SOUND_PRIO=10`. `ALSA_CONFIG_PATH` is set by the launcher to
@@ -131,16 +135,16 @@ the ACM-CFW kernel, and no `__crc_` symbols, so there is no modversions check.
 
 | Input | Source | SHA256 |
 | --- | --- | --- |
-| frontend | `orca/archives/vf2-recomp/acm-detached-sound2-20261126/vf2-acm-interactive-gpk` | `79ee5af9140e0fe4f5f85addc6149389f75a0f07600d60bd90e408e8c388ef29` |
+| frontend | `<archive>/acm-detached-sound2-20261126/vf2-acm-interactive-gpk` | `79ee5af9140e0fe4f5f85addc6149389f75a0f07600d60bd90e408e8c388ef29` |
 | busybox | stock `/bin/busybox.nosuid` from `nandd.img` | `189fe7e40251a79bc029db93edd78ffed0c70cd319ab5dee2603ae7fdb267a2a` |
-| runtime | `Downloads/astro-city-mini-tools/vf2-recomp/build/acm/runtime` (glibc 2.36) | shipped in the squashfs |
-| stock libMali | `Downloads/astro-city-mini-tools/vf2-recomp/build/acm/stock/libMali.so` | `c14e05fcdc50fa236b899e6a78e9d17fc83b3ce491ca1c207e99ab4115ccb102` |
-| stock libasound | `Downloads/astro-city-mini-tools/vf2-recomp/build/acm/stock/libasound.so.2` | `5137ffc68fd54ff4f40e7944b1cae115d26fe29c5b8e760b89fd6f361d4f637c` |
+| runtime | `<tools>/vf2-recomp/build/acm/runtime` (glibc 2.36) | shipped in the squashfs |
+| stock libMali | `<tools>/vf2-recomp/build/acm/stock/libMali.so` | `c14e05fcdc50fa236b899e6a78e9d17fc83b3ce491ca1c207e99ab4115ccb102` |
+| stock libasound | `<tools>/vf2-recomp/build/acm/stock/libasound.so.2` | `5137ffc68fd54ff4f40e7944b1cae115d26fe29c5b8e760b89fd6f361d4f637c` |
 | stock mali.ko | `/lib/modules/3.4.113/kernel/drivers/sunxi-mali400-km/mali.ko` in `nandd.img` | `7356e891f2e2460a03caebab9b3095a68f30aa21fff18b74378b0c1f8a43f24d` |
 
 ## Offline verification performed
 
-The container mounts only `Downloads/astro-city-mini-tools` at `/work`, so the
+The container mounts only `<tools>` at `/work`, so the
 worktree scripts and the two input binaries are copied into `/tmp` first:
 
 ```
@@ -197,16 +201,16 @@ Results:
 Artifacts (outside git, on the setup PC):
 
 ```
-Downloads/astro-city-mini-tools/usb-boot/boot/batocera
+<tools>/usb-boot/boot/batocera
   sha256 f434ee5c3eb0e5a39630e477e4ff0d3cd79845b7b8311d25342de70777b2d219
   size 2,842,624
   compressor xz, 128 KiB blocks
   contains opt/vf2/evlog (diagnostic power-switch build)
-Downloads/astro-city-mini-tools/usb-boot/vf2-usb-boot.img
+<tools>/usb-boot/vf2-usb-boot.img
   size 67,108,864
   MBR, one 0x0c FAT32 partition at LBA 2048 (63 MiB), so it appears as /dev/sda1
   sha256 is recorded in usb-boot/manifest.sha256 for each build
-Downloads/astro-city-mini-tools/usb-boot-prev/batocera-1e2c68f9
+<tools>/usb-boot-prev/batocera-1e2c68f9
   sha256 1e2c68f953b09bff62440a068908ce7b880bb874d2a1a9e97902e5e4448d6e6a
   the prior payload (no evlog), kept until the diagnostic one is verified
 ```
@@ -321,7 +325,7 @@ nandf 2, nandg 34.75 MiB); the staged 14.9 GB stick has room.
 ### Exact command
 
 Once approved, run this from
-`C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203`:
+`<tools>\package\acm-install_20221203`:
 
 ```
 .\acm-backup-and-install.bat
@@ -352,7 +356,7 @@ switch was ON with the PC end unplugged. A supervisor-owned loop kept
 `sunxi-fel-handshake.exe` running until the console appeared as
 `USB\VID_1F3A&PID_EFE8\7&2E5F6FA0&0&3`. The batch file was not used because
 its `pause` prompts need a keyboard; the same commands were run directly from
-`C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203`,
+`<tools>\package\acm-install_20221203`,
 checking every exit code and stopping on the first failure:
 
 | # | Command | Start (PST) | End (PST) | Exit |
@@ -552,7 +556,7 @@ No other payload assumption changed. The only new blocker is the compressor.
 ### RAM-test u-boot bootargs
 
 The RAM test uses the LCD-patched RAM-only u-boot
-`Downloads/astro-city-mini-tools/vf2-recomp/build/acm/u-boot-acm-lcd.bin`
+`<tools>/vf2-recomp/build/acm/u-boot-acm-lcd.bin`
 (SHA256 `425f5f15dee05516e30e10eeddb19e43f81387186ac830633d1da2518dfc1e96`,
 1,114,112 bytes), produced by `tools/acm/patch-memboot.py` from the installer's
 `data/u-boot-sun8iw5p1_memboot.bin`. The patch changes exactly one byte: the
@@ -590,7 +594,7 @@ fallback.
 
 Built with `tools/acm/build-acm-diag.py` and
 `tools/acm/acm-diag-init.sh`; outputs are outside git in
-`Downloads/astro-city-mini-tools/usb-boot/diag/`:
+`<tools>/usb-boot/diag/`:
 
 | Artifact | Size | SHA256 |
 | --- | --- | --- |
@@ -619,12 +623,12 @@ Run from the installer package so `data\fes1.bin` resolves; the diagnostic and
 LCD u-boot files are absolute paths below.
 
 ```
-C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x2000 data\fes1.bin
-C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203\data\sunxi-fel.exe -v -p exe 0x2000
-C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x43800000 C:\Users\rkuo\Downloads\astro-city-mini-tools\usb-boot\diag\acm_uimage.bin
-C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x48000000 C:\Users\rkuo\Downloads\astro-city-mini-tools\usb-boot\diag\acm-diag-uramdisk
-C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x47000000 C:\Users\rkuo\Downloads\astro-city-mini-tools\vf2-recomp\build\acm\u-boot-acm-lcd.bin
-C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203\data\sunxi-fel.exe -v -p exe 0x47000000
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x2000 data\fes1.bin
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p exe 0x2000
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x43800000 <tools>\usb-boot\diag\acm_uimage.bin
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x48000000 <tools>\usb-boot\diag\acm-diag-uramdisk
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x47000000 <tools>\vf2-recomp\build\acm\u-boot-acm-lcd.bin
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p exe 0x47000000
 ```
 
 The LCD-patched u-boot is used, not `data\u-boot-sun8iw5p1_memboot.bin`: the
@@ -686,9 +690,9 @@ Built with:
 
 ```
 python tools/acm/build-acm-nandc.py \
-  --nandc Downloads/astro-city-mini-tools/usb-boot/diag/nandc.img \
+  --nandc <tools>/usb-boot/diag/nandc.img \
   --init tools/acm/acm-init-30.sh \
-  --out Downloads/astro-city-mini-tools/usb-boot/nandc-fix
+  --out <tools>/usb-boot/nandc-fix
 ```
 
 Artifacts (outside git unless listed):
@@ -748,10 +752,10 @@ Built with:
 
 ```
 python tools/acm/build-acm-nandc-installer.py \
-  --install-uramdisk Downloads/astro-city-mini-tools/package/acm-install_20221203/data/install_uRamdisk \
-  --nandc Downloads/astro-city-mini-tools/usb-boot/nandc-fix/nandc.img \
+  --install-uramdisk <tools>/package/acm-install_20221203/data/install_uRamdisk \
+  --nandc <tools>/usb-boot/nandc-fix/nandc.img \
   --init tools/acm/acm-install-nandc-init.sh \
-  --out Downloads/astro-city-mini-tools/usb-boot/nandc-fix
+  --out <tools>/usb-boot/nandc-fix
 ```
 
 | Artifact | Size | SHA256 |
@@ -771,12 +775,12 @@ second handshake**. Run from the installer package so `data\fes1.bin`
 resolves.
 
 ```
-C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x2000 data\fes1.bin
-C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203\data\sunxi-fel.exe -v -p exe 0x2000
-C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x43800000 data\uImage
-C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x48000000 C:\Users\rkuo\Downloads\astro-city-mini-tools\usb-boot\nandc-fix\install_nandc_uRamdisk
-C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x47000000 C:\Users\rkuo\Downloads\astro-city-mini-tools\vf2-recomp\build\acm\u-boot-acm-lcd.bin
-C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203\data\sunxi-fel.exe -v -p exe 0x47000000
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x2000 data\fes1.bin
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p exe 0x2000
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x43800000 data\uImage
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x48000000 <tools>\usb-boot\nandc-fix\install_nandc_uRamdisk
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p write 0x47000000 <tools>\vf2-recomp\build\acm\u-boot-acm-lcd.bin
+<tools>\package\acm-install_20221203\data\sunxi-fel.exe -v -p exe 0x47000000
 ```
 
 Step 3 uses the installer package's own kernel, `data\uImage` (sha256
@@ -789,7 +793,7 @@ Step 3 uses the installer package's own kernel, `data\uImage` (sha256
 The user approved the nandc write. The supervisor owned the handshake; the
 preflight confirmed the FEL device was present and no `sunxi-fel-handshake`
 process was running. Commands ran in order from
-`C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203`,
+`<tools>\package\acm-install_20221203`,
 stopping at the first failure (none):
 
 | # | Command | Start (PST) | End (PST) | Elapsed | Exit |
@@ -823,7 +827,7 @@ handshake; the preflight found `USB\VID_1F3A&PID_EFE8` present with no
 `sunxi-fel-handshake` process running, and the three images matched their
 hashes: `install_nandc_uRamdisk` `d9ecd07a...`, `data\uImage` `49d13a41...`,
 `u-boot-acm-lcd.bin` `425f5f15...`. Commands ran in order from
-`C:\Users\rkuo\Downloads\astro-city-mini-tools\package\acm-install_20221203`,
+`<tools>\package\acm-install_20221203`,
 stopping at the first failure (none):
 
 | # | Command | Start | End | Elapsed | Exit |
@@ -974,7 +978,7 @@ Built payload: `boot/batocera` sha256
 `opt/vf2/evlog` is
 `a54adab2b5a15d3f516f8d22803a6872e412cfb1ef8ac4a1d9e4f7288b135723`.
 The previous payload (`1e2c68f9...`) is kept at
-`Downloads/astro-city-mini-tools/usb-boot-prev/batocera-1e2c68f9` until the
+`<tools>/usb-boot-prev/batocera-1e2c68f9` until the
 new one is verified on the console; rebuilding commit `1249027` reproduced its
 hash exactly.
 
@@ -995,7 +999,7 @@ The `sleep 1`, the 30-attempt fallback and the rest of the file are
 byte-for-byte the installed init; the `if [[ $i -eq 30 ]];` marker is kept, so
 `build-acm-nandc.py` still accepts it.
 
-Built offline into `Downloads/astro-city-mini-tools/usb-boot/nandc-early/`:
+Built offline into `<tools>/usb-boot/nandc-early/`:
 
 - `nandc.img` sha256
   `d92b3d46baf9fd6789d324ef07cceef748b73c06e98738a7f5c05733b9a29846`
@@ -1014,172 +1018,6 @@ On-device result (December 7, 2026): with the stick removed, the factory menu
 comes up after a short `LOADING` instead of the previous ~30 s; with the stick
 inserted, VF2 boots normally. The early exit is confirmed. The same boot's
 power switch still did not power off; see the diagnostic payload above.
-
-## Boot-status screen (rotation/countdown fix built, not installed)
-
-The nandc init can draw a small status screen while it waits for the USB disk,
-so the ~5 s fallback no longer looks like a dark panel. It is optional: if the
-tool, the framebuffer or the LCD routing writes fail, the boot follows exactly
-the same path as before.
-
-The title is `VF2 USB BOOT`; no product name is drawn. The first installed
-build was rotated 90 degrees and read `ASTER CITY MINI`. This build draws in
-800x480 panel space, maps every pixel into the 480x800 framebuffer the same
-way VF2's `--rotate 270` does, and drops the name. The mapping was checked
-against a raw `/dev/fb0` capture: rotating that buffer 90 degrees
-counter-clockwise is the upright panel image.
-
-`/bootstatus` reads the two-word state file `/bootstatus.state`:
-
-| Phase | Shown |
-| --- | --- |
-| `wait` | `USB STICK: NOT FOUND`, `STARTING STOCK SYSTEM IN`, countdown in 0.1 s steps and bar |
-| `disk` | `USB STICK: FOUND`, `WAITING FOR THE USB DISK`, countdown in 0.1 s steps and bar |
-| `usb` | `USB STICK: FOUND`, `STARTING VF2 MENU FROM USB` |
-| `stock` | `USB STICK: NOT FOUND`, `STARTING STOCK SYSTEM` |
-| `stock-disk` | `USB STICK: FOUND`, `STARTING STOCK SYSTEM`, `USB DISK WAS NOT READY` |
-
-`status_start` first runs before the init's own devtmpfs mount and again after
-it. This kernel already has devtmpfs mounted at `/dev` when init runs, so the
-first call starts the daemon before the redundant mount (about 10 ms); on a
-kernel without that, the first call is a no-op and the second starts it. It
-performs the stock `change_output.sh` LCD routing writes (`lcd_para=0`,
-reload, `lcd` 0->1) and starts the daemon with `wait 5`. The polling loop only
-rewrites the state file when the phase changes; the daemon computes the
-remaining tenths from `/proc/uptime` and logs `bootstatus: first draw at N.N s`
-to `/dev/kmsg` after its first frame. `status_stop` kills the daemon
-immediately before every `switch_root` (both the stock and the USB path) and on
-the `do_root` failure path. A 45 s internal backstop also exits the daemon if
-it is ever orphaned.
-
-The ARM binary is freestanding (raw syscalls, `-nostdlib`) so it fits the
-40 KiB of free space in the 8 MiB nandc FAT image: 5,884 bytes (gzip 3,603).
-It sets `/dev/fb0` to 480x800, 32 bpp with the same `FBIOPUT_VSCREENINFO`
-geometry as `fbset -g 480 800 480 1600 32`, clears the visible page and draws
-an 8x8 public-domain font (`acm-bootstatus-font.h`). The font table is
-byte-identical to `dhepper/font8x8` `font8x8_basic`. No Sega artwork is used.
-
-### Build
-
-```
-arm-linux-gnueabihf-gcc -Os -marm -ffreestanding -fno-builtin \
-    -fno-stack-protector -nostdlib -static -Wl,--gc-sections -s \
-    -mcpu=cortex-a7 acm-bootstatus.c -lgcc -o bootstatus
-```
-
-```
-python tools/acm/build-acm-nandc.py \
-  --nandc <tools>/usb-boot/nandc-early/nandc.img \
-  --init tools/acm/acm-init-30-early.sh \
-  --bootstatus <build>/bootstatus \
-  --out <tools>/usb-boot/nandc-bootstatus
-
-python tools/acm/build-acm-nandc-installer.py \
-  --install-uramdisk <tools>/package/acm-install_20221203/data/install_uRamdisk \
-  --nandc <tools>/usb-boot/nandc-bootstatus/nandc.img \
-  --init tools/acm/acm-install-nandc-init.sh \
-  --out <tools>/usb-boot/nandc-bootstatus
-```
-
-Artifacts (in `<tools>/usb-boot/nandc-bootstatus/`, outside git):
-
-| Artifact | Size | SHA256 |
-| --- | --- | --- |
-| `nandc.img` | 8,388,608 | `0ab1d2cbdd6c9bfb31308955f4971cde9bec1f7f333d7aca613f1c813c4bfa87` |
-| `install_nandc_uRamdisk` | 6,474,937 | `8a21aee9b195a553d4a3144b6566415e6ce4cb17ea4205b80f4aa565cbd14d18` |
-| `/bootstatus` | 5,884 | `f776f82bc56eb358d9bc530b37143bab2b5751e949b3fd188143319e72670e2e` |
-| `/init` | 7,260 | `725c92be7d302b420c2e3d99e9a87f5c65ba0171d535db60d6dcc57c17c34f91` |
-| `/init` in the installed early nandc | 4,634 | `18fbe274e1a4412477b6d8200678219fc9c18de689a4fd0e83f766b109bd2774` |
-
-`UIMAGE` stays `13286c3651b26ea2baad885ad7e6f56d748f117e8bb4aeee35556256c3f3dc60`;
-`URAMDISK` grows from 516,099 to 520,625 bytes
-(`a1ddd5b79e83b7f50c54faa13198dc540092f9c1c0feef9819f260f5c21ff161`).
-
-### Install (user approval required)
-
-Do not run this until the user approves the nandc write. Start the console's
-continuous FEL handshake loop first and do not start a second handshake. Run
-from the installer package so `data\fes1.bin` resolves; stop at the first
-failure:
-
-```
-cd <tools>\package\acm-install_20221203
-data\sunxi-fel.exe -v -p write 0x2000 data\fes1.bin
-data\sunxi-fel.exe -v -p exe 0x2000
-data\sunxi-fel.exe -v -p write 0x43800000 data\uImage
-data\sunxi-fel.exe -v -p write 0x48000000 <tools>\usb-boot\nandc-bootstatus\install_nandc_uRamdisk
-data\sunxi-fel.exe -v -p write 0x47000000 <tools>\vf2-recomp\build\acm\u-boot-acm-lcd.bin
-data\sunxi-fel.exe -v -p exe 0x47000000
-```
-
-This installer writes only `/dev/nandc`; it contains no `data/nandb.img`.
-Success is `install.log` containing `NAND partition B (env) left unchanged`
-and `Updating NAND partition C (boot)`.
-
-### Rollback
-
-- To the currently installed early-exit nandc (5 s fallback, no status screen):
-  run the same six commands with
-  `<tools>\usb-boot\nandc-early\install_nandc_uRamdisk`
-  (SHA256 `d9ecd07a3e2c5ecb85ab621b5315fd89adc46d457b96ec93a807b310eef111dd`).
-- To the stock boot environment: restore `nandb` and `nandc` from
-  `backups/20261116-164406` with the package `acm-restore.bat`/`.sh`.
-
-### Timing
-
-The countdown still uses the same absolute `/proc/uptime` deadline (`wait 5`,
-or `loop_start + 30` for `disk`) and the 0.1 s polling loop, so it adds no boot
-time. It now displays the remaining tenths (`1.9`, `1.8`, ...) instead of a
-whole second and redraws about ten times per second.
-
-First draw: the first installed build drew at about 3.0 s uptime, so the
-integer countdown opened at 2 of the 5 s deadline. The init now calls
-`status_start` before its own devtmpfs mount as well as after it; this kernel
-already has devtmpfs at `/dev`, and a second devtmpfs mount measured about
-10 ms, so the first draw moves earlier by only that mount. The first draw is
-therefore still kernel-bound at about 3.0 s; the screen opens at about 2.0 s
-and counts down in 0.1 s steps. The exact value is logged to dmesg as
-`bootstatus: first draw at N.N s`.
-
-Before the screen, the USB loop polled once a second and, on the first poll
-where `uptime_seconds >= 5` with no class-08 interface, ran `boot_internal`
-(`sleep 3`, then `switch_root`). After, the deadline and the `sleep 3` are the
-same. The daemon is started once before the loop; the loop adds only
-
-- a `status_set` function call and string compare per iteration, plus one small
-  state-file write when the phase changes; and
-- the class-08 scan every iteration instead of only after 5 s, but the scan now
-  uses the shell `read` builtin instead of `cat`. With the payload busybox
-  under qemu-arm, 1,000 scans over 10 `bInterfaceClass` files take 0.33 s with
-  `read` and 4.21 s with `cat`, so the new per-second scan is cheaper than the
-  old scan it replaces.
-
-The stock fallback therefore stays at 5.0 s and `switch_root` at about 8.0 s,
-to the 0.1 s resolution. The display work is in the background and adds nothing
-to the loop.
-
-### Verification
-
-- Host render of every screen (wait 4.9/1.2, disk 29.0, usb, stock,
-  stock-disk) from the same drawing code, in 800x480 panel orientation.
-- Font table byte-compared with `dhepper/font8x8` `font8x8_basic`: all 1,024
-  glyph bytes are identical.
-- `sh -n` with the host `sh` and the nandc busybox; `shellcheck -s sh
-  -S error` clean.
-- Function test: no start and no state without `/dev/fb0`; start writes
-  `wait 5`; a second start keeps the same PID; `status_set` rewrites only when
-  the phase changes; `status_stop` kills the daemon and a second stop is a
-  no-op. The `read`-based class-08 scan is unchanged from the previously
-  verified build.
-- CPIO read-back: 77 entries, `init` and `bootstatus` match the sources, every
-  other entry is unchanged, `UIMAGE` is byte-identical, `fsck.vfat -n` is
-  clean with 73,728 bytes free.
-- Installer read-back: uImage header/data CRCs pass, the embedded `nandc.img`
-  and `init` match, and `data/nandb.img` is absent.
-
-Not run on the device. The first installed build is still what is on the
-nandc; this build awaits user approval. After install, `dmesg` reports the
-first-draw uptime and the panel shows the text upright.
 
 ## Risks and fallbacks
 
@@ -1248,13 +1086,6 @@ first-draw uptime and the panel shows the text upright.
   (boot)`. On December 7, 2026 the supervisor confirmed the factory menu boots
   with no stick after a short `LOADING`, and VF2 still boots with the stick.
   Early exit is confirmed.
-- The first boot-status nandc (`c2e145c5...`, installer `a0230b0e...`) was
-  installed on December 8, 2026 with all six FEL commands at rc=0; it works
-  with and without the stick. The user reported sideways text, `ASTER CITY
-  MINI`, and a countdown that opened at 2 s.
-- The rotation/countdown fix (`0ab1d2cb...`, installer `8a21aee9...`) is built
-  and verified offline, not installed. The user must approve the nandc write;
-  see "Boot-status screen (rotation/countdown fix built, not installed)".
 - Power switch: the December 7 boot with `1e2c68f9...` still did not power off
   because the `dd|od` watcher never fired. The stock firmware shows the switch
   sends `EV_KEY/KEY_POWER` with `value 0`. Diagnostic payload `f434ee5c...`

@@ -341,14 +341,14 @@ $(BIN)/gpu3dcmp-gles2: $(OBJ)/tools/gpu3dcmp-gles2.o $(call objs,src/host/stb_im
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS) -lEGL -lGLESv2
 
 ACM_LIBS ?= -lEGL -lGLESv2 -lasound
-.PHONY: daytona-acm daytona-acm-tgp daytona-tgp-dump
-daytona-acm daytona-acm-tgp daytona-tgp-dump:
+.PHONY: daytona-acm daytona-acm-tgp daytona-acm-tgp-stats daytona-tgp-dump daytona-checkpoint
+daytona-acm daytona-acm-tgp daytona-acm-tgp-stats daytona-tgp-dump daytona-checkpoint:
 	$(MAKE) OBJ=$(OBJ)-daytona MODEL2_ORIGINAL=1 $(BIN)/$@
 
 ifeq ($(MODEL2_ORIGINAL),1)
 BOARD_CPPFLAGS = -DMODEL2_ORIGINAL
 MODEL1_AUDIO = third_party/model1-multipcm/multipcm.cpp third_party/ymfm/ymfm_opn.cpp third_party/ymfm/ymfm_adpcm.cpp third_party/ymfm/ymfm_ssg.cpp
-DAYTONA_FRONTEND = src/host/acm_main.cpp src/host/stb_image_impl.cpp $(MACHINE) $(HOST) $(CORE) $(GEN_NONE) $(M68000) $(MODEL1_AUDIO) src/gpu/gpu3d_gles2.cpp src/gpu/gpu2d_gles2.cpp
+DAYTONA_FRONTEND = src/host/acm_main.cpp src/host/acm_mali_realtime.cpp src/host/stb_image_impl.cpp $(MACHINE) $(HOST) $(CORE) $(GEN_NONE) $(M68000) $(MODEL1_AUDIO) src/gpu/gpu3d_gles2.cpp src/gpu/gpu2d_gles2.cpp
 DAYTONA_FRONTEND_OBJS = $(call objs,$(DAYTONA_FRONTEND))
 DAYTONA_TGP_GEN ?= build/daytona/gen
 
@@ -364,9 +364,20 @@ $(BIN)/daytona-acm-tgp: $(subst $(OBJ)/src/core/mb86233.o,$(OBJ)/src/core/mb8623
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS) $(ACM_LIBS)
 
+$(BIN)/daytona-acm-tgp-stats: $(subst $(OBJ)/src/core/mb86233.o,$(OBJ)/src/core/mb86233_daytona_aot.o,$(DAYTONA_FRONTEND_OBJS)) $(SLJIT_OBJ)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS) $(ACM_LIBS)
+
 $(BIN)/daytona-tgp-dump: $(call objs,tools/acm/checkpoint.cpp $(MACHINE) $(HOST) $(CORE) $(GEN_NONE) $(M68000) $(MODEL1_AUDIO)) $(SLJIT_OBJ)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS)
+
+# Same state list as the device binary's, built for the same ARM target, so a
+# checkpoint created by this tool loads there (the format is build-specific).
+$(BIN)/daytona-checkpoint: $(subst $(OBJ)/src/core/mb86233.o,$(OBJ)/src/core/mb86233_daytona_aot.o,$(call objs,tools/acm/checkpoint.cpp $(MACHINE) $(HOST) $(CORE) $(GEN_NONE) $(M68000) $(MODEL1_AUDIO))) $(SLJIT_OBJ)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS)
+$(OBJ)/tools/acm/checkpoint.o: override CXXFLAGS += -DVF2_CHECKPOINT_CREATE=1
 endif
 
 $(BIN)/vf2checkpoint: $(call objs,tools/acm/checkpoint.cpp $(MACHINE) $(HOST) $(CORE) $(GEN_NONE) $(M68000)) $(SLJIT_OBJ)

@@ -5,9 +5,13 @@
 #define CHIPS_IMPL
 #include "../../third_party/chips/z80.h"
 #undef CHIPS_IMPL
+#include "z80_fast_insn.h"
+#include <algorithm>
+#include <vector>
 
 struct model2a::original_io_board
 {
+	friend class model2a;
 	explicit original_io_board(model2a &board) : m(board), rom(board.m_roms.io_firmware) { reset(); }
 	~original_io_board()
 	{
@@ -17,6 +21,9 @@ struct model2a::original_io_board
 			std::fprintf(stderr, "IO Z80 serial status: %llu T-states batched\n", (unsigned long long)serial_ticks_skipped);
 		if (transfer_ticks_skipped)
 			std::fprintf(stderr, "IO Z80 serial transfer: %llu T-states batched\n", (unsigned long long)transfer_ticks_skipped);
+		if (fast_insn)
+			std::fprintf(stderr, "IO Z80 fast insn: %llu executed, %llu fell back\n",
+				(unsigned long long)fast_count, (unsigned long long)fast_fallback);
 		if (!pc_samples) return;
 		unsigned total = 0;
 		for (unsigned count : *pc_samples) total += count;
@@ -43,15 +50,32 @@ struct model2a::original_io_board
 
 	void run(int cycles, uint64_t start)
 	{
+		const bool stats = slice_stats_enabled;
+		const uint64_t fast_before = fast_ticks;
+		const uint64_t calls_before = fast_count, fallback_before = fast_fallback;
 		static const bool profile = std::getenv("VF2_IO_Z80_PROFILE") != nullptr;
 		if (profile) {
 			if (!pc_samples) pc_samples = std::make_unique<pc_histogram>();
 			run_ticks<true, false>(cycles, start);
+		} else if (fast_insn) {
+			if (batch_serial) {
+				if (batch_delay) run_ticks<false, true, true, true>(cycles, start);
+				else run_ticks<false, false, true, true>(cycles, start);
+			} else if (batch_delay) run_ticks<false, true, false, true>(cycles, start);
+			else run_ticks<false, false, false, true>(cycles, start);
 		} else if (batch_serial) {
 			if (batch_delay) run_ticks<false, true, true>(cycles, start);
 			else run_ticks<false, false, true>(cycles, start);
 		} else if (batch_delay) run_ticks<false, true>(cycles, start);
 		else run_ticks<false, false>(cycles, start);
+		if (stats) {
+			++slice_stats.slices;
+			slice_stats.budget += uint64_t(cycles);
+			slice_stats.fast_calls += fast_count - calls_before;
+			slice_stats.fallback_calls += fast_fallback - fallback_before;
+			slice_stats.fast_ticks += fast_ticks - fast_before;
+			slice_stats.lengths.push_back(uint16_t(std::min(cycles, 65535)));
+		}
 	}
 
     // Accrue the same scheduler allotments and replay them in order before
@@ -162,10 +186,70 @@ private:
 		return elapsed;
 	}
 
-	template<bool Profile, bool BatchDelay, bool BatchSerial = false>
+	// Fast-path glue (src/machine/z80_fast_insn.h). The fast executor runs a
+	// whole instruction between two M1/T2 boundaries, so every access it makes
+	// shares one coarse timestamp: the boundary tick. That is only sound for
+	// addresses whose result does not depend on the exact T-state, so the
+	// fallback set below is exactly what `safe()` rejects:
+	//   0xc000-0xc003  ADC shift latch (read shifts, write reloads the channel)
+	//   0x8000-0x8006  cabinet ports; port 6 is the EEPROM data bit
+	//   0x8008         direction mask; write() re-drives every newly enabled
+	//                  output, and port 0 clocks the EEPROM at `now`
+	// Reads of 0x8007/0x8009-0x800f and writes of 0x8009/0x800a-0x800f are
+	// pure state (RAM, ports[], direction/output/command/shared[]) and stay on
+	// the fast path.
+	//
+	// The executor is a template over this object, so read()/write() inline to
+	// a direct ROM/RAM array access instead of an indirect call per byte.
+	struct fast_io {
+		original_io_board *board;
+		uint64_t now;
+		u8 read(u16 addr) const { return board->read(addr, now); }
+		void write(u16 addr, u8 data) const { board->write(addr, data, now); }
+		static bool safe(u16 addr)
+		{
+			if (addr >= 0xc000 && addr <= 0xc003) return false;
+			if (addr >= 0x8000 && addr <= 0x8006) return false;
+			return addr != 0x8008;
+		}
+	};
+
+	// Returns the T-states the call consumed, 0 when it fell back.
+	// A fallback leaves the CPU, pins and board untouched, so the caller just
+	// lets the interpreter continue from the same boundary.
+	//
+	// DAYTONA_Z80_FAST_BLOCK (needs DAYTONA_Z80_FAST_INSN) runs a whole block
+	// of instructions per call instead of one: the per-instruction boundary
+	// check, call/return and latch write-back are only paid once per block.
+	// Both are proven to leave identical state; block is the one we want.
+	int fast_instruction(int budget, uint64_t now)
+	{
+		fast_io io{this, now};
+		const int ticks = fast_block ? z80fast::block(&cpu, &pins, budget, io)
+		                             : z80fast::insn(&cpu, &pins, budget, io);
+		if (ticks) { ++fast_count; fast_ticks += uint64_t(ticks); }
+		else ++fast_fallback;
+		return ticks;
+	}
+
+	template<bool Profile, bool BatchDelay, bool BatchSerial = false, bool Fast = false>
 	void run_ticks(int cycles, uint64_t start)
 	{
 		for (int tick = 0; tick < cycles; ++tick) {
+			// `pins` still holds whatever the previous tick left on the bus.
+			// At an M1/T2 boundary the opcode is already fetched, so the whole
+			// instruction can run in one call. Checking here, before the next
+			// z80_tick, is what keeps every instruction on this path: checking
+			// after the tick let z80_tick consume the boundary and left the
+			// interpreter to run the following instruction tick by tick.
+			if constexpr (Fast) {
+				const int budget = cycles - tick;
+				if (budget >= 23 && cpu.step == Z80_M1_T2 &&
+					(pins & (Z80_M1 | Z80_MREQ | Z80_RD)) == (Z80_M1 | Z80_MREQ | Z80_RD)) {
+					const int run = fast_instruction(budget, uint64_t(start + tick) * 25 / 4);
+					if (run) { tick += run - 1; continue; }
+				}
+			}
 			pins = z80_tick(&cpu, pins);
 			if constexpr (Profile) {
 				if (--sample_after == 0) {
@@ -306,6 +390,28 @@ private:
 	};
 	z80_t cpu{};
 	uint64_t pins = 0;
+	// DAYTONA_Z80_FAST_INSN: execute whole instructions between M1/T2
+	// boundaries (src/machine/z80_fast_insn.h) instead of one T-state per
+	// dispatch. The supported set was proven against the interpreter over
+	// randomized states and bus sequences; unsupported opcodes and
+	// timestamp-sensitive accesses fall back inside `insn`.
+	const bool fast_insn = std::getenv("DAYTONA_Z80_FAST_INSN") != nullptr;
+	// Block form of the same path: a whole run of instructions per call.
+	const bool fast_block = fast_insn && std::getenv("DAYTONA_Z80_FAST_BLOCK") != nullptr;
+	uint64_t fast_count = 0, fast_fallback = 0, fast_ticks = 0;
+	struct slice_stats_t {
+		uint64_t slices = 0, budget = 0, fast_calls = 0, fast_ticks = 0, fallback_calls = 0;
+		std::vector<uint16_t> lengths;
+	};
+	slice_stats_t slice_stats;
+	const bool slice_stats_enabled = std::getenv("VF2_Z80_SLICE_STATS") != nullptr;
+	slice_stats_t take_slice_stats()
+	{
+		auto out = std::move(slice_stats);
+		slice_stats = {};
+		std::sort(out.lengths.begin(), out.lengths.end());
+		return out;
+	}
 	std::array<u8, 0x2000> ram{};
 	std::array<u8, 7> ports{};
 	u16 address = 0;

@@ -912,10 +912,10 @@ problem; the console marker line gives the `rc` values.
 - In both games, hold Coin and press Z to raise the speaker volume or C to
   lower it. Release Coin on its own to add a credit. Hold Start and Coin for
   two seconds to return to the menu.
-- The supervisor captures the live stock Lineout mixer value before stopping
-  the menu. The game starts at that gain and changes hardware gain for the
-  current session. The supervisor restores the captured value on return,
-  including after the stock menu reapplies its saved settings at startup.
+- The supervisor captures the stock menu's programmed Lineout value from
+  the codec write trace, with the saved volume index as a fallback. Each game
+  applies that value after opening PCM. The restarted stock menu restores its
+  own volume and the stock audio service retains control of speaker routing.
 
 Daytona ramps steering 8 ADC units per tick when held, returns toward centre
 at 24 units per tick on release, and crosses toward centre at 32 units per

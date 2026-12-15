@@ -7,20 +7,26 @@ overlay_game() {
     esac
 }
 
-# Read and restore the live stock mixer. The menu owns its saved settings.
-overlay_gain() {
-    value=$(/usr/bin/amixer -D hw:1 cget "name=Lineout volume control" 2>/dev/null |
-        sed -n 's/^[[:space:]]*:[[:space:]]*values=//p')
+# The codec's ALSA read can return a different number from the last value
+# programmed by astromenu. Use the driver's write trace from this menu
+# instance, and fall back to the stock volume index in settings.dat.
+overlay_menu_gain() {
+    local value
+    value=$(dmesg | awk -v since="$2" '
+        /set vol to [0-9]+$/ {
+            stamp=$0
+            sub(/^\[[[:space:]]*/, "", stamp)
+            sub(/\].*/, "", stamp)
+            if (stamp+0 >= since+0) value=$NF
+        }
+        END {if (value!="") print value}')
     case "$value" in
-        ""|*[!0-9,]*) return 1 ;;
+        0|32|45|55|60|63) printf '%s\n' "$value"; return ;;
     esac
-    printf '%s\n' "$value"
-}
-
-overlay_set_gain() {
-    case "$1" in
-        ""|*[!0-9,]*) return 1 ;;
+    value=$(sed -n '4{p;q;}' "$1/savedata/settings.dat" 2>/dev/null | tr -d '\r')
+    case "$value" in
+        0) echo 0 ;; 1) echo 32 ;; 2) echo 45 ;;
+        3) echo 55 ;; 4) echo 60 ;; 5) echo 63 ;;
+        *) return 1 ;;
     esac
-    /usr/bin/amixer -q -D hw:1 cset "name=Lineout volume control" "$1" &&
-        [ "$(overlay_gain)" = "$1" ]
 }

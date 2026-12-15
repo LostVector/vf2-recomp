@@ -57,7 +57,7 @@ state=BOOT
 menu_pid=
 vf2_pid=
 menu_gain=
-return_gain_pending=
+menu_started=
 ev_pid=
 ev_fail=0
 hb_pid=
@@ -297,6 +297,7 @@ start_watchers() {
 }
 
 start_menu() {
+    menu_started=$(stamp)
     start_watchers
     ( cd "$home" && exec ./astromenu ) >>/tmp/.game.log 2>&1 &
     menu_pid=$!
@@ -338,17 +339,13 @@ transition_overlay() {
         return
     fi
     state=SWITCH
-    menu_gain=$(overlay_gain) || menu_gain=
+    menu_gain=$(overlay_menu_gain "$home" "$menu_started") || menu_gain=
     say "menu volume before $overlay_name: ${menu_gain:-unavailable}"
     stop_watchers
     stop_pid "$menu_pid" menu
     menu_pid=
     rm -f /tmp/.heartbeat /tmp/.app_hangup
     mark "$ack"
-    if [ -n "$menu_gain" ]; then
-        overlay_set_gain "$menu_gain" || say "could not reapply menu volume"
-    fi
-    say "$overlay_name starts at volume $(overlay_gain || echo unavailable)"
     flush_to_stick "[$(stamp)] supervisor $overlay_name start" || :
     start_overlay
 }
@@ -362,10 +359,7 @@ wait_restore() {
         attempts=$((attempts + 1))
         sleep 1
     done
-    if [ -n "$menu_gain" ]; then
-        overlay_set_gain "$menu_gain" || say "could not restore menu volume"
-    fi
-    say "restore verified for $overlay_name volume=$(overlay_gain || echo unavailable)"
+    say "restore verified for $overlay_name"
 }
 
 log_overlay_exit() {
@@ -451,15 +445,7 @@ while :; do
     [ -n "$ev_pid" ] || start_power
     case "$state" in
     MENU)
-        # The stock startup applies settings.dat. Reapply the captured live
-        # value after the restarted menu begins reporting its heartbeat.
-        if [ -n "$return_gain_pending" ] && [ -e /tmp/.heartbeat ]; then
-            overlay_set_gain "$menu_gain" || say "could not restore restarted menu volume"
-            say "restarted menu volume=$(overlay_gain || echo unavailable)"
-            return_gain_pending=
-        fi
         if [ -f "$req" ]; then
-            return_gain_pending=
             req_args=$(head -n 1 "$req" 2>/dev/null)
             rm -f "$req"
             transition_overlay "$req_args"
@@ -509,7 +495,6 @@ while :; do
             fi
             reset_display
             rm -f /tmp/.heartbeat
-            return_gain_pending=$menu_gain
             start_menu
             snap_t0=$(uptime_s)
             snap_stage=0

@@ -416,7 +416,7 @@ public:
         // Match the stock gameapp's analog-codec initialization. Preserve a
         // nonzero setting; the RAM kernel commonly starts with this muted.
         snd_ctl_t *ctl=nullptr;
-        if(snd_ctl_open(&ctl,"default",0)>=0){
+        if(!std::getenv("ACM_STICK_CONTROLS")&&snd_ctl_open(&ctl,"default",0)>=0){
             snd_ctl_elem_id_t *id;snd_ctl_elem_info_t *info;snd_ctl_elem_value_t *value;
             snd_ctl_elem_id_alloca(&id);snd_ctl_elem_info_alloca(&info);snd_ctl_elem_value_alloca(&value);
             snd_ctl_elem_id_set_interface(id,SND_CTL_ELEM_IFACE_MIXER);snd_ctl_elem_id_set_name(id,"Lineout volume control");

@@ -48,7 +48,10 @@
 
 namespace {
 volatile std::sig_atomic_t stopping=0;
-void stop(int){stopping=1;}
+volatile std::sig_atomic_t stop_signal=0;
+enum class game_stop { normal, chord, escape, power };
+game_stop stop_cause=game_stop::normal;
+void stop(int sig){stop_signal=sig;stopping=1;}
 // Frame-loop probes: read once, not per frame.
 const bool g_check_trace=std::getenv("VF2_CHECK_TRACE")!=nullptr;
 const bool g_check_regions=std::getenv("VF2_CHECK_REGIONS")!=nullptr;
@@ -200,6 +203,10 @@ public:
     void end(){glDisable(GL_SCISSOR_TEST);glDisable(GL_BLEND);glDisableVertexAttribArray(0);glDisableVertexAttribArray(1);glBindBuffer(GL_ARRAY_BUFFER,0);}
 };
 #include "acm_volume_chord.h"
+#include "acm_stock_gain.h"
+#ifdef MODEL2_ORIGINAL
+#include "daytona_panel_steering.h"
+#endif
 
 static void step_panel_volume(int steps){
     if(!steps)return;
@@ -243,7 +250,25 @@ class controls {
     bool camera_pulse=false;
     const bool stick=std::getenv("ACM_STICK_CONTROLS")!=nullptr;
 public:
-    controls(){for(int n=0;n<32;n++){char p[64];std::snprintf(p,sizeof(p),"/dev/input/event%d",n);int fd=open(p,O_RDONLY|O_NONBLOCK);if(fd>=0){char name[128]={};ioctl(fd,EVIOCGNAME(sizeof(name)),name);std::fprintf(stderr,"Input %s: %s\n",p,name);fds.push_back({fd});}}}
+    controls(){for(int n=0;n<32;n++){char p[64];std::snprintf(p,sizeof(p),"/dev/input/event%d",n);int fd=open(p,O_RDONLY|O_NONBLOCK);if(fd>=0){char name[128]={};ioctl(fd,EVIOCGNAME(sizeof(name)),name);std::fprintf(stderr,"Input %s: %s\n",p,name);
+        if(stick){
+            unsigned char bits[(KEY_MAX+8)/8]{};
+            if(ioctl(fd,EVIOCGKEY(sizeof(bits)),bits)>=0)
+                for(unsigned k=0;k<=KEY_MAX;++k)if((bits[k/8]>>(k%8))&1)
+                    std::fprintf(stderr,"ACM_INPUT %s initial-key=%u\n",p,k);
+            unsigned char axes[(ABS_MAX+8)/8]{};
+            if(ioctl(fd,EVIOCGBIT(EV_ABS,sizeof(axes)),axes)>=0)
+                for(unsigned a=0;a<=ABS_MAX;++a)if((axes[a/8]>>(a%8))&1){
+                    input_absinfo info{};
+                    if(ioctl(fd,EVIOCGABS(a),&info)>=0)
+                        std::fprintf(stderr,"ACM_INPUT %s initial-abs=%u value=%d min=%d max=%d\n",p,a,info.value,info.minimum,info.maximum);
+                }
+            // The stock cabinet's non-panel devices are also enumerated.
+            if(!std::strcmp(name,"axp22-supplyer")||!std::strcmp(name,"sunxi-ths")||!std::strcmp(name,"headset")){
+                close(fd);continue;
+            }
+        }
+        fds.push_back({fd});}}}
     ~controls(){for(const auto &device:fds)if(device.fd>=0)close(device.fd);}
     void poll(uint8_t ports[4]){
         bool pressed[KEY_MAX+1]={};
@@ -322,16 +347,16 @@ public:
 #ifdef MODEL2_ORIGINAL
         static const bool stock_overlay=std::getenv("DAYTONA_STOCK_OVERLAY")!=nullptr;
         if(!stock_overlay){
-            if(active(KEY_ESC)||active(KEY_POWER))stopping=1;
+            if(active(KEY_ESC)||active(KEY_POWER)){stop_cause=active(KEY_POWER)?game_stop::power:game_stop::escape;stopping=1;}
             return;
         }
 #endif
         if(active(KEY_F1)&&active(KEY_F2)){
             const auto now=std::chrono::steady_clock::now();
             if(quit_hold_start==std::chrono::steady_clock::time_point{})quit_hold_start=now;
-            if(now-quit_hold_start>=std::chrono::seconds(2))stopping=1;
+            if(now-quit_hold_start>=std::chrono::seconds(2)){stop_cause=game_stop::chord;stopping=1;}
         }else quit_hold_start={};
-        if(active(KEY_ESC))stopping=1;
+        if(active(KEY_ESC)){stop_cause=game_stop::escape;stopping=1;}
     }
 };
 #ifdef MODEL2_ORIGINAL
@@ -434,6 +459,7 @@ public:
         int e=snd_pcm_open(&pcm,name,SND_PCM_STREAM_PLAYBACK,0);
         if(e>=0)e=snd_pcm_set_params(pcm,SND_PCM_FORMAT_S16_LE,SND_PCM_ACCESS_RW_INTERLEAVED,2,44100,1,100000);
         if(e<0){std::fprintf(stderr,"ALSA: %s\n",snd_strerror(e));if(pcm)snd_pcm_close(pcm);pcm=nullptr;return false;}
+        restore_stock_pcm_gain();
         snd_pcm_hw_params_t *hp=nullptr;snd_pcm_hw_params_malloc(&hp);
         if(hp&&snd_pcm_hw_params_current(pcm,hp)>=0){
             unsigned rate=0,periods=0;
@@ -984,6 +1010,20 @@ extern "C" void vf2_mark_simulation_thread_creation(int) __attribute__((weak));
 #endif
 
 int main(int argc,char **argv){
+    if(const char *receipt=std::getenv("ACM_EXIT_RECEIPT")){
+        static const char *const path=receipt;
+        std::atexit([]{
+            const char *cause=stop_signal?"signal":
+                stop_cause==game_stop::chord?"quit-chord":
+                stop_cause==game_stop::escape?"escape":
+                stop_cause==game_stop::power?"power-switch":"normal-exit";
+            std::fprintf(stderr,"ACM_GAME_EXIT cause=%s signal=%d\n",cause,int(stop_signal));
+            if(FILE *file=std::fopen(path,"w")){
+                std::fprintf(file,"%s %d\n",cause,int(stop_signal));
+                std::fclose(file);
+            }
+        });
+    }
     arm_cpu_samples cpu_samples;
     std::string rom,capture,scriptpath,load_state_path,save_state_path,detached_audio;bool headless=false,mute=false,probe=false,uncapped=false,release_rom=false,release_state=false,no_sound_board=false,simulation_only=false,graphics_only=false;uint64_t frames=0,report_every=300;int rotate=0;unsigned draw_count=1,draw_period=1;
     std::vector<unsigned long long> capture_frames;
@@ -1495,6 +1535,8 @@ int main(int argc,char **argv){
     }
     bool audio_capture_ok=true;
     int steering=0x80, accelerator=0x20, brake=0x20;
+    const bool cabinet_steering=std::getenv("DAYTONA_STOCK_OVERLAY")&&scriptpath.empty();
+    daytona_panel_steering panel_steering;
     if(!load_state_path.empty()){
         // The host filters the analog pedals and steering itself; the machine
         // now carries the filtered latch, so continue the filter from it rather
@@ -1564,8 +1606,15 @@ int main(int argc,char **argv){
             return std::clamp(value+((machine.m_in2&bit)?-24:18),0x20,0xe0);
         };
         const int direction=bool(machine.m_in2&1)-bool(machine.m_in2&2);
-        if(direction)steering=std::clamp(steering+direction*10,0x20,0xe0);
-        else steering+=std::clamp(0x80-steering,-16,16);
+        if(cabinet_steering){
+            const auto &ram=machine.workram();
+            const bool course_select=ram[0x10a0]==18;
+            steering=panel_steering.apply(steering,direction,course_select);
+            if(course_select)std::fprintf(stderr,"ACM_STEER tick=%llu dir=%d adc=%d guest_raw=%u guest_filtered=%u guest_signed=%d course=%u\n",
+                (unsigned long long)(f+1),direction,steering,unsigned(ram[0x1000]),unsigned(ram[0x1020]),
+                int(int32_t(uint32_t(ram[0x1050])|(uint32_t(ram[0x1051])<<8)|(uint32_t(ram[0x1052])<<16)|(uint32_t(ram[0x1053])<<24))),
+                unsigned(ram[0x1460]));
+        }else steering=daytona_panel_steering::legacy(steering,direction);
         accelerator=pedal(accelerator,4);
         brake=pedal(brake,8);
         machine.m_driving_analog={uint8_t(steering),uint8_t(accelerator),uint8_t(brake)};

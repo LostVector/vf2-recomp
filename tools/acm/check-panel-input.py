@@ -19,6 +19,8 @@ PRELUDE = r'''
 #include <linux/input.h>
 #include <vector>
 static int stopping, steps;
+enum class game_stop { normal, chord, escape, power };
+[[maybe_unused]] static game_stop stop_cause=game_stop::normal;
 static std::deque<input_event> events;
 static int fixture_open(const char *path,int,...){
     return std::strcmp(path,"/dev/input/event0")==0?10:-1;

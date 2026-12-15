@@ -28,6 +28,12 @@ done
 lock="$st/clock.lock"
 "$bb" mkdir "$lock" || exit 66
 job=
+game_status=
+game_pid=
+exit_signal=0
+exit_cause=startup-failure
+watch_rc=0
+qos_rc=0
 game=
 watch=
 qos=
@@ -44,6 +50,7 @@ cleanup_failure() {
 
 cleanup() {
     result=$?
+    launcher_status=$result
     printf '%s launcher status before cleanup: %s\n' "$overlay_name" "$result" >&2
     trap - EXIT
     trap '' HUP INT TERM
@@ -51,13 +58,14 @@ cleanup() {
         kill -TERM "$game" 2>/dev/null || :
         "$bb" sleep 1
         kill -KILL "$game" 2>/dev/null || :
-        wait "$game" 2>/dev/null || :
+        game_status=0
+        wait "$game" 2>/dev/null || game_status=$?
     fi
     if [ -n "$watch" ]; then
         : > "$job/done"
-        wait "$watch" || cleanup_failure clock-watch "$?"
+        wait "$watch" || { watch_rc=$?; cleanup_failure clock-watch "$watch_rc"; }
     fi
-    if [ -n "$qos" ]; then wait "$qos" || cleanup_failure mbus-guardian "$?"; fi
+    if [ -n "$qos" ]; then wait "$qos" || { qos_rc=$?; cleanup_failure mbus-guardian "$qos_rc"; }; fi
     if [ -n "$job" ]; then
         # The LCD guardian is a child of the game and restores after game death.
         for attempt in 1 2 3 4 5 6 7 8 9 10; do
@@ -67,7 +75,14 @@ cleanup() {
         "$base/lcd-guardian" verify || cleanup_failure lcd-verify "$?"
         "$base/mbus-guardian" verify || cleanup_failure mbus-verify "$?"
     fi
+    temperature=unknown
     if [ -n "$job" ]; then
+        if [ -s "$job/exit" ]; then
+            read -r exit_cause exit_signal < "$job/exit" || :
+        fi
+        if [ -f "$job/thermal" ]; then
+            temperature=$(awk -F, '$2=="active" && $3 ~ /^[0-9]+$/ {v=$3} END {print v==""?"unknown":v}' "$job/thermal")
+        fi
         for receipt in thermal mbus.log lcd.log; do
             if [ -f "$job/$receipt" ]; then
                 "$bb" cp "$job/$receipt" "$st/$overlay_name-$receipt" || :
@@ -75,11 +90,33 @@ cleanup() {
                 "$bb" tail -n 4 "$job/$receipt" >&2 || :
             fi
         done
-        "$bb" rm -f "$job/thermal" "$job/mbus.log" "$job/lcd.log" "$job/lease" "$job/done" "$job/pid" "$job/go"
+        "$bb" rm -f "$job/thermal" "$job/mbus.log" "$job/lcd.log" "$job/lease" "$job/done" "$job/pid" "$job/go" "$job/exit"
         "$bb" rmdir "$job" || cleanup_failure job-rmdir "$?"
     fi
     verify || cleanup_failure stock-verify "$?"
     "$bb" rmdir "$lock" || cleanup_failure lock-rmdir "$?"
+    if [ "${game_status:-0}" -gt 128 ]; then
+        exit_signal=$((game_status - 128))
+        exit_cause=crash
+        if [ "$exit_signal" -eq 9 ] && [ -n "$game_pid" ] &&
+            dmesg | grep -Ei "kill(ed)? process $game_pid([[:space:]]|$)" >&2; then
+            exit_cause=oom
+        fi
+    elif [ "${game_status:-0}" -ne 0 ]; then
+        exit_cause=game-error
+    fi
+    if [ "$watch_rc" -ne 0 ]; then
+        exit_cause=clock-watch-abort
+        if [ "$temperature" != unknown ] && [ "$temperature" -ge 74 ]; then exit_cause=thermal-cutoff; fi
+    elif [ "$qos_rc" -ne 0 ] || [ "$launcher_status" -eq 68 ]; then
+        exit_cause=guardian-abort
+    elif [ "$result" -eq 67 ]; then
+        exit_cause=cleanup-failure
+    fi
+    if [ -e "$st/overlay-power" ]; then exit_cause=power-switch; fi
+    line="$overlay_name exit rc=$result signal=$exit_signal cause=$exit_cause temperature_c=$temperature game_rc=${game_status:-unknown} watch_rc=$watch_rc mbus_rc=$qos_rc"
+    printf '%s\n' "$line" >&2
+    printf '%s\n' "$line" >"$st/overlay-exit" || :
     exit "$result"
 }
 trap cleanup EXIT
@@ -105,6 +142,7 @@ done
 
 (
     while [ ! -e "$job/go" ]; do "$bb" sleep 0.1; done
+    export ACM_EXIT_RECEIPT="$job/exit"
     export ACM_STICK_CONTROLS=1 ALSA_CONFIG_PATH="$base/asound.conf" HOME=/tmp
     if [ "$overlay_name" = DAYTONA ]; then
         . "$base/daytona.env"
@@ -128,6 +166,7 @@ done
         "$base/vf2-acm" "$roms/$overlay_rom" --rotate 270 --no-sound-board --detached-audio speaker "$@"
 ) &
 game=$!
+game_pid=$game
 printf '%s\n' "$game" > "$job/pid"
 if [ "$overlay_name" = VF2 ]; then
     "$base/mbus-guardian" on-session "$game" "$job/lease" "$job/mbus.log" &
@@ -148,5 +187,6 @@ done
 if kill -0 "$game" 2>/dev/null; then exit 68; fi
 status=0
 wait "$game" || status=$?
+game_status=$status
 game=
 exit "$status"

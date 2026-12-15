@@ -9,7 +9,7 @@ overlay_game() {
 
 # Read and restore the live stock mixer. The menu owns its saved settings.
 overlay_gain() {
-    value=$(amixer -c 1 cget "name=Lineout volume control" 2>/dev/null |
+    value=$(/usr/bin/amixer -D hw:1 cget "name=Lineout volume control" 2>/dev/null |
         sed -n 's/^[[:space:]]*:[[:space:]]*values=//p')
     case "$value" in
         ""|*[!0-9,]*) return 1 ;;
@@ -21,6 +21,6 @@ overlay_set_gain() {
     case "$1" in
         ""|*[!0-9,]*) return 1 ;;
     esac
-    amixer -q -c 1 cset "name=Lineout volume control" "$1" &&
+    /usr/bin/amixer -q -D hw:1 cset "name=Lineout volume control" "$1" &&
         [ "$(overlay_gain)" = "$1" ]
 }

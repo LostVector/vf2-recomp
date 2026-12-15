@@ -905,8 +905,10 @@ problem; the console marker line gives the `rc` values.
 
 - VF2 uses Guard, Punch, Kick across both physical button rows.
 - Daytona uses A/X for accelerator, B/Y for brake and C/Z to cycle through
-  the four views. Hold the desired steering direction while pressing the
-  accelerator to confirm a course. Daytona NVRAM starts empty in RAM.
+  the four views. During circuit selection tap left or right to move a
+  choice, or hold to repeat. The choice stays selected when you release the
+  stick and press the accelerator to confirm. Daytona NVRAM starts empty in
+  RAM.
 - In both games, hold Coin and press Z to raise the speaker volume or C to
   lower it. Release Coin on its own to add a credit. Hold Start and Coin for
   two seconds to return to the menu.
@@ -914,3 +916,17 @@ problem; the console marker line gives the `rc` values.
   the menu. The game starts at that gain and changes hardware gain for the
   current session. The supervisor restores the captured value on return,
   including after the stock menu reapplies its saved settings at startup.
+
+Daytona ramps steering 8 ADC units per tick when held, returns toward centre
+at 24 units per tick on release, and crosses toward centre at 32 units per
+tick during reversal. Circuit selection repeats after 24 ticks and then
+every 12 ticks. The virtual wheel holds 128, 160, or 224 while the physical
+stick is released, depending on the selected course. Set
+`DAYTONA_PANEL_STEER=0` in the runtime environment to use the old mapping, or
+set it to 1 through 24 to change the held steering ramp. Scripted replays use
+the original mapping.
+
+The launcher records exit status, signal, cause, and temperature, when
+available. The game reports clean exits and requested signals. The launcher
+checks watcher statuses and the kernel log for evidence of failures, and the
+supervisor records when the restarted menu exits during startup.

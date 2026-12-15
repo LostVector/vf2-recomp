@@ -109,6 +109,7 @@ public:
 #endif
         if(e>=0)e=snd_pcm_set_params(pcm,SND_PCM_FORMAT_S16_LE,SND_PCM_ACCESS_RW_INTERLEAVED,2,44100,1,buffer_us);
         if(e<0){std::fprintf(stderr,"ALSA: %s\n",snd_strerror(e));if(pcm)snd_pcm_close(pcm);pcm=nullptr;return false;}
+        restore_stock_pcm_gain();
         snd_pcm_hw_params_t *hp=nullptr;snd_pcm_hw_params_malloc(&hp);
         if(hp&&snd_pcm_hw_params_current(pcm,hp)>=0){
             unsigned rate=0,periods=0;

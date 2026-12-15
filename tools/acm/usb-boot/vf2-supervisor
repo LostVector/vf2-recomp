@@ -325,7 +325,8 @@ start_power() {
 }
 
 start_overlay() {
-    "$rt/run-overlay-game" "$overlay_name" >>/tmp/.game.log 2>&1 &
+    rm -f "$st/overlay-exit" "$st/overlay-power"
+    ACM_STOCK_GAIN="$menu_gain" "$rt/run-overlay-game" "$overlay_name" >>/tmp/.game.log 2>&1 &
     vf2_pid=$!
     state=GAME
     say "state GAME name=$overlay_name pid=$vf2_pid"
@@ -367,11 +368,23 @@ wait_restore() {
     say "restore verified for $overlay_name volume=$(overlay_gain || echo unavailable)"
 }
 
+log_overlay_exit() {
+    if [ -s "$st/overlay-exit" ]; then
+        say "$(cat "$st/overlay-exit")"
+    else
+        signal=0
+        [ "$1" -le 128 ] || signal=$(("$1" - 128))
+        say "$overlay_name exit rc=$1 signal=$signal cause=launcher-failure"
+    fi
+}
+
 # Let the game launcher finish its guarded restore before stock shutdown.
 stop_overlay() {
     if alive "$vf2_pid"; then
+        : >"$st/overlay-power"
         kill -TERM "$vf2_pid" 2>/dev/null
         wait "$vf2_pid" 2>/dev/null
+        log_overlay_exit "$?"
     fi
     wait_restore
 }
@@ -454,6 +467,11 @@ while :; do
             wait "$menu_pid" 2>/dev/null
             rc=$?
             menu_pid=
+            if [ -n "$snap_t0" ]; then
+                signal=0
+                [ "$rc" -le 128 ] || signal=$((rc - 128))
+                say "$overlay_name exit rc=$rc signal=$signal cause=menu-restart-failure"
+            fi
             say "menu exited rc=$rc"
             stop_watchers
             if [ "$rc" -ne 0 ]; then
@@ -474,7 +492,7 @@ while :; do
             wait "$vf2_pid" 2>/dev/null
             rc=$?
             vf2_pid=
-            say "$overlay_name exited rc=$rc"
+            log_overlay_exit "$rc"
             if flush_to_stick "[$(stamp)] supervisor $overlay_name exit rc=$rc"; then
                 say "vf2 exit flushed to stick"
             else

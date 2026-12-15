@@ -1143,3 +1143,18 @@ has not been installed.
 | `install_nandc_uRamdisk` | `332bdc08db27004be5350edccbd4e2f07f8359119c1015defa197e8c11fd7e0e` |
 | `nandc.img` | `7a28cd440d1da381762ebc0470508733481fa7981fffa6b0d1f979600adc0a96` |
 | `bootstatus` | `7ca75069c09d3d47084080f3b685cc4e878be1d7a0ad8ff6f846b61ad6dd1752` |
+
+### Windows nandc installer
+
+Use the flash script for every nandc install. Run it from a visible Windows
+terminal and connect the cabinet after it reports that it is listening.
+
+```powershell
+python tools/acm/flash-nandc.py PATH_TO_INSTALL_NANDC_URAMDISK EXPECTED_SHA256
+```
+
+The script uses the ACM installer package and LCD U-Boot under
+`~/Downloads/astro-city-mini-tools`. It verifies the installer before listening
+and immediately before transfer, owns the handshake, and runs the six commands
+above in sequence. It records the helper output, transfer commands, and exit
+codes in a timestamped log beside the installer.

@@ -1793,3 +1793,64 @@ u8 scsp_device::transmit_register_get_data_bit()
 
 	return bit;
 }
+
+
+// The DSP and slots retain references to the fresh machine's RAM and tables.
+#include "state_io.h"
+template<class IO> void scsp_device::checkpoint_state(IO &io)
+{
+	io.pod(m_udata.data); io.pod(m_RINGBUF); io.pod(m_madrs_hi); io.pod(m_BUFPTR);
+	io.pod(m_IrqTimA); io.pod(m_IrqTimBC); io.pod(m_IrqMidi); io.pod(m_IrqCPU); io.pod(m_IrqDMA);
+	io.pod(m_latched_MSLC); io.pod(m_latched_MSLC_data); io.pod(m_MidiOutStack); io.pod(m_MidiOutW); io.pod(m_MidiOutR);
+	io.pod(m_MidiStack); io.pod(m_MidiW); io.pod(m_MidiR); io.pod(m_TimPris); io.pod(m_TimCnt);
+	io.pod(m_dma.dmea); io.pod(m_dma.drga); io.pod(m_dma.dtlg); io.pod(m_dma.dgate); io.pod(m_dma.ddir); io.pod(m_mcieb); io.pod(m_mcipd);
+	io.pod(m_written); io.pod(m_rand_seed); io.pod(m_group_gains); io.pod(m_slot_group); io.pod(m_next_group);
+	io.pod(m_rcv_register_data); io.pod(m_rcv_flags); io.pod(m_rcv_bit_count_received); io.pod(m_rcv_bit_count);
+	io.pod(m_rcv_byte_received); io.pod(m_rcv_framing_error); io.pod(m_tra_register_data); io.pod(m_tra_flags);
+	io.pod(m_tra_bit_count_transmitted); io.pod(m_tra_bit_count); io.pod(m_rcv_line); io.pod(m_tra_clock_state); io.pod(m_rcv_clock_state);
+	io.bytes(m_group_gain, sizeof m_group_gain);
+	io.bytes(&m_gain, sizeof m_gain);
+	io.bytes(&m_fx_env, sizeof m_fx_env);
+	io.bytes(&m_fx_level, sizeof m_fx_level);
+#if SCSP_FM_DELAY
+	io.pod(m_DELAYBUF); io.pod(m_DELAYPTR);
+#endif
+	io.pod(m_DSP.RBP); io.pod(m_DSP.RBL); io.pod(m_DSP.COEF); io.pod(m_DSP.MADRS); io.pod(m_DSP.MPRO); io.pod(m_DSP.TEMP); io.pod(m_DSP.MEMS);
+	io.pod(m_DSP.DEC); io.pod(m_DSP.MIXS); io.pod(m_DSP.EXTS); io.pod(m_DSP.EFREG); io.pod(m_DSP.Stopped); io.pod(m_DSP.LastStep);
+	for (auto &slot : m_Slots) {
+		io.pod(slot.udata.data); io.pod(slot.Backwards); io.pod(slot.active); io.pod(slot.cur_addr); io.pod(slot.nxt_addr); io.pod(slot.step); io.pod(slot.Prev);
+		io.pod(slot.EG.volume); io.pod(slot.EG.step); io.pod(slot.EG.AR); io.pod(slot.EG.D1R); io.pod(slot.EG.D2R); io.pod(slot.EG.RR); io.pod(slot.EG.DL); io.pod(slot.EG.EGHOLD); io.pod(slot.EG.LPLINK);
+		io.pod(slot.PLFO.phase); io.pod(slot.ALFO.phase);
+		uint32_t pitch_step = slot.PLFO.phase_step, amp_step = slot.ALFO.phase_step;
+		io.pod(pitch_step); io.pod(amp_step);
+		uint32_t stage = slot.EG.state;
+		io.pod(stage);
+		if constexpr (IO::loading) {
+			if (io.check(stage <= SCSP_RELEASE)) slot.EG.state = SCSP_STATE(stage);
+			// Waveform and scale pointers are derived from the saved registers.
+			auto *voice = &slot;
+			LFO_ComputeStep(&slot.PLFO, LFOF(voice), PLFOWS(voice), PLFOS(voice), 0);
+			LFO_ComputeStep(&slot.ALFO, LFOF(voice), ALFOWS(voice), ALFOS(voice), 1);
+			slot.PLFO.phase_step = pitch_step;
+			slot.ALFO.phase_step = amp_step;
+		}
+	}
+	if constexpr (IO::loading) {
+		io.check(m_BUFPTR < 64 && m_DSP.LastStep >= 0 && m_DSP.LastStep <= 128);
+		for (const auto group : m_slot_group) io.check(group < GROUPS);
+		for (const auto group : m_next_group) io.check(group < GROUPS);
+	}
+}
+
+void scsp_device::save_checkpoint(std::vector<uint8_t> &out)
+{
+	m2::StateWriter writer(out);
+	checkpoint_state(writer);
+}
+
+bool scsp_device::load_checkpoint(const uint8_t *data, size_t size)
+{
+	m2::StateReader reader(data, size);
+	checkpoint_state(reader);
+	return reader.done();
+}

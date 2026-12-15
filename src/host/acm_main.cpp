@@ -11,7 +11,7 @@
 #include "vf2_netplay.h"
 #include "arm_cpu_samples.h"
 #include "guest_pc_profile.h"
-#include "acm_audio_journal.h"
+#include "acm_slot_checkpoint.h"
 #include "acm_audio_telemetry.h"
 #include "gpu3d_snapshot.h"
 #include "../gpu/geometry_frame.h"
@@ -602,12 +602,7 @@ public:
 
     ~detached_sound() { finish(false); }
 
-    void record_journal() { journal_recording = true; }
-    bool save_journal(const std::string &path) { return journal.write(path); }
-    bool resume_journal(const std::string &path, const acm_checkpoint::header &core)
-    {
-        return journal.replay(path, core, machine);
-    }
+    model2a &sound_board() { return machine; }
 
     bool start()
     {
@@ -978,7 +973,6 @@ private:
                 std::fprintf(stderr, "Detached sound rejected MIDI at tick %llu\n", (unsigned long long)processed+1);
                 return;
             }
-            if (journal_recording && !throttle_mod) journal.record(next.events);
             const auto synthesized = clock::now();
             if(clip_only&&gate_stats)
                 clip_sound.push_back({r106_clip::ns(begin),r106_clip::ns(synthesized),sound_cpu()-cpu_start});
@@ -1014,8 +1008,6 @@ private:
     std::deque<task> queue;
     bool failed = false, closing = false;
     uint64_t processed = 0, midi_bytes = 0, generated = 0, cycles_at_start = 0, pc_total = 0, rejected = 0, starved = 0;
-    acm_audio_journal::journal journal;
-    bool journal_recording = false;
     size_t throttle_skip = 0, throttle_mod = 0;
     std::vector<uint64_t> pc_hits;
     std::thread worker;
@@ -1159,7 +1151,7 @@ int main(int argc,char **argv){
     if((slot_resume||slot_record)&&(detached_audio.empty()||!no_sound_board||release_state||std::getenv("VF2_SOUND_THROTTLE")||
             (slot_resume&&load_state_path.empty())||(slot_record&&save_state_path.empty()))){
         std::fprintf(stderr,"Slots require detached audio and a persistent checkpoint path\n");
-        return slot_resume?acm_audio_journal::rejected_slot:2;
+        return slot_resume?acm_checkpoint::rejected_slot:2;
     }
     if(!load_state_path.empty()&&!save_state_path.empty()){
         std::fprintf(stderr,"Choose one checkpoint direction\n");return 2;
@@ -1346,7 +1338,6 @@ int main(int argc,char **argv){
         // running and the OOM killer.
         romset::result sound_roms=machine.take_sound_regions();
         detached=std::make_unique<detached_sound>(std::move(sound_roms),detached_audio=="speaker",frame_trace_path,frames);
-        if(slot_record)detached->record_journal();
         if(!slot_resume&&!detached->start())return 1;
     }
     machine.release_unused_roms();machine.set_sound(!no_sound_board);
@@ -1376,19 +1367,15 @@ int main(int argc,char **argv){
     }
     if((!load_state_path.empty()||!save_state_path.empty())&&!no_sound_board&&!audio_experiment){std::fprintf(stderr,"Checkpoint tests require --no-sound-board\n");return 2;}
     if(!load_state_path.empty()){
-        acm_checkpoint::header checkpoint;
         std::string error;
-        if(!acm_checkpoint::load(machine,load_state_path,error,&checkpoint)){
+        const bool loaded=slot_resume?
+            acm_slot_checkpoint::load(machine,detached->sound_board(),load_state_path,error):
+            acm_checkpoint::load(machine,load_state_path,error);
+        if(!loaded){
             std::fprintf(stderr,"%s\n",error.c_str());
-            return slot_resume?acm_audio_journal::rejected_slot:1;
+            return slot_resume?acm_checkpoint::rejected_slot:1;
         }
-        if(slot_resume){
-            if(!detached->resume_journal(load_state_path,checkpoint)){
-                std::fprintf(stderr,"Slot audio journal is missing, incompatible, corrupt or over budget\n");
-                return acm_audio_journal::rejected_slot;
-            }
-            if(!detached->start())return 1;
-        }
+        if(slot_resume&&!detached->start())return 1;
         std::fprintf(stderr,"Sound board at load: 68000 %llu cycles\n",(unsigned long long)machine.sound_68k_cycles());
         if(std::getenv("VF2_CHECK_LOADHASH")){
             // Re-serialize the in-memory state: if this equals the checkpoint's
@@ -1407,8 +1394,11 @@ int main(int argc,char **argv){
         // not drawn, which lets deferred pictures and RAM-change handling differ
         // from a continuous run. Zero warm-up starts the loop on the frame after
         // the save so every frame goes through the normal drawn path.
-        int warm_up=3;
-        if(const char *v=std::getenv("VF2_CHECK_WARMUP"))warm_up=std::atoi(v);
+        int warm_up=0;
+        if(!slot_resume){
+            const char *value=std::getenv("VF2_CHECK_WARMUP");
+            warm_up=value?std::atoi(value):3;
+        }
         for(int i=0;i<warm_up;i++)machine.run_frame();
         std::fprintf(stderr,"Resumed checkpoint at game frame %llu (warm-up %d)\n",(unsigned long long)machine.frame_number(),warm_up);
     }
@@ -2438,9 +2428,15 @@ if(frames&&machine.sound_scsp_updates())std::fprintf(stderr,"Sound board: 68000 
             if(!captured)std::fprintf(stderr,"Capture failed: %s\n",capture.c_str());
             std::vector<uint32_t>().swap(capture_pixels);
         }
-        std::string error;if(!acm_checkpoint::save(machine,save_state_path,error)){std::fprintf(stderr,"%s\n",error.c_str());return 1;}
-        if(slot_record&&!detached->save_journal(save_state_path)){
-            std::fprintf(stderr,"Slot audio journal rejected or could not be written\n");
+        std::string error;
+        const auto output=slot_record?save_state_path+".tmp":save_state_path;
+        const bool saved=slot_record?
+            acm_slot_checkpoint::save(machine,detached->sound_board(),output,error):
+            acm_checkpoint::save(machine,output,error);
+        if(!saved||
+                (slot_record&&std::rename(output.c_str(),save_state_path.c_str())!=0)){
+            if(slot_record)std::remove(output.c_str());
+            std::fprintf(stderr,"%s\n",error.empty()?"Checkpoint publish failed":error.c_str());
             return 1;
         }
         std::fprintf(stderr,"Checkpoint saved: %s (game frame %llu)\n",save_state_path.c_str(),(unsigned long long)machine.frame_number());

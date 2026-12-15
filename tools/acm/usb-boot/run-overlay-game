@@ -21,10 +21,10 @@ case "${ACM_RESUME_SLOT:-}" in
         savedir="/mnt/vf2/vf2/savedata/$overlay_name"
         checkpoint="$savedir/000${ACM_RESUME_SLOT}.bin"
         if [ "$(readlink "/usr/astro/savedata/$overlay_name")" = "$savedir" ] &&
-                [ -s "$checkpoint" ] && [ -s "$checkpoint.audio" ]; then
+                [ -s "$checkpoint" ]; then
             set -- --resume-slot "$checkpoint" "$@"
         else
-            echo "$overlay_name slot $ACM_RESUME_SLOT has no visible USB checkpoint and journal, starting New Game" >&2
+            echo "$overlay_name slot $ACM_RESUME_SLOT has no visible USB checkpoint, starting New Game" >&2
         fi
         ;;
 esac

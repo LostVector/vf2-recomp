@@ -52,6 +52,24 @@ public:
 
 	// the core's own state, for traces and checks
 	u32 pc() const { return m_ipc; }
+	template<class IO> void checkpoint_state(IO &io)
+	{
+#ifdef MODEL2_ORIGINAL
+		execution_state(io, nullptr);
+#else
+		execution_state(io, m_program.sound_ram_tag);
+#endif
+		io.pod(m_da); io.pod(m_ipc); io.pod(m_pc); io.pod(m_au); io.pod(m_at); io.pod(m_aob); io.pod(m_dt); io.pod(m_int_vector);
+		io.pod(m_sp); io.pod(m_icount); io.pod(m_bcount); io.pod(m_count_before_instruction_step); io.pod(m_t); io.pod(m_movems);
+		io.pod(m_isr); io.pod(m_sr); io.pod(m_new_sr); io.pod(m_dbin); io.pod(m_dbout); io.pod(m_edb);
+		io.pod(m_irc); io.pod(m_ir); io.pod(m_ird); io.pod(m_ftu); io.pod(m_aluo); io.pod(m_alue); io.pod(m_alub); io.pod(m_movemr); io.pod(m_irdi);
+		io.pod(m_base_ssw); io.pod(m_ssw); io.pod(m_dcr); io.pod(m_virq_state); io.pod(m_nmi_pending); io.pod(m_int_level); io.pod(m_int_next_state);
+		io.pod(m_nmi_uses_generic); io.pod(m_disable_interrupt_callback); io.pod(m_last_vpa_time);
+		io.pod(m_inst_state); io.pod(m_inst_substate); io.pod(m_next_state); io.pod(m_post_run); io.pod(m_post_run_cycles);
+		if constexpr (IO::loading)
+			io.check((m_sp == 15 || m_sp == 16) && m_int_level <= 7);
+	}
+
 	u16 sr() const { return m_sr; }
 	u32 reg(int n) const { return m_da[n]; }   // D0-D7, A0-A6, USP, SSP
 

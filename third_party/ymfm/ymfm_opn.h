@@ -186,6 +186,7 @@ public:
 
 	// caching helpers
 	void cache_operator_data(uint32_t choffs, uint32_t opoffs, opdata_cache &cache);
+	const uint16_t *checkpoint_waveform() const { return m_waveform[0]; }
 
 	// compute the phase step, given a PM value
 	uint32_t compute_phase_step(uint32_t choffs, uint32_t opoffs, opdata_cache const &cache, int32_t lfo_raw_pm);
@@ -791,14 +792,12 @@ public:
 	};
 	void set_timer_sample_count(uint64_t samples) { m_fm.set_timer_sample_count(samples); }
 
-#ifdef DAYTONA_R131_AUDIT
     void r131_snapshot(ymfm_saved_state &state,bool include_cache) {
         state.save_restore(m_address);
         state.save_restore(m_dac_data);
         state.save_restore(m_dac_enable);
         m_fm.r131_snapshot(state,include_cache);
     }
-#endif
 	void generate_timed(output_data *output, uint32_t count, uint64_t first,
 		std::span<const timed_event> events);
 

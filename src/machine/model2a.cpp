@@ -1372,6 +1372,7 @@ bool model2a::state_sane() const
 		const cpu_sched &c = m_sched[i];
 		// Cooperative TGP service advances its clock to FIFO arrival or
 		// service time. The instruction count excludes that idle time.
+		if (m_sound_only && i != CPU_68K) continue;
 		const bool scheduled = i != CPU_TGP || !g_cooperative_fifo;
 		if (c.local > m_base + most || c.local + most < m_base ||
 		    (scheduled && c.local != atime(c.cycles) * c.period))
@@ -5037,6 +5038,63 @@ struct model2a::snd_bus : m68000_bus
 		// 0x400000: model2snd_ctrl, sample banking only with more than 8 MB of samples (not VF2's)
 	}
 };
+
+// Only called between detached worker tasks, with output already consumed.
+template<class IO> void model2a::sound_checkpoint_state(IO &io)
+{
+	for (timer &t : m_timer) {
+		attos(io, t.expire); attos(io, t.start); attos(io, t.period);
+		io.pod(t.seq); io.pod(t.enabled); io.pod(t.param);
+	}
+	io.pod(m_timer_seq);
+	for (cpu_sched &c : m_sched) {
+		attos(io, c.local); io.pod(c.cycles);
+		io.pod(c.suspend); io.pod(c.nextsuspend); io.pod(c.eat); io.pod(c.nexteat);
+	}
+	io.pod(m_order); io.pod(m_suspend_changes);
+	attos(io, m_base); attos(io, m_snd_next);
+	io.pod(m_frame_number);
+	for (auto &line : m_line_queue) io.vec(line);
+	io.bytes(&m_level, sizeof m_level);
+	io.bytes(&m_limit, sizeof m_limit);
+	m_68k->checkpoint_state(io);
+#ifdef MODEL2_ORIGINAL
+	m_original_sound->checkpoint_state(io);
+#else
+	io.bytes(m_soundram.data(), m_soundram.size() * sizeof(u16));
+	std::vector<uint8_t> chip;
+	if constexpr (!IO::loading) m_scsp->save_checkpoint(chip);
+	io.vec(chip);
+	if constexpr (IO::loading)
+		io.check(!chip.empty() && m_scsp->load_checkpoint(chip.data(), chip.size()));
+#endif
+	if constexpr (IO::loading) io.check(state_sane());
+}
+
+bool model2a::save_sound_checkpoint(std::vector<uint8_t> &out)
+{
+	if (!m_sound_only || !m_sound_on || !m_audio_out.empty() ||
+	    m_timer[T_UART].enabled || !m_snd_queue.empty()) return false;
+#ifdef MODEL2_ORIGINAL
+	if (!m_original_sound->at_frame_boundary()) return false;
+#else
+	if (!m_scsp->m_out.empty()) return false;
+#endif
+	m2::StateWriter writer(out);
+	sound_checkpoint_state(writer);
+	return true;
+}
+
+bool model2a::load_sound_checkpoint(const uint8_t *data, size_t size)
+{
+	if (!m_sound_only || !m_sound_on) return false;
+	m2::StateReader reader(data, size);
+	sound_checkpoint_state(reader);
+	if (!reader.done() || m_timer[T_UART].enabled) return false;
+	m_head = -1;
+	rebuild_timer_queue();
+	return true;
+}
 
 void model2a::sound_reset()
 {

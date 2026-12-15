@@ -932,3 +932,34 @@ The launcher records exit status, signal, cause, and temperature, when
 available. The game reports clean exits and requested signals. The launcher
 checks watcher statuses and the kernel log for evidence of failures, and the
 supervisor records when the restarted menu exits during startup.
+
+### Generate carousel images from local ROMs
+
+The stock carousel loads three shared RGBA PNGs at 414 × 306 in
+`vf2/stock/images/game_details_hi_NNN_1.png` through `_3.png`. The shared
+file names have no language suffix. The artwork rectangle occupies x=29–384,
+y=17–282. Slot 1 centers the logo over a darkened game scene and the thin cyan
+frame fades out to transparent blue. Slots 2 and 3 show gameplay at normal
+brightness. The stock Virtua Fighter and Rad Mobile samples use different
+backdrop brightness. The local composition uses 24% without adding blur.
+
+`stock/make-carousel.py` renders user-supplied ROMs through existing local
+native frontends and can also compose already captured frames. It produces
+the upright game viewport at 496 × 384 before fitting it to the stock card.
+Use an offline Mesa configuration such as `EGL_PLATFORM=surfaceless` and
+`LIBGL_ALWAYS_SOFTWARE=1`. Pass the VF2 and Daytona frontends and ROMs with
+`--vf2-bin`, `--vf2-rom`, `--daytona-bin`, and `--daytona-rom`, plus
+`--beginner-script` and `--expert-script` from the Daytona source tree.
+The two positional paths are the local capture directory and the output
+directory. `--compose-only` reuses the numbered frames listed in the
+script. Keep the ROMs, captured frames, and generated images out of version
+control. Copy the resulting six PNGs into the stick tree under
+`vf2/stock/images`.
+
+The VF2 logo is the frame-4100 title capture, with a gray-background matte.
+The logo card uses Shun and Lion at 4450. Gameplay cards use frames 5400 and
+4780. Daytona's logo is the 3200 title frame with a white-background matte.
+The backdrop is attract-mode traffic at 1700. The gameplay images are the
+Expert replay at 2150 and the Beginner bonnet view at 3770. Capture ticks
+assume the existing default cabinet boot settings and the corresponding
+release replays.

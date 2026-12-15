@@ -71,18 +71,29 @@ to draw every frame, or pass `--draw-cadence 1/2` for fixed half-rate drawing.
 On a RAM-only setup, `--release-rom` frees the uploaded ZIP after loading.
 Use that option with a disposable copy and upload it again before the next launch.
 
-| Control | Mini / keyboard |
-| --- | --- |
-| Coin, Start | F2 or 5, F1 or Enter |
-| Steering | Left / Right |
-| Accelerate, Brake | A or Up, B or Down |
-| Camera views | C, D, E, F |
-| Service menu, service credit | F3, F4 |
-| Manual gearbox | Keyboard 0 for neutral, 1–4 for gears |
-| Exit | Escape or Power |
+| Control | Built-in Mini panel | Standalone keyboard |
+| --- | --- | --- |
+| Coin | Coin | F2 or 5 |
+| Start | Start | F1 or Enter |
+| Steering | Stick left / right | Left / Right |
+| Accelerate | Either left button (A/X) or stick up | A, X or Up |
+| Brake | Either middle button (B/Y) or stick down | B, Y or Down |
+| Camera views | Tap Start during a race | C, D, E, F |
+| Shift up / down | Right column top (C, evdev 46) / bottom (Z, evdev 44) in Manual | 0 for neutral, 1?4 for gears |
+| Volume up / down | Coin + Z / C | |
+| Exit | Hold Start + Coin for 2 seconds | Escape or Power |
+| Service menu / credit | | F3 / F4 |
 
-Automatic transmission is available using the built-in controls. Arcade link
-play, force feedback and emulation checkpoints are outside the current target.
+The Mini starts a Manual race in first gear and changes one gear per press.
+Start retains the arcade Start input on every screen. The view changes when
+Start is released during a race, provided Coin was never held with it.
+Accelerate confirms the course and transmission screens.
+The built-in evdev codes are recorded in [Launcher Integration](LAUNCHER-INTEGRATION.md).
+The [Astro City Mini panel layout](https://docs.joypad.ai/core/buttons/#controller-layout-classification)
+places C at top right. The other right-column control reports Z in the built-in evdev map.
+
+Arcade link play, force feedback and emulation checkpoints are outside the
+current target.
 `--audio-capture FILE` writes interleaved 44.1 kHz signed 16-bit PCM for a
 headless run with inline sound.
 

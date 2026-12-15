@@ -248,6 +248,10 @@ class controls {
     unsigned camera=0;
     int pending_camera=-1;
     bool camera_pulse=false;
+#ifdef MODEL2_ORIGINAL
+    unsigned gear=1;
+    bool race_start_pending=false;
+#endif
     const bool stick=std::getenv("ACM_STICK_CONTROLS")!=nullptr;
 public:
     controls(){for(int n=0;n<32;n++){char p[64];std::snprintf(p,sizeof(p),"/dev/input/event%d",n);int fd=open(p,O_RDONLY|O_NONBLOCK);if(fd>=0){char name[128]={};ioctl(fd,EVIOCGNAME(sizeof(name)),name);std::fprintf(stderr,"Input %s: %s\n",p,name);
@@ -270,7 +274,11 @@ public:
         }
         fds.push_back({fd});}}}
     ~controls(){for(const auto &device:fds)if(device.fd>=0)close(device.fd);}
-    void poll(uint8_t ports[4]){
+    void poll(uint8_t ports[4]
+#ifdef MODEL2_ORIGINAL
+              , bool racing=false, bool manual=false
+#endif
+    ){
         bool pressed[KEY_MAX+1]={};
         volume.begin_poll();
         if(stick)std::fill(std::begin(keys),std::end(keys),false);
@@ -316,9 +324,30 @@ public:
         auto set=[&](int port,uint8_t bit,bool held){if(held)ports[port]&=~bit;};
         set(0,1,(stick?volume.credit:active(KEY_F2))||active(KEY_5));set(0,0x10,active(KEY_F1)||active(KEY_ENTER));
 #ifdef MODEL2_ORIGINAL
+        static const bool stock_overlay=std::getenv("DAYTONA_STOCK_OVERLAY")!=nullptr;
         set(0,0x04,active(KEY_F3));set(0,0x08,active(KEY_F4));
         if(stick){
-            if((pressed[KEY_C]&&!volume.suppress(true))||(pressed[KEY_Z]&&!volume.suppress(false))){
+            const bool coin=active(KEY_F2)||active(KEY_5);
+            const bool shift_up=pressed[KEY_C]&&!volume.suppress(true);
+            const bool shift_down=pressed[KEY_Z]&&!volume.suppress(false);
+            bool change_view=shift_up||shift_down;
+            if(stock_overlay){
+                // Commit on release so Coin can join a Start-first quit chord.
+                change_view=racing&&!coin&&race_start_pending&&!keys[KEY_F1];
+                if(!racing||coin||!keys[KEY_F1])race_start_pending=false;
+                if(racing&&!coin&&pressed[KEY_F1]){
+                    race_start_pending=keys[KEY_F1];
+                    change_view|=!keys[KEY_F1];
+                }
+                if(!racing||!manual)gear=1;
+                if(racing&&manual){
+                    if(!coin)
+                        gear=std::clamp(int(gear)+int(shift_up)-int(shift_down),1,4);
+                    set(3,1<<gear,true);
+                }
+                if(!racing||coin)pending_camera=-1;
+            }
+            if(change_view){
                 camera=(camera+1)%4;
                 pending_camera=int(camera);
             }
@@ -336,7 +365,9 @@ public:
         set(2,1,active(KEY_LEFT));set(2,2,active(KEY_RIGHT));
         set(2,4,active(KEY_A)||active(KEY_X)||active(KEY_UP));
         set(2,8,active(KEY_B)||active(KEY_Y)||active(KEY_DOWN));
-        for(int gear=0;gear<=4;++gear)set(3,1<<gear,active(gear?KEY_1+gear-1:KEY_0));
+        if(!stick||!stock_overlay)
+            for(int gear_key=0;gear_key<=4;++gear_key)
+                set(3,1<<gear_key,active(gear_key?KEY_1+gear_key-1:KEY_0));
 #else
         set(1,4,active(KEY_A)||active(KEY_X)); // Guard
         set(1,1,active(KEY_B)||active(KEY_Y)); // Punch
@@ -345,7 +376,6 @@ public:
         set(1,0x10,active(KEY_DOWN));set(1,0x20,active(KEY_UP));set(1,0x40,active(KEY_RIGHT));set(1,0x80,active(KEY_LEFT));
 #endif
 #ifdef MODEL2_ORIGINAL
-        static const bool stock_overlay=std::getenv("DAYTONA_STOCK_OVERLAY")!=nullptr;
         if(!stock_overlay){
             if(active(KEY_ESC)||active(KEY_POWER)){stop_cause=active(KEY_POWER)?game_stop::power:game_stop::escape;stopping=1;}
             return;
@@ -1541,6 +1571,7 @@ int main(int argc,char **argv){
     std::unique_ptr<FILE,decltype(&std::fclose)> steering_log(
         cabinet_steering&&steering_receipt?std::fopen(steering_receipt,"w"):nullptr,&std::fclose);
     int last_logged_selection_mode=0;
+    unsigned last_logged_gear=0;
     if(steering_log)std::setvbuf(steering_log.get(),nullptr,_IOLBF,0);
     if(!load_state_path.empty()){
         // The host filters the analog pedals and steering itself; the machine
@@ -1604,7 +1635,17 @@ int main(int argc,char **argv){
             audio_capture_ok=false;
 #endif
         if(!mute&&!headless&&!detached)sound.write(machine.m_audio_out);machine.m_audio_out.clear();
-        uint8_t held[4],scripted[4];input.poll(held);script.apply(frame,scripted);
+        uint8_t held[4],scripted[4];
+#ifdef MODEL2_ORIGINAL
+        const auto &ram=machine.workram();
+        // Mode 22 is the player race after the load and countdown states.
+        const bool racing=ram[0x10a0]==22;
+        const bool manual=ram[0x1464]==1;
+        input.poll(held,racing,manual);
+#else
+        input.poll(held);
+#endif
+        script.apply(frame,scripted);
         machine.m_in0=held[0]&scripted[0];machine.m_in1=held[1]&scripted[1];machine.m_in2=held[2]&scripted[2];machine.m_sw=held[3]&scripted[3];
 #ifdef MODEL2_ORIGINAL
         const auto pedal=[&](int value,unsigned bit){
@@ -1612,7 +1653,6 @@ int main(int argc,char **argv){
         };
         const int direction=bool(machine.m_in2&1)-bool(machine.m_in2&2);
         if(cabinet_steering){
-            const auto &ram=machine.workram();
             const unsigned mode=ram[0x10a0], screen=ram[0x3002], cursor=ram[0x1468];
             const int steering_menu=daytona_panel_steering::selection_screen(mode,screen);
             const unsigned panel=unsigned(~machine.m_in2)&3;
@@ -1635,7 +1675,15 @@ int main(int argc,char **argv){
         accelerator=pedal(accelerator,4);
         brake=pedal(brake,8);
         machine.m_driving_analog={uint8_t(steering),uint8_t(accelerator),uint8_t(brake)};
+        if(cabinet_steering&&racing&&!manual)machine.m_driving_gear=0;
         for(unsigned gear=0;gear<=4;++gear)if(!(machine.m_sw&(1<<gear)))machine.m_driving_gear=gear;
+        if(cabinet_steering&&!racing)machine.m_driving_gear=0;
+        if(steering_log&&machine.m_driving_gear!=last_logged_gear){
+            std::fprintf(steering_log.get(),"ACM_GEAR tick=%llu mode=%u manual=%u gear=%u sw=%02x\n",
+                (unsigned long long)(frame+1),unsigned(ram[0x10a0]),unsigned(manual),
+                unsigned(machine.m_driving_gear),unsigned(machine.m_sw));
+            last_logged_gear=machine.m_driving_gear;
+        }
 #endif
         last_input_frame=frame+1;
         last_input_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now().time_since_epoch()).count();

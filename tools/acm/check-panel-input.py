@@ -17,6 +17,7 @@ PRELUDE = r'''
 #include <deque>
 #include <fcntl.h>
 #include <linux/input.h>
+#include <thread>
 #include <vector>
 static int stopping, steps;
 enum class game_stop { normal, chord, escape, power };
@@ -45,7 +46,7 @@ static void send(unsigned code,int value,unsigned type=EV_KEY){
     event.type=type;event.code=code;event.value=value;
     events.push_back(event);
 }
-static void sample(controls &pad,const char *label){
+static void sample(controls &pad,const char *label,[[maybe_unused]] bool race=false,[[maybe_unused]] bool manual=false){
     uint8_t ports[4];
     steps=0;
     POLL
@@ -71,10 +72,27 @@ int main(){
     send(KEY_C,0);send(KEY_F2,0);sample(pad,"volume-release");
 #ifdef MODEL2_ORIGINAL
     for(int n=0;n<4;++n){
-        send(KEY_C,1);sample(pad,"camera");
-        send(KEY_C,2);sample(pad,"camera-held");
-        send(KEY_C,0);sample(pad,"camera-released");
+        send(KEY_F1,1);sample(pad,"camera-held",true);
+        send(KEY_F1,2);sample(pad,"camera-held",true);
+        send(KEY_F1,0);sample(pad,"camera",true);
     }
+    sample(pad,"manual-first",true,true);
+    for(unsigned key:{KEY_C,KEY_C,KEY_C,KEY_C,KEY_Z,KEY_Z,KEY_Z,KEY_Z}){
+        send(key,1);sample(pad,"shift",true,true);
+        send(key,2);sample(pad,"shift-held",true,true);
+        send(key,0);sample(pad,"shift-release",true,true);
+    }
+    send(KEY_F2,1);send(KEY_C,1);sample(pad,"manual-volume",true,true);
+    send(KEY_C,0);send(KEY_F2,0);sample(pad,"manual-volume-release",true,true);
+    send(KEY_C,1);sample(pad,"auto-shift",true,false);
+    send(KEY_C,0);sample(pad,"auto-release",true,false);
+    send(KEY_F1,1);sample(pad,"quit-start-first",true);
+    send(KEY_F2,1);sample(pad,"quit-hold",true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2050));
+    sample(pad,"quit-fired",true);
+    if(!stopping||stop_cause!=game_stop::chord)std::abort();
+    send(KEY_F2,0);sample(pad,"quit-release-coin",true);
+    send(KEY_F1,0);sample(pad,"quit-release-start",true);
     send(KEY_LEFT,1);sample(pad,"left-held");
     send(SYN_DROPPED,0,EV_SYN);send(SYN_REPORT,0,EV_SYN);sample(pad,"resynced");
 #endif
@@ -85,6 +103,8 @@ def run(source, chord, output, label, daytona=False):
     body = re.search(r"^class controls \{.*?^\};", source.read_text(encoding="utf-8"), re.M|re.S)
     assert body, source
     poll = "steps=pad.poll(ports);" if "int poll(" in body[0] else "pad.poll(ports);"
+    if daytona and "bool racing=false" in body[0]:
+        poll = "pad.poll(ports,race,manual);"
     unit = output / f"{label}.cpp"
     unit.write_text(PRELUDE + chord.read_text(encoding="utf-8").replace("#pragma once", "") + "\n" + body[0] +
                     HARNESS.replace("POLL", poll), encoding="utf-8")
@@ -98,6 +118,7 @@ def main():
     parser.add_argument("archived_frontend",type=Path)
     parser.add_argument("archived_volume_chord",type=Path)
     parser.add_argument("current_frontend",type=Path)
+    parser.add_argument("--daytona-baseline", type=Path)
     args=parser.parse_args()
     chord=args.current_frontend.with_name("acm_volume_chord.h")
     with tempfile.TemporaryDirectory() as tmp:
@@ -107,10 +128,26 @@ def main():
         print("Archived VF2:\n"+old+"R304 VF2:\n"+new,end="")
         assert old==new,"VF2 panel ports or volume steps diverged"
         daytona=run(args.current_frontend,chord,root,"daytona-stick",True)
-        print("R304 Daytona:\n"+daytona,end="")
+        print("Daytona:\n"+daytona,end="")
+        if args.daytona_baseline:
+            baseline=run(args.daytona_baseline,chord,root,"daytona-baseline",True)
+            stable={"key-30","key-48","key-45","key-21","key-105","key-106",
+                    "key-103","key-108","key-59","key-28","key-6","coin-held",
+                    "coin-release","volume-up","volume-down","volume-release",
+                    "left-held","resynced"}
+            def inputs(trace):
+                return [line for line in trace.splitlines() if line.split()[0] in stable]
+            assert inputs(baseline)==inputs(daytona),"unchanged Daytona controls diverged"
+            print("Daytona baseline input regression passed")
         sequence=[line.split()[1:3] for line in daytona.splitlines() if line.startswith("camera ")]
         assert len({tuple(row) for row in sequence})==4,sequence
-        assert "camera-held ff ff ff ff volume=0" in daytona
+        assert "camera-held ef ff ff ff volume=0" in daytona
+        shifts=[line.split()[4] for line in daytona.splitlines() if line.startswith("shift ")]
+        assert shifts==["fb","f7","ef","ef","f7","fb","fd","fd"],shifts
+        assert "manual-first ff ff ff fd volume=0" in daytona
+        assert "manual-volume ff ff ff fd volume=-1" in daytona
+        assert "auto-shift ff ff ff ff volume=0" in daytona
+        assert "quit-release-start ff ff ff ff volume=0" in daytona
         assert "left-held ff ff fe ff volume=0" in daytona
         assert "resynced ff ff ff ff volume=0" in daytona
         assert "volume-up ff ff ff ff volume=1" in daytona

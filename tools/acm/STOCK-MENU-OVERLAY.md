@@ -1,4 +1,87 @@
-# VF2 in the stock Aster City Mini menu (stick overlay)
+# Daytona and VF2 in the stock Astro City Mini menu
+
+## R303 stick payload
+
+The overlay adds two rows after the 37 factory games. The stock title
+list and image paths are checked for collisions before adding them.
+
+```text
+38,50,VF2
+39,51,DAYTONA
+```
+
+Both rows use generated text placeholders. At boot the bridge composes
+the cabinet's existing genre badge into the writable overlay copy.
+The stick tree contains no Sega artwork, screenshots, ROMs or firmware
+images. The bridge is a repack of the verified xz squashfs for the current
+ACM-CFW boot path. It leaves the installed nandc and NAND untouched.
+
+The dispatcher hands the two allowlisted names to the resident
+supervisor. It passes every other game's original arguments through to
+`astro.real`. The supervisor stops the stock menu and its watchers before
+launch, waits for verified hardware restoration, resets the display
+daemon and its message queues, and restarts the menu. It owns the power
+switch only during the transition or game session.
+
+Both launchers use 1344 MHz at 1.46 V with a 74 C guard and restore
+1200 MHz at 1.32 V. VF2 uses the R301 soft-locked 57.52 Hz build and
+the OOM-protected LCD and MBUS guardians with simulation on CPUs 1?3.
+Daytona uses the R302 adaptive RMP build with the ordered material bank
+enabled by default. Its stick-mode host adds the same two-second
+Start+Coin hold and leaves power handling to the supervisor.
+The clock watchdog is protected from the OOM killer for both games.
+
+ROMs are read directly from the stick at `roms/vf2.zip` and
+`roms/daytona.zip`, mounted at `/mnt/vf2` in the overlay. Daytona's
+cabinet NVRAM lives at `/tmp/vf2/daytona.nv`. It survives trips back to
+the menu within a boot and resets after power-off. This follows the
+overlay's existing volatile state policy. The runtime does not write
+game data back to the stick. Existing boot diagnostics may append to
+`vf2-boot.log` when the owner boots the stick.
+
+`build-stock-menu-overlay.sh BASE_STICK USB_BOOT_SOURCE RELEASE_INPUTS OUTPUT`
+repackages a verified bridge and the release runtime into a new PC
+directory. The release inputs are the two games, glibc-compatible
+R301 guards and shims, profile and audio environment, and the local
+R302 atlas bank. Mali and ALSA come from the stock root, as in the
+existing launcher. Supply ROMs separately.
+
+### Owner boot checklist
+
+1. Copy the supplied `boot`, `vf2` and `roms` directories to the root of
+   the existing ACM-CFW stick. Supply both ZIPs under `roms`.
+2. Boot with the stick and check that entries 38 and 39 appear with readable
+   labels. Launch VF2, reach a match and check audio, orientation and buttons.
+   A short Start+Coin press should leave the game running. Hold both for two
+   seconds and verify the stock menu returns.
+3. Repeat with Daytona. Check that a race starts and that the two-second
+   hold returns to the menu without rebooting.
+4. Start a factory game and leave it with the normal stock controls.
+5. In separate sessions, use the power switch during VF2 and during Daytona.
+   Expect the stock shutdown screen and a normal power-off each time.
+6. Boot without the stick and check that only the stock entries appear.
+7. Inspect `vf2-boot.log` if an entry or return fails. Typical lines, with
+   timestamps omitted, include:
+
+```text
+generate title.dat rc=0 entries=38,50,VF2;39,51,DAYTONA
+install placeholder art rc=0 files=40
+compose title_51 lang=0 rc=0
+supervisor VF2 start
+supervisor VF2 exit rc=0
+supervisor DAYTONA start
+supervisor DAYTONA exit rc=0
+```
+
+A game exit is followed by the supervisor's display-reset steps. A
+`restore failed` line means the supervisor deferred the menu restart
+because the hardware did not verify at idle. The current R303 checks
+run from a RAM development boot. The full stock-root memory check,
+physical input hold, stock-title round trip and switch tests require
+the owner's stick boot.
+
+## Historical VF2-only overlay notes
+
 
 Status: **implemented, offline-verified; on-device verification pending.**
 This is the Phase 1 launcher integration. It changes **only the USB stick**.

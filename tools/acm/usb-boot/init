@@ -81,6 +81,8 @@ first_stick_marker() {
         {
             echo "==== vf2 init start uptime=$(uptime_s) ===="
             echo "mode=$boot_mode"
+            echo "---- kernel log ----"
+            $BB dmesg 2>/dev/null || echo "kernel log unavailable"
             echo "--- /proc/mounts ---"
             $BB cat /proc/mounts 2>/dev/null || :
         } >>/boot/vf2-boot.log 2>/dev/null

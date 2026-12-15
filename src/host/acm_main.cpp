@@ -1608,7 +1608,7 @@ int main(int argc,char **argv){
         const int direction=bool(machine.m_in2&1)-bool(machine.m_in2&2);
         if(cabinet_steering){
             const auto &ram=machine.workram();
-            const int steering_menu=ram[0x10a0]==18?(ram[0x10a9]==2?2:1):0;
+            const int steering_menu=daytona_panel_steering::selection_screen(ram[0x10a0],ram[0x3002]);
             steering=panel_steering.apply(steering,direction,steering_menu);
             if(steering_menu)std::fprintf(stderr,"ACM_STEER tick=%llu menu=%d dir=%d adc=%d guest_raw=%u guest_filtered=%u guest_signed=%d course=%u\n",
                 (unsigned long long)(frame+1),steering_menu,direction,steering,unsigned(ram[0x1000]),unsigned(ram[0x1020]),

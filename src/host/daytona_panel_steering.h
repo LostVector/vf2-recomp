@@ -11,7 +11,10 @@ class daytona_panel_steering {
         const char *setting=std::getenv("DAYTONA_PANEL_STEER");
         return setting?std::clamp(std::atoi(setting),0,24):-1;
     }();
-    int choice=0, held=0, repeat=0, previous_menu=0;
+    static constexpr int release_ticks=4;
+    static constexpr int initial_repeat=48;
+    static constexpr int next_repeat=24;
+    int choice=0, held=0, repeat=0, centered=0, previous_menu=0;
     float wheel=0.0f, output=0.0f;
 
     int digital_race(int direction){
@@ -28,22 +31,39 @@ class daytona_panel_steering {
         return center+int(std::lround(output));
     }
 public:
+    // The main mode stays 18 across the selector and its transitions.
+    // The selector state distinguishes circuit (15) from transmission (2).
+    static int selection_screen(unsigned mode,unsigned screen){
+        if(mode!=18)return 0;
+        if(screen==15)return 1;
+        return screen==2?2:0;
+    }
+
     // 0 = driving, 1 = circuit, 2 = transmission.
     int apply(int value,int direction,int menu){
         if(!ramp)return legacy(value,direction);
         if(menu!=previous_menu){
-            choice=held=repeat=0;
+            choice=repeat=centered=0;
+            held=direction;
             wheel=output=0.0f;
             previous_menu=menu;
         }
         if(menu){
             if(!direction){
-                held=0;
-                repeat=0;
-            }else if(direction!=held||--repeat<=0){
-                choice=std::clamp(choice+direction,0,menu==1?2:1);
-                repeat=direction==held?12:24;
-                held=direction;
+                if(centered<release_ticks&&++centered==release_ticks){
+                    held=0;
+                    repeat=0;
+                }
+            }else{
+                centered=0;
+                if(!held){
+                    choice=std::clamp(choice+direction,0,menu==1?2:1);
+                    repeat=initial_repeat;
+                    held=direction;
+                }else if(direction==held&&repeat&&--repeat==0){
+                    choice=std::clamp(choice+direction,0,menu==1?2:1);
+                    repeat=next_repeat;
+                }
             }
             // The guest selects by absolute wheel position. Keep the virtual
             // wheel at the chosen item until the guest confirms the course.

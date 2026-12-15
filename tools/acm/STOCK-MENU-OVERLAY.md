@@ -921,7 +921,8 @@ Daytona's digital steering uses a Saturn-derived response in races. The
 virtual wheel eases toward full lock, then a small dead zone and a second
 filter smooth the output. Releasing the stick recentres the virtual wheel
 while the filter settles. Circuit and transmission selection still repeat
-after 24 ticks and then every 12 ticks. The virtual wheel holds 128, 160, or
+after 48 ticks and then every 24 ticks. A new tap requires four centered ticks; a
+held direction does not carry into the next selection screen. The virtual wheel holds 128, 160, or
 224 for the selected course, and 128 for Automatic or 224 for Manual.
 Set `DAYTONA_PANEL_STEER=0` to use the original arcade keyboard mapping, or
 set it to 1 through 24 to use the previous linear race ramp at that step size.

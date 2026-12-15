@@ -428,9 +428,13 @@ stock_mode() {
     [ $rc -eq 0 ] && [ "$art_count" -eq 40 ] || fail "art install failed rc=$rc files=$art_count"
 
     for id in 50 51; do
+        case "$id" in
+            50) badge=01 ;;
+            51) badge=43 ;; # Rad Mobile's stock racing badge.
+        esac
         for lang in 0 1 2 3; do
             title=/newroot/usr/astro/images/lang/$lang/title_$id.png
-            stock=/newroot/usr/astro/images/lang/$lang/title_01.png
+            stock=/newroot/usr/astro/images/lang/$lang/title_$badge.png
             $home/compose-icon "$title" "$stock" "$title" 3 2 40 40
             log "compose title_$id lang=$lang rc=$?"
         done

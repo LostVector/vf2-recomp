@@ -11,7 +11,7 @@
 #include "vf2_netplay.h"
 #include "arm_cpu_samples.h"
 #include "guest_pc_profile.h"
-#include "acm_checkpoint.h"
+#include "acm_audio_journal.h"
 #include "acm_audio_telemetry.h"
 #include "gpu3d_snapshot.h"
 #include "../gpu/geometry_frame.h"
@@ -602,6 +602,13 @@ public:
 
     ~detached_sound() { finish(false); }
 
+    void record_journal() { journal_recording = true; }
+    bool save_journal(const std::string &path) { return journal.write(path); }
+    bool resume_journal(const std::string &path, const acm_checkpoint::header &core)
+    {
+        return journal.replay(path, core, machine);
+    }
+
     bool start()
     {
         if (audible) {
@@ -971,6 +978,7 @@ private:
                 std::fprintf(stderr, "Detached sound rejected MIDI at tick %llu\n", (unsigned long long)processed+1);
                 return;
             }
+            if (journal_recording && !throttle_mod) journal.record(next.events);
             const auto synthesized = clock::now();
             if(clip_only&&gate_stats)
                 clip_sound.push_back({r106_clip::ns(begin),r106_clip::ns(synthesized),sound_cpu()-cpu_start});
@@ -1006,6 +1014,8 @@ private:
     std::deque<task> queue;
     bool failed = false, closing = false;
     uint64_t processed = 0, midi_bytes = 0, generated = 0, cycles_at_start = 0, pc_total = 0, rejected = 0, starved = 0;
+    acm_audio_journal::journal journal;
+    bool journal_recording = false;
     size_t throttle_skip = 0, throttle_mod = 0;
     std::vector<uint64_t> pc_hits;
     std::thread worker;
@@ -1077,7 +1087,7 @@ int main(int argc,char **argv){
         });
     }
     arm_cpu_samples cpu_samples;
-    std::string rom,capture,scriptpath,load_state_path,save_state_path,detached_audio;bool headless=false,mute=false,probe=false,uncapped=false,release_rom=false,release_state=false,no_sound_board=false,simulation_only=false,graphics_only=false;uint64_t frames=0,report_every=300;int rotate=0;unsigned draw_count=1,draw_period=1;
+    std::string rom,capture,scriptpath,load_state_path,save_state_path,detached_audio;bool slot_resume=false,slot_record=false;bool headless=false,mute=false,probe=false,uncapped=false,release_rom=false,release_state=false,no_sound_board=false,simulation_only=false,graphics_only=false;uint64_t frames=0,report_every=300;int rotate=0;unsigned draw_count=1,draw_period=1;
     std::vector<unsigned long long> capture_frames;
 #ifdef MODEL2_ORIGINAL
     std::string nvram_path;
@@ -1099,6 +1109,8 @@ int main(int argc,char **argv){
         else if(a=="--release-state")release_state=true;
         else if(a=="--no-sound-board"){no_sound_board=true;mute=true;}
         else if(a=="--load-state")load_state_path=next();else if(a=="--save-state")save_state_path=next();
+        else if(a=="--resume-slot"){load_state_path=next();slot_resume=true;}
+        else if(a=="--record-slot"){save_state_path=next();slot_record=true;}
         else if(a=="--draw-cadence"){
             const std::string value=next();
             if(value.size()!=3||value[1]!='/'||value[0]<'1'||value[2]>'8'||value[0]>=value[2]){
@@ -1144,6 +1156,11 @@ int main(int argc,char **argv){
     if((rom.empty()&&!probe)||(rotate!=0&&rotate!=90&&rotate!=180&&rotate!=270)){
         std::fprintf(stderr,"usage: daytona-acm daytona.zip [--nvram FILE] [--frames N] [--capture FILE] [--script FILE] [--rotate 0|90|180|270] [--adaptive-draw] [--uncapped] [--headless]\n       daytona-acm --probe [--headless]\n");return 2;
     }
+    if((slot_resume||slot_record)&&(detached_audio.empty()||!no_sound_board||release_state||std::getenv("VF2_SOUND_THROTTLE")||
+            (slot_resume&&load_state_path.empty())||(slot_record&&save_state_path.empty()))){
+        std::fprintf(stderr,"Slots require detached audio and a persistent checkpoint path\n");
+        return slot_resume?acm_audio_journal::rejected_slot:2;
+    }
     if(!load_state_path.empty()&&!save_state_path.empty()){
         std::fprintf(stderr,"Choose one checkpoint direction\n");return 2;
     }
@@ -1185,8 +1202,9 @@ int main(int argc,char **argv){
     const bool canvas=(std::getenv("VF2_GPU_CANVAS")||vf2_render_target_size().w!=496||
         vf2_render_target_size().h!=384)&&!simulation_only;
     if(pipeline&&!no_sound_board&&!audio_experiment){std::fprintf(stderr,"Experimental pipeline requires --no-sound-board\n");return 2;}
-    if(!detached_audio.empty()&&(!pipeline||!snapshot_render||!no_sound_board||headless||
-            !save_state_path.empty()||
+    const bool slot_fixture=(slot_record||slot_resume)&&simulation_only&&headless&&detached_audio=="muted";
+    if(!detached_audio.empty()&&((!slot_fixture&&(!pipeline||!snapshot_render||headless))||!no_sound_board||
+            (!save_state_path.empty()&&!slot_record)||
             (detached_audio!="muted"&&detached_audio!="speaker"))){
         std::fprintf(stderr,"Detached audio requires snapshot pipelining with the main sound board held\n");
         return 2;
@@ -1196,7 +1214,7 @@ int main(int argc,char **argv){
     // continuous with the game. Timing comparisons are still valid (that is
     // what the qualification runs measure); waveform identity against an
     // integrated board is not.
-    if(!detached_audio.empty()&&!load_state_path.empty())
+    if(!detached_audio.empty()&&!load_state_path.empty()&&!slot_resume)
         std::fprintf(stderr,"Detached audio: worker board starts from power-on; the checkpoint carries no sound state\n");
     std::signal(SIGINT,stop);std::signal(SIGTERM,stop);
     vf2_egl_context egl;if(!egl.open(headless)){std::fprintf(stderr,"EGL initialization failed: %x\n",eglGetError());return 1;}
@@ -1328,7 +1346,8 @@ int main(int argc,char **argv){
         // running and the OOM killer.
         romset::result sound_roms=machine.take_sound_regions();
         detached=std::make_unique<detached_sound>(std::move(sound_roms),detached_audio=="speaker",frame_trace_path,frames);
-        if(!detached->start())return 1;
+        if(slot_record)detached->record_journal();
+        if(!slot_resume&&!detached->start())return 1;
     }
     machine.release_unused_roms();machine.set_sound(!no_sound_board);
     // Match the desktop frontend: schedule UART byte arrivals rather than a
@@ -1357,7 +1376,19 @@ int main(int argc,char **argv){
     }
     if((!load_state_path.empty()||!save_state_path.empty())&&!no_sound_board&&!audio_experiment){std::fprintf(stderr,"Checkpoint tests require --no-sound-board\n");return 2;}
     if(!load_state_path.empty()){
-        std::string error;if(!acm_checkpoint::load(machine,load_state_path,error)){std::fprintf(stderr,"%s\n",error.c_str());return 1;}
+        acm_checkpoint::header checkpoint;
+        std::string error;
+        if(!acm_checkpoint::load(machine,load_state_path,error,&checkpoint)){
+            std::fprintf(stderr,"%s\n",error.c_str());
+            return slot_resume?acm_audio_journal::rejected_slot:1;
+        }
+        if(slot_resume){
+            if(!detached->resume_journal(load_state_path,checkpoint)){
+                std::fprintf(stderr,"Slot audio journal is missing, incompatible, corrupt or over budget\n");
+                return acm_audio_journal::rejected_slot;
+            }
+            if(!detached->start())return 1;
+        }
         std::fprintf(stderr,"Sound board at load: 68000 %llu cycles\n",(unsigned long long)machine.sound_68k_cycles());
         if(std::getenv("VF2_CHECK_LOADHASH")){
             // Re-serialize the in-memory state: if this equals the checkpoint's
@@ -2408,6 +2439,10 @@ if(frames&&machine.sound_scsp_updates())std::fprintf(stderr,"Sound board: 68000 
             std::vector<uint32_t>().swap(capture_pixels);
         }
         std::string error;if(!acm_checkpoint::save(machine,save_state_path,error)){std::fprintf(stderr,"%s\n",error.c_str());return 1;}
+        if(slot_record&&!detached->save_journal(save_state_path)){
+            std::fprintf(stderr,"Slot audio journal rejected or could not be written\n");
+            return 1;
+        }
         std::fprintf(stderr,"Checkpoint saved: %s (game frame %llu)\n",save_state_path.c_str(),(unsigned long long)machine.frame_number());
     }
     if(!capture_pixels.empty()){captured=write_png(capture.c_str(),capture_pixels.data(),egl.width,egl.height);if(!captured)std::fprintf(stderr,"Capture failed: %s\n",capture.c_str());}

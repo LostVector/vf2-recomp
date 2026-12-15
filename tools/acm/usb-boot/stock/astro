@@ -13,9 +13,8 @@
 # stops the menu (and its heartbeat/overcurrent watchers) before it starts VF2,
 # then restarts the stock menu when VF2 exits.
 #
-# The request carries the stock argv minus `-d <fd>`: that descriptor belongs to
-# this process and is meaningless once the menu is gone. The supervisor starts
-# VF2 at the standalone settings that worked.
+# The request carries the overlay title and optional zero-based resume slot.
+# The stock display descriptor belongs to the menu and is never forwarded.
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:$PATH
 export PATH
@@ -41,9 +40,11 @@ say() {
 say "dispatcher start argv=$*"
 
 rom=
+slot=
 prev=
 for a in "$@"; do
     [ "$prev" = "-b" ] && rom=$a
+    [ "$prev" = "-s" ] && slot=$a
     prev=$a
 done
 
@@ -51,9 +52,13 @@ say "launch rom=${rom:-?} argv=$*"
 
 if [ -r /usr/astro/vf2/overlay-games.sh ] &&
         . /usr/astro/vf2/overlay-games.sh && overlay_game "$rom"; then
+    case "$slot" in
+        ''|0|1) ;;
+        *) say "invalid save slot $slot, starting New Game"; slot= ;;
+    esac
     tmp="$st/.vf2-request.$$"
-    if printf '%s\n' "$overlay_name" >"$tmp" && mv "$tmp" "$req"; then
-        say "request $overlay_name"
+    if printf '%s %s\n' "$overlay_name" "$slot" >"$tmp" && mv "$tmp" "$req"; then
+        say "request $overlay_name slot=${slot:-new}"
     else
         rm -f "$tmp"
         say "request write failed"

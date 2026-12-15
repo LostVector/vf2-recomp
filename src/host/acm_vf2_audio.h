@@ -217,6 +217,13 @@ public:
 
     ~detached_sound() { finish(false); }
 
+    void record_journal() { journal_recording = true; }
+    bool save_journal(const std::string &path) { return journal.write(path); }
+    bool resume_journal(const std::string &path, const acm_checkpoint::header &core)
+    {
+        return journal.replay(path, core, machine);
+    }
+
     bool start()
     {
         if (audible) {
@@ -384,6 +391,7 @@ private:
                 std::fprintf(stderr, "Detached sound rejected MIDI at tick %llu\n", (unsigned long long)processed+1);
                 return;
             }
+            if (journal_recording && !throttle_mod) journal.record(next.events);
             const auto synthesized = clock::now();
             const uint64_t samples = machine.m_audio_out.size()/2;
             if (audible) speaker.write_direct(machine.m_audio_out,queued);
@@ -423,6 +431,8 @@ private:
     std::deque<task> queue;
     bool failed = false, closing = false;
     uint64_t processed = 0, midi_bytes = 0, generated = 0, cycles_at_start = 0, pc_total = 0, rejected = 0, starved = 0;
+    acm_audio_journal::journal journal;
+    bool journal_recording = false;
     size_t throttle_skip = 0, throttle_mod = 0;
     std::vector<uint64_t> pc_hits;
     std::thread worker;

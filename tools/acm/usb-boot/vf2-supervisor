@@ -296,6 +296,41 @@ start_watchers() {
     say "watchers started heartbeat=$hb_pid overcurrent=$oc_pid"
 }
 
+# Keep the mounted stock savedata filesystem as the writable upper. The
+# lower contributes only the overlay titles, with their files on the stick.
+# The bind alias keeps the original mount accessible beneath the merged view.
+mount_overlay_saves() {
+    local native=/usr/games/save usb=/mnt/vf2/vf2/savedata title added=
+    local upper="$st/savedata-native" lower="$st/savedata-usb"
+    [ -d "$usb" ] || return 0
+    if awk -v path="$native" '$2 == path && $3 == "overlayfs" { found=1 } END { exit !found }' /proc/mounts; then
+        return 0
+    fi
+    awk -v path="$native" '$2 == path { found=1 } END { exit !found }' /proc/mounts ||
+        { say "USB saves unavailable: stock savedata is not mounted"; return 0; }
+    mkdir -p "$upper" "$lower" || return 0
+    for title in VF2 DAYTONA; do
+        [ -d "$usb/$title" ] || continue
+        if [ -e "$native/$title" ] || [ -L "$native/$title" ]; then
+            say "USB saves for $title shadowed by an existing stock directory"
+            continue
+        fi
+        ln -s "$usb/$title" "$lower/$title" || continue
+        added=1
+    done
+    [ -n "$added" ] || return 0
+    if ! mount --bind "$native" "$upper"; then
+        say "USB saves unavailable: could not bind stock savedata"
+        return 0
+    fi
+    if mount -t overlayfs overlayfs -o "lowerdir=$lower,upperdir=$upper" "$native"; then
+        say "USB savedata view mounted"
+    else
+        umount "$upper"
+        say "USB saves unavailable: could not mount savedata view"
+    fi
+}
+
 start_menu() {
     menu_started=$(stamp)
     start_watchers
@@ -327,7 +362,7 @@ start_power() {
 
 start_overlay() {
     rm -f "$st/overlay-exit" "$st/overlay-power" "$st/daytona-steering.log" "$st/audio-dropouts.log"
-    ACM_STOCK_GAIN="$menu_gain" ACM_STEER_RECEIPT="$st/daytona-steering.log" "$rt/run-overlay-game" "$overlay_name" >>/tmp/.game.log 2>&1 &
+    ACM_RESUME_SLOT="$resume_slot" ACM_STOCK_GAIN="$menu_gain" ACM_STEER_RECEIPT="$st/daytona-steering.log" "$rt/run-overlay-game" "$overlay_name" >>/tmp/.game.log 2>&1 &
     vf2_pid=$!
     state=GAME
     say "state GAME name=$overlay_name pid=$vf2_pid"
@@ -338,6 +373,11 @@ transition_overlay() {
         say "invalid overlay request"
         return
     fi
+    resume_slot=${2:-}
+    case "$resume_slot" in
+        ''|0|1) ;;
+        *) say "invalid save slot, starting New Game"; resume_slot= ;;
+    esac
     state=SWITCH
     menu_gain=$(overlay_menu_gain "$home" "$menu_started") || menu_gain=
     say "menu volume before $overlay_name: ${menu_gain:-unavailable}"
@@ -442,6 +482,7 @@ start_power
 
 # The menu is the reason this process exists; start it even if the power
 # watcher could not be set up.
+mount_overlay_saves
 start_menu
 
 while :; do
@@ -455,9 +496,13 @@ while :; do
     case "$state" in
     MENU)
         if [ -f "$req" ]; then
-            req_args=$(head -n 1 "$req" 2>/dev/null)
+            read -r req_name req_slot req_extra <"$req"
             rm -f "$req"
-            transition_overlay "$req_args"
+            if [ -n "$req_extra" ]; then
+                say "invalid overlay request"
+            else
+                transition_overlay "$req_name" "$req_slot"
+            fi
         elif ! alive "$menu_pid"; then
             wait "$menu_pid" 2>/dev/null
             rc=$?
@@ -487,6 +532,13 @@ while :; do
             wait "$vf2_pid" 2>/dev/null
             rc=$?
             vf2_pid=
+            if [ "$rc" -eq 72 ] && [ -n "$resume_slot" ] &&
+                    [ ! -e "$st/overlay-power" ] && wait_restore; then
+                say "$overlay_name rejected slot $resume_slot, starting New Game"
+                resume_slot=
+                start_overlay
+                continue
+            fi
             log_overlay_exit "$rc"
             if flush_to_stick "[$(stamp)] supervisor $overlay_name exit rc=$rc"; then
                 say "vf2 exit flushed to stick"

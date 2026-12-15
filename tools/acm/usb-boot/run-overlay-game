@@ -16,6 +16,18 @@ verify() {
 if [ "${1:-}" = verify ]; then verify; exit $?; fi
 overlay_game "${1:-}" || exit 64
 shift
+case "${ACM_RESUME_SLOT:-}" in
+    0|1)
+        savedir="/mnt/vf2/vf2/savedata/$overlay_name"
+        checkpoint="$savedir/000${ACM_RESUME_SLOT}.bin"
+        if [ "$(readlink "/usr/astro/savedata/$overlay_name")" = "$savedir" ] &&
+                [ -s "$checkpoint" ] && [ -s "$checkpoint.audio" ]; then
+            set -- --resume-slot "$checkpoint" "$@"
+        else
+            echo "$overlay_name slot $ACM_RESUME_SLOT has no visible USB checkpoint and journal, starting New Game" >&2
+        fi
+        ;;
+esac
 presentation=57.52
 interval=0
 [ -r "$roms/$overlay_rom" ] || { echo "Missing ROM: $roms/$overlay_rom" >&2; exit 64; }

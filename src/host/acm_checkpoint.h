@@ -46,7 +46,7 @@ inline bool save(model2a &m,const std::string &path,std::string &error){
     if(std::fclose(f))ok=false;
     if(!ok)error="Checkpoint write failed";return ok;
 }
-inline bool load(model2a &m,const std::string &path,std::string &error){
+inline bool load(model2a &m,const std::string &path,std::string &error,header *loaded=nullptr){
     if(!sound_guard(m,error))return false;
     FILE *f=std::fopen(path.c_str(),"rb");if(!f){error="Cannot open checkpoint "+path;return false;}
     header h,expected;
@@ -61,6 +61,7 @@ inline bool load(model2a &m,const std::string &path,std::string &error){
         (unsigned long long)m2::state_hash(geometry.data(),geometry.size()));
     if(!m.load_state(core.data(),core.size())){error="Checkpoint core state validation failed";return false;}
     if(!m.video().load_geometry(geometry.data(),geometry.size())){error="Checkpoint geometry state validation failed";return false;}
+    if(loaded)*loaded=h;
     return true;
 }
 }

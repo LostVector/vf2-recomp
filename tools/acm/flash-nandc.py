@@ -35,7 +35,8 @@ def flash(installer, expected, tools, log, run=subprocess.run):
     while True:
         note(log, "Listening for FEL")
         result = run([str(helper)], cwd=package, stdout=log, stderr=subprocess.STDOUT)
-        note(log, f"Handshake exit {result.returncode}")
+        helper_status = result.returncode & 0xFFFFFFFF
+        note(log, f"Handshake exit {result.returncode} (0x{helper_status:08X})")
         devices = run(
             ["pnputil.exe", "/enum-devices", "/connected", "/deviceid", r"USB\VID_1F3A&PID_EFE8"],
             stdout=subprocess.PIPE,
@@ -44,7 +45,13 @@ def flash(installer, expected, tools, log, run=subprocess.run):
         log.write(devices.stdout)
         if devices.returncode:
             raise RuntimeError(f"FEL enumeration failed with exit {devices.returncode}")
-        if b"VID_1F3A&PID_EFE8" in devices.stdout.upper():
+        fel_present = b"VID_1F3A&PID_EFE8" in devices.stdout.upper()
+        if helper_status == 0xC0000005:
+            if fel_present:
+                note(log, "Handshake access violation after FEL enumerated (VID_1F3A&PID_EFE8)")
+            else:
+                note(log, "Handshake access violation without FEL enumeration; retrying")
+        if fel_present:
             break
 
     steps = [

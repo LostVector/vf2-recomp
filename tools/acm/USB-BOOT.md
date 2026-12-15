@@ -1106,12 +1106,9 @@ power switch still did not power off; see the diagnostic payload above.
 
 ### Arcade menu boot status install and rollback
 
-The redesigned boot status is built offline from commit `42a4f5a` and
-packaged in `build/daytona/r311/`. Use the previously approved
-[nandc-only FEL sequence](#executed-run-december-6-2026-2151-pst-early-exit-nandc)
-with this directory's `install_nandc_uRamdisk` for step 4. Verify the
-installer hash before transferring it. The installer has no `nandb.img` and
-its init writes only `/dev/nandc`. It requires the prepared stick in 2P.
+R313 installed the redesigned R311 boot status on the cabinet. Its
+artifacts are in `build/daytona/r311/`. The installer writes `/dev/nandc`
+and requires the prepared stick in 2P.
 
 | File | SHA-256 |
 | --- | --- |
@@ -1125,18 +1122,16 @@ The FAT has 26,624 bytes free. The ramdisk readback differs from the
 December 8 boot-status ramdisk only in the `bootstatus` executable. The
 kernel and init do not change. The five-second fallback mounts
 `/dev/nandd` and calls `switch_root /tmp/nandd /sbin/init` if the Mini
-detects no mass-storage interface. To roll back, repeat the same approved
-sequence and supply `rollback-install_nandc_uRamdisk` at step 4.
+detects no mass-storage interface.
 
 ### Framebuffer fallback follow-up
 
-The R315 candidate replaces the boot-status renderer in the R311
+R316 installed R315, which replaces the boot-status renderer in the R311
 `nandc.img`. The stock init, fallback deadlines, and kernel stay the same.
 The renderer keeps valid 800×480 and 480×800 framebuffers. For inherited
 modes such as 1280×720, it requests 480×800×32 and verifies the resulting
 geometry and stride before drawing. Kernel logs include the accepted
-orientation or the failed operation. The candidate is offline-tested and
-has not been installed.
+orientation or the failed operation.
 
 | File in `build/daytona/r315/` | SHA-256 |
 | --- | --- |
@@ -1144,9 +1139,28 @@ has not been installed.
 | `nandc.img` | `7a28cd440d1da381762ebc0470508733481fa7981fffa6b0d1f979600adc0a96` |
 | `bootstatus` | `7ca75069c09d3d47084080f3b685cc4e878be1d7a0ad8ff6f846b61ad6dd1752` |
 
+### Installed boot status
+
+R318 installed R317 on December 15, 2026. The installer verified its SHA-256
+and all six FEL commands exited 0. The user confirmed the boot screen draws
+without flicker, as well as the R315 Daytona course selection and R306 volume
+behavior. R317 composes the boot screen off-screen and limits countdown
+updates to the timer and progress bar.
+
+| File in `build/daytona/r317/` | SHA-256 |
+| --- | --- |
+| `install_nandc_uRamdisk` | `35829e5d190b179af735d4e76455053da6036ce1d1d4f9a65bcca0bde60f2ccd` |
+| `nandc.img` | `faea3e3f9f2e716072bfaf2dc97c501ff5b3c6a9dc76054ba217857951ac52dd` |
+| `bootstatus` | `46565ad2f6af1abc82d96932d20f45f435deeee3cb29b0e8f089174faae69f32` |
+
+The rollback chain is R315 (installed by R316), R311 (installed by R313),
+then the December 8 image preserved in the R311 rollback files. For each
+rollback, pass that installer's path and its listed SHA-256 to the Windows
+script below.
+
 ### Windows nandc installer
 
-Use the flash script for every nandc install. Run it from a visible Windows
+Use `flash-nandc.py` as the sole entry point for nandc installs and rollbacks. Run it from a visible Windows
 terminal and connect the cabinet after it reports that it is listening.
 
 ```powershell
@@ -1158,3 +1172,8 @@ The script uses the ACM installer package and LCD U-Boot under
 and immediately before transfer, owns the handshake, and runs the six commands
 above in sequence. It records the helper output, transfer commands, and exit
 codes in a timestamped log beside the installer.
+
+On R318 the handshake helper exited with Windows access violation
+`0xC0000005` as the cabinet entered FEL. The script proceeds after that exit
+only when Windows enumerates `VID_1F3A&PID_EFE8`. Otherwise it retries the
+handshake and records the reason in the log.

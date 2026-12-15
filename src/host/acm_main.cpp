@@ -2429,7 +2429,13 @@ if(frames&&machine.sound_scsp_updates())std::fprintf(stderr,"Sound board: 68000 
             std::vector<uint32_t>().swap(capture_pixels);
         }
         std::string error;
-        const auto output=slot_record?save_state_path+".tmp":save_state_path;
+        std::string output=save_state_path;
+        if(slot_record){
+            output+=".tmp.XXXXXX";
+            const int fd=mkstemp(output.data());
+            if(fd<0){std::perror("Create temporary slot checkpoint");return 1;}
+            close(fd);
+        }
         const bool saved=slot_record?
             acm_slot_checkpoint::save(machine,detached->sound_board(),output,error):
             acm_checkpoint::save(machine,output,error);

@@ -59,7 +59,8 @@ inline bool load(model2a &m,const std::string &path,std::string &error){
     if(std::getenv("VF2_CHECK_HASH"))std::fprintf(stderr,"CHECK file core %016llx geometry %016llx\n",
         (unsigned long long)m2::state_hash(core.data()+model2a::STATE_HEADER,core.size()-model2a::STATE_HEADER),
         (unsigned long long)m2::state_hash(geometry.data(),geometry.size()));
-    if(!m.load_state(core.data(),core.size())||!m.video().load_geometry(geometry.data(),geometry.size())){error="Checkpoint state validation failed";return false;}
+    if(!m.load_state(core.data(),core.size())){error="Checkpoint core state validation failed";return false;}
+    if(!m.video().load_geometry(geometry.data(),geometry.size())){error="Checkpoint geometry state validation failed";return false;}
     return true;
 }
 }

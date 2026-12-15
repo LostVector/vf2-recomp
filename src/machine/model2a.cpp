@@ -1345,6 +1345,8 @@ template <class IO> void model2a::state(IO &io)
 // A loaded state's values that are used as an index, a count, a divisor, a shift or a time to run to: as the board
 // makes them (a state from another process, a watcher's snapshot from a match's host, may hold anything). The board's
 // own states always are; the checks are a few dozen comparisons a load
+static const bool g_cooperative_fifo = getenv("VF2_COOPERATIVE_FIFO") != nullptr;
+
 bool model2a::state_sane() const
 {
 	bool seen[N_CPUS] = {};
@@ -1366,9 +1368,15 @@ bool model2a::state_sane() const
 		// or the timer fires for ever without the CPUs running; found by fuzzing)
 		if (t.enabled && (t.expire > m_base + most || t.period > most || (t.period && t.period < AS_PER_SEC / 1000000))) return false;
 	if (!m_timer[T_VBLANK_START].enabled) return false;
-	for (const cpu_sched &c : m_sched)   // (and each CPU's time its whole cycles, as it only ever moves: else a slice short of
-		// a cycle can't be run and the scheduler goes round for ever; found by fuzzing)
-		if (c.local > m_base + most || c.local + most < m_base || c.local != atime(c.cycles) * c.period) return false;
+	for (int i = 0; i < N_CPUS; ++i) {
+		const cpu_sched &c = m_sched[i];
+		// Cooperative TGP service advances its clock to FIFO arrival or
+		// service time. The instruction count excludes that idle time.
+		const bool scheduled = i != CPU_TGP || !g_cooperative_fifo;
+		if (c.local > m_base + most || c.local + most < m_base ||
+		    (scheduled && c.local != atime(c.cycles) * c.period))
+			return false;
+	}
 	const eeprom93c46 &e = m_eeprom;
 	if (e.address >= std::size(e.cells) || (e.cs | e.clk | e.di) & ~1 || e.bits < 0 || e.bits > 0x10000) return false;
 	const uart8251 &u = m_uart;
@@ -1559,7 +1567,6 @@ static const bool g_cache_2d_pens = getenv("VF2_CACHE_2D_PENS") != nullptr;
 static const bool g_scheduler_gaps = getenv("VF2_SCHEDULER_GAPS") != nullptr;
 static const bool g_reference_duration = getenv("VF2_REFERENCE_DURATION") != nullptr;
 static const bool g_lazy_aux_clocks = getenv("VF2_LAZY_AUX_CLOCKS") != nullptr;
-static const bool g_cooperative_fifo = getenv("VF2_COOPERATIVE_FIFO") != nullptr;
 static const bool g_cooperative_timed = getenv("VF2_COOPERATIVE_TIMED") != nullptr;
 #ifdef MODEL2_ORIGINAL
 static const bool g_tgp_lazy_service=g_cooperative_fifo&&!g_cooperative_timed&&getenv("VF2_TGP_LAZY_SERVICE");

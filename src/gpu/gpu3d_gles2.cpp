@@ -831,23 +831,45 @@ class gles2 final:public gpu3d {
                              const auto &p,int x0,int y0,int x1,int y1,int scale)
     {
         vertices.clear();indices.clear();
-        std::vector<vf2_tiles::point> polygon;
-        for(int i=0;i<p.n;++i){
+        const auto point_at=[&](int i)->vf2_tiles::point{
             if constexpr(std::is_same_v<std::decay_t<decltype(p)>,gpu3d_poly>)
-                polygon.push_back({p.x[i],p.y[i],1,0,0});
-            else polygon.push_back({p.points[i].x,p.points[i].y,1,0,0});
-        }
-        polygon=vf2_tiles::clip(std::move(polygon),[&](const auto &v){return double(v.x)-double(x0)/scale;});
-        polygon=vf2_tiles::clip(std::move(polygon),[&](const auto &v){return double(x1)/scale-v.x;});
-        polygon=vf2_tiles::clip(std::move(polygon),[&](const auto &v){return double(v.y)-double(y0)/scale;});
-        polygon=vf2_tiles::clip(std::move(polygon),[&](const auto &v){return double(y1)/scale-v.y;});
-        if(frame_indexed&&polygon.size()>=3){
-            for(const auto &point:polygon){vf2_tiles::vertex v{};v.p=point;vertices.push_back(v);}
-            for(size_t i=1;i+1<polygon.size();++i)indices.insert(indices.end(),{0,uint32_t(i),uint32_t(i+1)});
-        }else if(!frame_indexed){
-            for(size_t i=1;i+1<polygon.size();++i)for(const auto &point:{polygon[0],polygon[i],polygon[i+1]}){
-                vf2_tiles::vertex v{};v.p=point;vertices.push_back(v);
+                return {p.x[i],p.y[i],1,0,0};
+            else return {p.points[i].x,p.points[i].y,1,0,0};
+        };
+        const auto emit=[&](const auto &polygon){
+            if(frame_indexed&&polygon.size()>=3){
+                for(const auto &point:polygon){vf2_tiles::vertex v{};v.p=point;vertices.push_back(v);}
+                for(size_t i=1;i+1<polygon.size();++i)indices.insert(indices.end(),{0,uint32_t(i),uint32_t(i+1)});
+            }else if(!frame_indexed){
+                for(size_t i=1;i+1<polygon.size();++i)for(const auto &point:{polygon[0],polygon[i],polygon[i+1]}){
+                    vf2_tiles::vertex v{};v.p=point;vertices.push_back(v);
+                }
             }
+        };
+#ifdef MODEL2_ORIGINAL
+        static const bool stack_clip=std::getenv("DAYTONA_STACK_FLAT_CLIP")||std::getenv("VF2_STACK_FLAT_CLIP");
+#else
+        static const bool stack_clip=std::getenv("VF2_STACK_FLAT_CLIP")!=nullptr;
+#endif
+        const auto left=[&](const auto &v){return double(v.x)-double(x0)/scale;};
+        const auto right=[&](const auto &v){return double(x1)/scale-v.x;};
+        const auto top=[&](const auto &v){return double(v.y)-double(y0)/scale;};
+        const auto bottom=[&](const auto &v){return double(y1)/scale-v.y;};
+        if(stack_clip&&p.n>=3&&p.n<=8){
+            std::array<vf2_tiles::point,8> points;
+            for(int i=0;i<p.n;++i)points[i]=point_at(i);
+            vf2_tiles::stack_polygon polygon;
+            polygon.borrow(points.data(),p.n);
+            polygon.clip_by(left);polygon.clip_by(right);polygon.clip_by(top);polygon.clip_by(bottom);
+            emit(polygon);
+        }else{
+            std::vector<vf2_tiles::point> polygon;
+            for(int i=0;i<p.n;++i)polygon.push_back(point_at(i));
+            polygon=vf2_tiles::clip(std::move(polygon),left);
+            polygon=vf2_tiles::clip(std::move(polygon),right);
+            polygon=vf2_tiles::clip(std::move(polygon),top);
+            polygon=vf2_tiles::clip(std::move(polygon),bottom);
+            emit(polygon);
         }
     }
 
@@ -2100,6 +2122,17 @@ class gles2 final:public gpu3d {
         trace_submit_phase("state-vertices",phase);
         if(trace_slow_submits)phase=std::chrono::steady_clock::now();
         unsigned uploaded_mesh_group=0;
+        static const bool cache_binds=std::getenv("VF2_CACHE_BATCH_TEXTURE_BINDS")!=nullptr;
+        GLuint atlas_bindings[2]={};
+        bool atlas_bound[2]={};
+        const auto bind_atlas=[&](unsigned unit,unsigned page){
+            const GLuint texture=batch_atlas.handle(page);
+            if(cache_binds&&atlas_bound[unit]&&atlas_bindings[unit]==texture)return;
+            glActiveTexture(GL_TEXTURE0+unit);
+            glBindTexture(GL_TEXTURE_2D,texture);
+            atlas_bindings[unit]=texture;
+            atlas_bound[unit]=true;
+        };
         size_t chain_draws=0;
         size_t alpha_chains=0,repeat_draws=0,atlas_draws=0,cross_page_atlas_draws=0,flat_draws=0;
         const bool census=mipchain_stats&&((f.resident_tick>=3700&&f.resident_tick<4000)||
@@ -2150,8 +2183,8 @@ class gles2 final:public gpu3d {
                 uploaded_mesh_group=draw.mesh_group;
             }
             if(batch_atlas.page_count()){
-                glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,batch_atlas.handle(draw.page_a));
-                if(!chain){glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,batch_atlas.handle(draw.page_b));}
+                bind_atlas(0,draw.page_a);
+                if(!chain)bind_atlas(1,draw.page_b);
             }
             const auto draw_begin=trace_slow_submits?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
             if(frame_indexed)glDrawElements(GL_TRIANGLES,draw.count,GL_UNSIGNED_SHORT,reinterpret_cast<void*>((client_arrays?reinterpret_cast<uintptr_t>(batch_indices.data()):0)+draw.first*sizeof(uint16_t)));
@@ -2162,6 +2195,8 @@ class gles2 final:public gpu3d {
                 draw_call_indices+=draw.count;++draw_call_count;
             }
         }
+        if(cache_binds&&batch_atlas.page_count()&&!batch_draws.empty())
+            glActiveTexture(repeat_mipchain&&batch_atlas.is_chain(batch_draws.back().page_a)?GL_TEXTURE0:GL_TEXTURE1);
         if(audit)std::fprintf(stderr,"R144 exact %llu %016llx %zu\n",
             (unsigned long long)f.resident_tick,(unsigned long long)consumed,reduced_draws);
         mipchain_draws+=chain_draws;

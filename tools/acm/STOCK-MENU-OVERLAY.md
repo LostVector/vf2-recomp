@@ -259,7 +259,7 @@ it read-only and never rewrites it.
 ## Resident supervisor
 
 Runs 4-6 all showed the same thing: the launch line reached the stick, then
-nothing — no `VF2 exit`, no wrapper report, and `004 - PLEASE SHUTDOWN` on the
+nothing â€” no `VF2 exit`, no wrapper report, and `004 - PLEASE SHUTDOWN` on the
 screen. `004` is `show-error-msg`'s generic page, so the status was outside
 1/2/3/5/6/7 (most likely a signal such as 137). The stock menu is about
 105 MB resident (it forks the game and stays alive) and the standalone VF2
@@ -273,17 +273,17 @@ gpio-keys poll interval of 3) and starts
 `evlog` power watcher; about 1 MB together). The supervisor is the state
 machine:
 
-- **MENU** — starts the stock watchers (`heartbeat-detect.sh astromenu`,
+- **MENU** â€” starts the stock watchers (`heartbeat-detect.sh astromenu`,
   `overcurrent-detect.sh 34 astromenu`) and the stock `astromenu` exactly as
   gameapp did. The menu owns the power switch here.
-- **SWITCH** — `astro` (the dispatcher) writes `/tmp/vf2/vf2-request` and waits.
+- **SWITCH** â€” `astro` (the dispatcher) writes `/tmp/vf2/vf2-request` and waits.
   The supervisor stops the watchers first, then the menu (SIGTERM, 2 s,
   SIGKILL), clears `/tmp/.heartbeat` and `/tmp/.app_hangup`, writes
   `/tmp/vf2/vf2-menu-stopped` so the dispatcher can exit, and starts VF2.
-- **VF2** — VF2 runs at the standalone settings (same loader, same env, 4x
+- **VF2** â€” VF2 runs at the standalone settings (same loader, same env, 4x
   MSAA, `--no-sound-board --detached-audio speaker`). The supervisor owns the
   power switch here.
-- **Return to MENU** (the Start+Coin hold) — the display stack is reset first:
+- **Return to MENU** (the Start+Coin hold) â€” the display stack is reset first:
   stop `disptrans`, unlink its two message queues with `vf2-mqreset`, start it
   again through the stock `/etc/init.d/disptrans-start` and confirm it is up.
   Then the watchers and the menu are restarted. See "Why the display daemon is
@@ -415,7 +415,7 @@ Measured from the stock set:
   sits at x=46 and x=0..45 is transparent. The badge is **not shipped**: at
   boot `init` copies it out of the unit's own `lang/N/title_01.png` with
   `compose-icon` (each row gets its own folder's badge; `lang/0` differs from
-  `lang/1`–`3` by a few pixels, measured alpha box 3,2–43,42). This runs in
+  `lang/1`â€“`3` by a few pixels, measured alpha box 3,2â€“43,42). This runs in
   `init`, while the overlay is
   still writable; the stock read-only-rootfs hook remounts it read-only before
   the menu starts, so a compose from the supervisor would fail with EROFS.
@@ -900,3 +900,17 @@ problem; the console marker line gives the `rc` values.
   which is the behaviour of this 3.4 kernel. If it does not, the line stays in
   `/tmp/vf2/vf2-supervisor.log` and the `shutdown-detection` wrapper's block is the
   remaining record.
+
+## Cabinet controls
+
+- VF2 uses Guard, Punch, Kick across both physical button rows.
+- Daytona uses A/X for accelerator, B/Y for brake and C/Z to cycle through
+  the four views. Hold the desired steering direction while pressing the
+  accelerator to confirm a course. Daytona NVRAM starts empty in RAM.
+- In both games, hold Coin and press Z to raise the speaker volume or C to
+  lower it. Release Coin on its own to add a credit. Hold Start and Coin for
+  two seconds to return to the menu.
+- The supervisor captures the live stock Lineout mixer value before stopping
+  the menu. The game starts at that gain and changes hardware gain for the
+  current session. The supervisor restores the captured value on return,
+  including after the stock menu reapplies its saved settings at startup.

@@ -63,7 +63,7 @@ public:
             snd_ctl_elem_id_alloca(&id);snd_ctl_elem_info_alloca(&info);snd_ctl_elem_value_alloca(&value);
             snd_ctl_elem_id_set_interface(id,SND_CTL_ELEM_IFACE_MIXER);snd_ctl_elem_id_set_name(id,"Lineout volume control");
             snd_ctl_elem_info_set_id(info,id);snd_ctl_elem_value_set_id(value,id);
-            if(snd_ctl_elem_info(ctl,info)>=0&&snd_ctl_elem_info_get_type(info)==SND_CTL_ELEM_TYPE_INTEGER&&snd_ctl_elem_read(ctl,value)>=0){
+            if(!std::getenv("ACM_STICK_CONTROLS")&&snd_ctl_elem_info(ctl,info)>=0&&snd_ctl_elem_info_get_type(info)==SND_CTL_ELEM_TYPE_INTEGER&&snd_ctl_elem_read(ctl,value)>=0){
                 // The RAM kernel starts with this muted (or low), and the stock
                 // gameapp that normally sets it is not running here. Raise it
                 // to the top of the range (VF2_LINEOUT overrides) instead of

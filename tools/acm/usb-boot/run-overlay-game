@@ -96,7 +96,7 @@ done
 
 (
     while [ ! -e "$job/go" ]; do "$bb" sleep 0.1; done
-    export ALSA_CONFIG_PATH="$base/asound.conf" HOME=/tmp
+    export ACM_STICK_CONTROLS=1 ALSA_CONFIG_PATH="$base/asound.conf" HOME=/tmp
     if [ "$overlay_name" = DAYTONA ]; then
         . "$base/daytona.env"
         export DAYTONA_STOCK_OVERLAY=1 DAYTONA_ATLAS_PRELOAD="${DAYTONA_ATLAS_PRELOAD:-1}"

@@ -102,7 +102,18 @@ GLuint compile(GLenum type,const char *source){
     if(!ok){char log[2048];glGetShaderInfoLog(s,sizeof(log),nullptr,log);std::fprintf(stderr,"Compositor shader: %s\n",log);glDeleteShader(s);return 0;}return s;
 }
 class compositor {
-    GLuint program=0,vbo=0,textures[2][4]={};
+    GLuint program=0,vbo=0,canvas_vbo=0,textures[2][4]={};
+#ifdef MODEL2_ORIGINAL
+    const bool static_canvas=std::getenv("DAYTONA_STATIC_COMPOSITE")!=nullptr;
+#else
+    const bool static_canvas=std::getenv("VF2_STATIC_COMPOSITE")!=nullptr;
+#endif
+    static constexpr float canvas_vertices[]={-1,1,0,1, 1,1,1,1, -1,-1,0,0, 1,-1,1,0};
+    static void bind_vertices(GLuint buffer){
+        glBindBuffer(GL_ARRAY_BUFFER,buffer);
+        glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,4*sizeof(float),nullptr);
+        glVertexAttribPointer(1,2,GL_FLOAT,GL_FALSE,4*sizeof(float),(void*)(2*sizeof(float)));
+    }
     GLint swizzle=-1,rotation=-1;
     // The composed picture is drawn across the 640x480 panel viewport while the
     // source art is 496x384, a 1.29x step. Nearest-neighbour magnification
@@ -111,7 +122,7 @@ class compositor {
     const bool linear_upscale=std::getenv("VF2_NEAREST_UPSCALE")==nullptr;
     int sizes[2][4][2]={};
 public:
-    ~compositor(){glDeleteTextures(8,&textures[0][0]);glDeleteBuffers(1,&vbo);glDeleteProgram(program);}
+    ~compositor(){glDeleteTextures(8,&textures[0][0]);glDeleteBuffers(1,&vbo);glDeleteBuffers(1,&canvas_vbo);glDeleteProgram(program);}
     bool init(){
         const char *vs="attribute vec2 aPosition;attribute vec2 aUV;uniform vec2 uRotation;varying mediump vec2 uv;void main(){vec2 p=vec2(aPosition.x*uRotation.x-aPosition.y*uRotation.y,aPosition.x*uRotation.y+aPosition.y*uRotation.x);gl_Position=vec4(p,0.,1.);uv=aUV;}";
         const char *fs="precision mediump float;varying mediump vec2 uv;uniform sampler2D uImage;uniform float uSwizzle;void main(){vec4 c=texture2D(uImage,uv);gl_FragColor=uSwizzle>.5?c.bgra:c;}";
@@ -119,7 +130,14 @@ public:
         program=glCreateProgram();glAttachShader(program,a);glAttachShader(program,b);glBindAttribLocation(program,0,"aPosition");glBindAttribLocation(program,1,"aUV");glLinkProgram(program);glDeleteShader(a);glDeleteShader(b);
         GLint ok;glGetProgramiv(program,GL_LINK_STATUS,&ok);if(!ok)return false;
         swizzle=glGetUniformLocation(program,"uSwizzle");rotation=glGetUniformLocation(program,"uRotation");
-        glGenBuffers(1,&vbo);glGenTextures(8,&textures[0][0]);return true;
+        glGenBuffers(1,&vbo);glGenTextures(8,&textures[0][0]);
+        if(static_canvas){
+            glGenBuffers(1,&canvas_vbo);
+            if(!canvas_vbo)return false;
+            glBindBuffer(GL_ARRAY_BUFFER,canvas_vbo);
+            glBufferData(GL_ARRAY_BUFFER,sizeof(canvas_vertices),canvas_vertices,GL_STATIC_DRAW);
+        }
+        return true;
     }
     void begin(int w,int h,int angle){
         glBindFramebuffer(GL_FRAMEBUFFER,0);glDisable(GL_SCISSOR_TEST);glViewport(0,0,w,h);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
@@ -129,8 +147,8 @@ public:
         glUseProgram(program);glUniform1i(glGetUniformLocation(program,"uImage"),0);
         float c=angle==0?1.f:angle==180?-1.f:0.f,s=angle==90?1.f:angle==270?-1.f:0.f;glUniform2f(rotation,c,s);
         glDisable(GL_DEPTH_TEST);glDisable(GL_CULL_FACE);glEnable(GL_BLEND);glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
-        glBindBuffer(GL_ARRAY_BUFFER,vbo);glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
-        glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,4*sizeof(float),nullptr);glVertexAttribPointer(1,2,GL_FLOAT,GL_FALSE,4*sizeof(float),(void*)(2*sizeof(float)));
+        glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
+        bind_vertices(vbo);
     }
     // One texture set per frame slot so the next frame can upload its CPU
     // layers while the previous frame's composition still samples them.
@@ -148,13 +166,15 @@ public:
         // target's, not the 496x384 arcade canvas image() maps to. Drawing it
         // across the whole viewport makes a 640x480 target 1:1 on the panel
         // (the viewport is the 640x480 picture area, rotated).
-        float vertices[]={-1.f,1.f,0.f,1.f, 1.f,1.f,1.f,1.f, -1.f,-1.f,0.f,0.f, 1.f,-1.f,1.f,0.f};
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,texture);glUniform1f(swizzle,0.f);
         if(opaque){
             if(linear_upscale)glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
             glDisable(GL_BLEND);
         }
-        glBufferData(GL_ARRAY_BUFFER,sizeof(vertices),vertices,GL_STREAM_DRAW);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        if(canvas_vbo)bind_vertices(canvas_vbo);
+        else glBufferData(GL_ARRAY_BUFFER,sizeof(canvas_vertices),canvas_vertices,GL_STREAM_DRAW);
+        glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        if(canvas_vbo)bind_vertices(vbo);
         if(opaque){
             glEnable(GL_BLEND);
             if(linear_upscale)glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
@@ -179,30 +199,124 @@ public:
     }
     void end(){glDisable(GL_SCISSOR_TEST);glDisable(GL_BLEND);glDisableVertexAttribArray(0);glDisableVertexAttribArray(1);glBindBuffer(GL_ARRAY_BUFFER,0);}
 };
+#include "acm_volume_chord.h"
+
+static void step_panel_volume(int steps){
+    if(!steps)return;
+    snd_ctl_t *ctl=nullptr;
+    if(snd_ctl_open(&ctl,"default",0)<0)return;
+    snd_ctl_elem_id_t *id;
+    snd_ctl_elem_info_t *info;
+    snd_ctl_elem_value_t *value;
+    snd_ctl_elem_id_alloca(&id);
+    snd_ctl_elem_info_alloca(&info);
+    snd_ctl_elem_value_alloca(&value);
+    snd_ctl_elem_id_set_interface(id,SND_CTL_ELEM_IFACE_MIXER);
+    snd_ctl_elem_id_set_name(id,"Lineout volume control");
+    snd_ctl_elem_info_set_id(info,id);
+    snd_ctl_elem_value_set_id(value,id);
+    if(snd_ctl_elem_info(ctl,info)>=0&&snd_ctl_elem_info_get_type(info)==SND_CTL_ELEM_TYPE_INTEGER&&
+       snd_ctl_elem_read(ctl,value)>=0){
+        const long low=snd_ctl_elem_info_get_min(info),high=snd_ctl_elem_info_get_max(info);
+        for(unsigned i=0;i<snd_ctl_elem_info_get_count(info);++i){
+            const long current=snd_ctl_elem_value_get_integer(value,i);
+            const long next=std::clamp(current+steps*std::max(1L,(high-low+5)/10),low,high);
+            snd_ctl_elem_value_set_integer(value,i,next);
+        }
+        if(snd_ctl_elem_write(ctl,value)<0)std::fprintf(stderr,"Could not adjust panel volume\n");
+    }
+    snd_ctl_close(ctl);
+}
+
 class controls {
     std::chrono::steady_clock::time_point quit_hold_start{};
-    std::vector<int> fds;
+    struct device {
+        int fd;
+        bool down[KEY_MAX+1]{};
+        bool dropped=false;
+    };
+    std::vector<device> fds;
     bool keys[KEY_MAX+1]={};
+    acm_volume_chord volume;
+    unsigned camera=0;
+    int pending_camera=-1;
+    bool camera_pulse=false;
+    const bool stick=std::getenv("ACM_STICK_CONTROLS")!=nullptr;
 public:
-    controls(){for(int n=0;n<32;n++){char p[64];std::snprintf(p,sizeof(p),"/dev/input/event%d",n);int fd=open(p,O_RDONLY|O_NONBLOCK);if(fd>=0){char name[128]={};ioctl(fd,EVIOCGNAME(sizeof(name)),name);std::fprintf(stderr,"Input %s: %s\n",p,name);fds.push_back(fd);}}}
-    ~controls(){for(int fd:fds)close(fd);}
+    controls(){for(int n=0;n<32;n++){char p[64];std::snprintf(p,sizeof(p),"/dev/input/event%d",n);int fd=open(p,O_RDONLY|O_NONBLOCK);if(fd>=0){char name[128]={};ioctl(fd,EVIOCGNAME(sizeof(name)),name);std::fprintf(stderr,"Input %s: %s\n",p,name);fds.push_back({fd});}}}
+    ~controls(){for(const auto &device:fds)if(device.fd>=0)close(device.fd);}
     void poll(uint8_t ports[4]){
         bool pressed[KEY_MAX+1]={};
-        for(int fd:fds){input_event e;while(read(fd,&e,sizeof(e))==sizeof(e))if(e.type==EV_KEY&&e.code<=KEY_MAX){keys[e.code]=e.value!=0;pressed[e.code]|=e.value==1;}}
+        volume.begin_poll();
+        if(stick)std::fill(std::begin(keys),std::end(keys),false);
+        for(auto &device:fds){
+            if(device.fd<0)continue;
+            input_event event{};
+            ssize_t count;
+            while((count=read(device.fd,&event,sizeof(event)))==sizeof(event)){
+                if(stick&&event.type==EV_SYN&&event.code==SYN_DROPPED){
+                    device.dropped=true;
+                    volume={};
+                }
+                if(stick&&device.dropped){
+                    if(event.type==EV_SYN&&event.code==SYN_REPORT){
+                        unsigned char bits[(KEY_MAX+8)/8]{};
+                        ioctl(device.fd,EVIOCGKEY(sizeof(bits)),bits);
+                        for(unsigned key=0;key<=KEY_MAX;++key)
+                            device.down[key]=(bits[key/8]>>(key%8))&1;
+                        device.dropped=false;
+                    }
+                    continue;
+                }
+                if(event.type!=EV_KEY||event.code>KEY_MAX)continue;
+                (stick?device.down:keys)[event.code]=event.value!=0;
+                pressed[event.code]|=event.value==1;
+                if(stick){
+                    if(event.code==KEY_F2)volume.select(event.value);
+                    if(event.code==KEY_C||event.code==KEY_Z)volume.button(event.code==KEY_C,event.value);
+                }
+            }
+            if(!stick)continue;
+            if(count==0||(count<0&&errno==ENODEV)){
+                close(device.fd);
+                device.fd=-1;
+                std::fill(std::begin(device.down),std::end(device.down),false);
+                volume={};
+            }
+            for(unsigned key=0;key<=KEY_MAX;++key)keys[key]|=device.down[key];
+        }
+        if(stick)step_panel_volume(volume.steps);
         auto active=[&](int key){return keys[key]||pressed[key];};
         for(int i=0;i<4;i++)ports[i]=255;
         auto set=[&](int port,uint8_t bit,bool held){if(held)ports[port]&=~bit;};
-        set(0,1,active(KEY_F2)||active(KEY_5));set(0,0x10,active(KEY_F1)||active(KEY_ENTER));
+        set(0,1,(stick?volume.credit:active(KEY_F2))||active(KEY_5));set(0,0x10,active(KEY_F1)||active(KEY_ENTER));
 #ifdef MODEL2_ORIGINAL
         set(0,0x04,active(KEY_F3));set(0,0x08,active(KEY_F4));
-        set(0,0x20,active(KEY_C)||active(KEY_Z));set(0,0x40,active(KEY_D));
-        set(0,0x80,active(KEY_E));set(1,1,active(KEY_F));
+        if(stick){
+            if((pressed[KEY_C]&&!volume.suppress(true))||(pressed[KEY_Z]&&!volume.suppress(false))){
+                camera=(camera+1)%4;
+                pending_camera=int(camera);
+            }
+            if(!camera_pulse&&pending_camera>=0){
+                static constexpr uint8_t camera_bits[]={0x20,0x40,0x80,0x01};
+                set(pending_camera==3?1:0,camera_bits[pending_camera],true);
+                pending_camera=-1;
+                camera_pulse=true;
+            }else camera_pulse=false;
+            set(0,0x40,active(KEY_D));set(0,0x80,active(KEY_E));set(1,1,active(KEY_F));
+        }else{
+            set(0,0x20,active(KEY_C)||active(KEY_Z));set(0,0x40,active(KEY_D));
+            set(0,0x80,active(KEY_E));set(1,1,active(KEY_F));
+        }
         set(2,1,active(KEY_LEFT));set(2,2,active(KEY_RIGHT));
         set(2,4,active(KEY_A)||active(KEY_X)||active(KEY_UP));
         set(2,8,active(KEY_B)||active(KEY_Y)||active(KEY_DOWN));
         for(int gear=0;gear<=4;++gear)set(3,1<<gear,active(gear?KEY_1+gear-1:KEY_0));
 #else
-        set(1,1,active(KEY_A)||active(KEY_X));set(1,2,active(KEY_B)||active(KEY_Y));set(1,4,active(KEY_C)||active(KEY_Z));
+        set(1,4,active(KEY_A)||active(KEY_X)); // Guard
+        set(1,1,active(KEY_B)||active(KEY_Y)); // Punch
+        set(1,2,(active(KEY_C)&&(!stick||!volume.suppress(true)))||
+            (active(KEY_Z)&&(!stick||!volume.suppress(false)))); // Kick
         set(1,0x10,active(KEY_DOWN));set(1,0x20,active(KEY_UP));set(1,0x40,active(KEY_RIGHT));set(1,0x80,active(KEY_LEFT));
 #endif
 #ifdef MODEL2_ORIGINAL
@@ -282,7 +396,7 @@ public:
             snd_ctl_elem_id_alloca(&id);snd_ctl_elem_info_alloca(&info);snd_ctl_elem_value_alloca(&value);
             snd_ctl_elem_id_set_interface(id,SND_CTL_ELEM_IFACE_MIXER);snd_ctl_elem_id_set_name(id,"Lineout volume control");
             snd_ctl_elem_info_set_id(info,id);snd_ctl_elem_value_set_id(value,id);
-            if(snd_ctl_elem_info(ctl,info)>=0&&snd_ctl_elem_info_get_type(info)==SND_CTL_ELEM_TYPE_INTEGER&&snd_ctl_elem_read(ctl,value)>=0){
+            if(!std::getenv("ACM_STICK_CONTROLS")&&snd_ctl_elem_info(ctl,info)>=0&&snd_ctl_elem_info_get_type(info)==SND_CTL_ELEM_TYPE_INTEGER&&snd_ctl_elem_read(ctl,value)>=0){
                 // The RAM kernel starts with this muted (or low), and the stock
                 // gameapp that normally sets it is not running here. Raise it
                 // to the top of the range (VF2_LINEOUT overrides) instead of

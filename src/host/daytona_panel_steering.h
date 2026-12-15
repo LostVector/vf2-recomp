@@ -14,7 +14,8 @@ class daytona_panel_steering {
     static constexpr int release_ticks=4;
     static constexpr int initial_repeat=48;
     static constexpr int next_repeat=24;
-    int choice=0, held=0, repeat=0, centered=0, previous_menu=0;
+    static constexpr int reversal_ticks=3;
+    int choice=0, held=0, repeat=0, centered=0, opposite=0, previous_menu=0;
     float wheel=0.0f, output=0.0f;
 
     int digital_race(int direction){
@@ -39,31 +40,48 @@ public:
         return screen==2?2:0;
     }
 
+    struct debounce_state { int choice, held, repeat, centered, opposite; };
+    debounce_state debounce() const { return {choice,held,repeat,centered,opposite}; }
+
     // 0 = driving, 1 = circuit, 2 = transmission.
-    int apply(int value,int direction,int menu){
+    int apply(int value,int direction,int menu,bool both=false){
         if(!ramp)return legacy(value,direction);
         if(menu!=previous_menu){
-            choice=repeat=centered=0;
+            choice=repeat=centered=opposite=0;
             held=direction;
             wheel=output=0.0f;
             previous_menu=menu;
         }
         if(menu){
-            if(!direction){
+            const int last_choice=menu==1?2:1;
+            if(both){
+                centered=opposite=0;
+            }else if(!direction){
+                opposite=0;
                 if(centered<release_ticks&&++centered==release_ticks){
                     held=0;
                     repeat=0;
                 }
             }else{
-                centered=0;
                 if(!held){
-                    choice=std::clamp(choice+direction,0,menu==1?2:1);
+                    choice=std::clamp(choice+direction,0,last_choice);
                     repeat=initial_repeat;
                     held=direction;
-                }else if(direction==held&&repeat&&--repeat==0){
-                    choice=std::clamp(choice+direction,0,menu==1?2:1);
-                    repeat=next_repeat;
+                }else if(direction==held){
+                    opposite=0;
+                    if(repeat&&--repeat==0){
+                        choice=std::clamp(choice+direction,0,last_choice);
+                        repeat=next_repeat;
+                    }
+                }else if((centered||opposite)&&++opposite>=reversal_ticks){
+                    // A deliberate fast reversal can leave only one neutral
+                    // tick. Require a sustained new direction to reject bounce.
+                    choice=std::clamp(choice+direction,0,last_choice);
+                    repeat=initial_repeat;
+                    held=direction;
+                    opposite=0;
                 }
+                centered=0;
             }
             // The guest selects by absolute wheel position. Keep the virtual
             // wheel at the chosen item until the guest confirms the course.

@@ -343,7 +343,7 @@ static int k_write(int fd, const void *buf, int n)
     return sys_call(SYS_write, fd, (int)buf, n, 0, 0, 0);
 }
 
-static int k_ioctl(int fd, unsigned request, void *arg)
+__attribute__((noinline)) static int k_ioctl(int fd, unsigned request, void *arg)
 {
     return sys_call(SYS_ioctl, fd, (int)request, (int)arg, 0, 0, 0);
 }
@@ -462,30 +462,100 @@ static int parse_state(const char *buf, char *phase, int plen, int *deadline)
     return p > 0;
 }
 
+static void kmsg_fb(const char *action, int rc,
+                    const struct fb_var_screeninfo *var)
+{
+    char buf[120];
+    const char *prefix = "bootstatus: ";
+    unsigned n = 0;
+    int fd;
+
+    while (*prefix) buf[n++] = *prefix++;
+    while (*action) buf[n++] = *action++;
+    buf[n++] = ' ';
+    if (rc < 0) {
+        buf[n++] = '-';
+        rc = -rc;
+    }
+    n += u_dec(rc, buf+n);
+    if (var) {
+        buf[n++] = ' ';
+        n += u_dec((int)var->xres, buf+n);
+        buf[n++] = 'x';
+        n += u_dec((int)var->yres, buf+n);
+        buf[n++] = '/';
+        n += u_dec((int)var->bits_per_pixel, buf+n);
+    }
+    buf[n++] = '\n';
+    fd = k_open("/dev/kmsg", O_WRONLY);
+    if (fd >= 0) {
+        k_write(fd, buf, (int)n);
+        k_close(fd);
+    }
+}
+
+static int drawable(const struct fb_var_screeninfo *var)
+{
+    int dimensions = (var->xres == PANEL_W && var->yres == PANEL_H) ||
+                     (var->xres == FB_W && var->yres == FB_H);
+    int rgb565 = var->green.offset == 5 && var->green.length == 6 &&
+                 var->red.length == 5 && var->blue.length == 5 &&
+                 ((var->red.offset == 11 && var->blue.offset == 0) ||
+                  (var->red.offset == 0 && var->blue.offset == 11));
+    return dimensions && (var->bits_per_pixel == 32 ||
+                          (var->bits_per_pixel == 16 && rgb565)) &&
+           var->xoffset + var->xres <= var->xres_virtual &&
+           var->yoffset + var->yres <= var->yres_virtual;
+}
+
 static int fb_open(int flip)
 {
     struct fb_var_screeninfo var;
     struct fb_fix_screeninfo fix;
     int fd = k_open("/dev/fb0", O_RDWR);
-    int landscape;
+    int landscape, rc;
 
-    if (fd < 0)
+    if (fd < 0) {
+        kmsg_fb("open fb0 failed", fd, 0);
         return 0;
-    if (k_ioctl(fd, FBIOGET_VSCREENINFO, &var) < 0 ||
-        k_ioctl(fd, FBIOGET_FSCREENINFO, &fix) < 0)
+    }
+    rc = k_ioctl(fd, FBIOGET_VSCREENINFO, &var);
+    if (rc < 0) {
+        kmsg_fb("GET var failed", rc, 0);
         goto fail;
-
-    landscape = var.xres == PANEL_W && var.yres == PANEL_H;
-    if ((!landscape && (var.xres != FB_W || var.yres != FB_H)) ||
-        (var.bits_per_pixel != 32 &&
-         (var.bits_per_pixel != 16 || var.green.offset != 5 ||
-          var.green.length != 6 || var.red.length != 5 || var.blue.length != 5 ||
-          !((var.red.offset == 11 && var.blue.offset == 0) ||
-            (var.red.offset == 0 && var.blue.offset == 11)))) ||
-        var.xoffset + var.xres > var.xres_virtual ||
-        var.yoffset + var.yres > var.yres_virtual)
+    }
+    if (!drawable(&var)) {
+        kmsg_fb("negotiating 480x800x32 from", 0, &var);
+        var.xres = FB_W;
+        var.yres = FB_H;
+        var.xres_virtual = FB_W;
+        var.yres_virtual = FB_H * 2;
+        var.xoffset = 0;
+        var.yoffset = 0;
+        var.bits_per_pixel = 32;
+        var.activate = FB_ACTIVATE_NOW;
+        rc = k_ioctl(fd, FBIOPUT_VSCREENINFO, &var);
+        if (rc < 0) {
+            kmsg_fb("PUT var failed", rc, &var);
+            goto fail;
+        }
+        rc = k_ioctl(fd, FBIOGET_VSCREENINFO, &var);
+        if (rc < 0) {
+            kmsg_fb("GET var after PUT failed", rc, 0);
+            goto fail;
+        }
+    }
+    rc = k_ioctl(fd, FBIOGET_FSCREENINFO, &fix);
+    if (rc < 0) {
+        kmsg_fb("GET fix failed", rc, &var);
         goto fail;
+    }
+    if (!drawable(&var)) {
+        kmsg_fb("unsupported returned geometry", 0, &var);
+        goto fail;
+    }
 
+    landscape = var.xres == PANEL_W;
     orientation = (landscape ? 0 : 1) + (flip ? 2 : 0);
     pixel_bytes = var.bits_per_pixel / 8u;
     fb_xoff = (int)var.xoffset;
@@ -497,18 +567,22 @@ static int fb_open(int flip)
     fb_len = fix.smem_len;
     if (fb_stride < (unsigned)(fb_xoff + fb_w) * pixel_bytes ||
         fb_len < fb_stride * (unsigned)(fb_yoff + fb_h - 1) +
-                 (unsigned)(fb_xoff + fb_w) * pixel_bytes)
+                 (unsigned)(fb_xoff + fb_w) * pixel_bytes) {
+        kmsg_fb("incompatible stride or mapping size", (int)fb_stride, &var);
         goto fail;
+    }
     swap_rb = var.red.offset == 0 && var.blue.offset != 0;
 
     fb = (unsigned char *)k_mmap2(fd, fb_len);
     /* mmap2 returns a small negative errno on failure. */
-    if ((int)fb < 0 && (int)fb > -4096) {
+    if (!fb || ((int)fb < 0 && (int)fb > -4096)) {
+        kmsg_fb("mmap failed", (int)fb, &var);
         fb = 0;
         goto fail;
     }
+    kmsg_fb("accepted orientation", orientation, &var);
     k_close(fd);
-    return fb != 0;
+    return 1;
 
 fail:
     k_close(fd);
@@ -527,8 +601,8 @@ static int run(const char *state_path, int flip)
     if (!fb_open(flip))
         return 0;
 
-    /* 4500 * 10 ms = 45 s, the backstop if the init does not kill us. */
-    for (iter = 0; iter < 4500; iter++) {
+    /* 450 polls × 100 ms gives a 45 s backstop. */
+    for (iter = 0; iter < 450; iter++) {
         char buf[96];
         int up, remain;
 
@@ -572,15 +646,13 @@ static int run(const char *state_path, int flip)
     return 0;
 }
 
-void _start(void)
+__attribute__((used, noinline, noreturn)) static void start_from_stack(unsigned *sp)
 {
-    unsigned *sp;
     int argc;
     char **argv;
     const char *state = "/bootstatus.state";
     int rc;
 
-    __asm__ volatile("mov %0, sp" : "=r"(sp));
     argc = (int)sp[0];
     argv = (char **)(sp + 1);
     if (argc > 1 && argv[1])
@@ -593,6 +665,12 @@ void _start(void)
     }
     for (;;)
         ;
+}
+
+__attribute__((naked)) void _start(void)
+{
+    __asm__ volatile("mov r0, sp\n"
+                     "b start_from_stack");
 }
 
 #endif

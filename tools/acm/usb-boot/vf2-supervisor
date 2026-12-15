@@ -326,8 +326,8 @@ start_power() {
 }
 
 start_overlay() {
-    rm -f "$st/overlay-exit" "$st/overlay-power"
-    ACM_STOCK_GAIN="$menu_gain" "$rt/run-overlay-game" "$overlay_name" >>/tmp/.game.log 2>&1 &
+    rm -f "$st/overlay-exit" "$st/overlay-power" "$st/daytona-steering.log"
+    ACM_STOCK_GAIN="$menu_gain" ACM_STEER_RECEIPT="$st/daytona-steering.log" "$rt/run-overlay-game" "$overlay_name" >>/tmp/.game.log 2>&1 &
     vf2_pid=$!
     state=GAME
     say "state GAME name=$overlay_name pid=$vf2_pid"
@@ -369,6 +369,11 @@ log_overlay_exit() {
         signal=0
         [ "$1" -le 128 ] || signal=$(("$1" - 128))
         say "$overlay_name exit rc=$1 signal=$signal cause=launcher-failure"
+    fi
+    if [ "$overlay_name" = DAYTONA ] && [ -s "$st/daytona-steering.log" ]; then
+        say "--- Daytona selection trace, last 768 samples ---"
+        tail -n 768 "$st/daytona-steering.log" >>"$log" 2>/dev/null || :
+        flush_log_copy || :
     fi
 }
 

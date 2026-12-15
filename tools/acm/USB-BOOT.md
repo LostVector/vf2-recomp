@@ -1127,3 +1127,19 @@ kernel and init do not change. The five-second fallback mounts
 `/dev/nandd` and calls `switch_root /tmp/nandd /sbin/init` if the Mini
 detects no mass-storage interface. To roll back, repeat the same approved
 sequence and supply `rollback-install_nandc_uRamdisk` at step 4.
+
+### Framebuffer fallback follow-up
+
+The R315 candidate replaces the boot-status renderer in the R311
+`nandc.img`. The stock init, fallback deadlines, and kernel stay the same.
+The renderer keeps valid 800×480 and 480×800 framebuffers. For inherited
+modes such as 1280×720, it requests 480×800×32 and verifies the resulting
+geometry and stride before drawing. Kernel logs include the accepted
+orientation or the failed operation. The candidate is offline-tested and
+has not been installed.
+
+| File in `build/daytona/r315/` | SHA-256 |
+| --- | --- |
+| `install_nandc_uRamdisk` | `332bdc08db27004be5350edccbd4e2f07f8359119c1015defa197e8c11fd7e0e` |
+| `nandc.img` | `7a28cd440d1da381762ebc0470508733481fa7981fffa6b0d1f979600adc0a96` |
+| `bootstatus` | `7ca75069c09d3d47084080f3b685cc4e878be1d7a0ad8ff6f846b61ad6dd1752` |

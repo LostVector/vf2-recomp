@@ -12,6 +12,7 @@
 #include "arm_cpu_samples.h"
 #include "guest_pc_profile.h"
 #include "acm_checkpoint.h"
+#include "acm_audio_telemetry.h"
 #include "gpu3d_snapshot.h"
 #include "../gpu/geometry_frame.h"
 #include "../gpu/render_size.h"
@@ -409,13 +410,29 @@ class audio {
     bool direct=false;
     unsigned long dropped=0,played=0,enqueued=0;
     uint64_t played_samples=0;
+    mutable long last_pcm_delay=-1;
+    mutable acm_audio_telemetry::clock::time_point pcm_delay_at{};
+
+    int recover(snd_pcm_sframes_t code, unsigned queued)
+    {
+        if(code!=-EPIPE&&code!=-ESTRPIPE)return snd_pcm_recover(pcm,code,1);
+        using clock=acm_audio_telemetry::clock;
+        const auto start=clock::now();
+        const auto frame=acm_audio_telemetry::current_frame();
+        const int result=snd_pcm_recover(pcm,code,1);
+        acm_audio_telemetry::record(start,clock::now(),frame,int(code),queued,
+                                    last_pcm_delay,pcm_delay_at,result);
+        return result;
+    }
     void drain(){
         for(;;){
             std::vector<int16_t> block;
+            unsigned queued=0;
             {
                 std::unique_lock<std::mutex> held(lock);
                 wake.wait(held,[&]{return quit||!queue.empty();});
                 if(quit)return;
+                queued=queue.size();
                 block=std::move(queue.front());queue.pop_front();
             }
             size_t at=0,frames=block.size()/2;
@@ -423,7 +440,7 @@ class audio {
                 snd_pcm_sframes_t n=snd_pcm_writei(pcm,block.data()+at*2,frames-at);
                 if(n<0){
                     if(n==-EPIPE)++underruns;
-                    if(snd_pcm_recover(pcm,n,1)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
+                    if(recover(n,queued)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
                     continue;
                 }
                 if(!n)break;at+=size_t(n);
@@ -516,11 +533,13 @@ public:
     snd_pcm_sframes_t queued_frames()const{
         snd_pcm_sframes_t delay=0;
         if(!pcm||snd_pcm_state(pcm)!=SND_PCM_STATE_RUNNING||snd_pcm_delay(pcm,&delay)<0)return -1;
+        last_pcm_delay=delay;
+        pcm_delay_at=acm_audio_telemetry::clock::now();
         return std::max<snd_pcm_sframes_t>(0,delay);
     }
     // A synchronous write from the caller's thread: in detached mode that is
     // the sound worker, which owns the core the device is serviced on.
-    void write_direct(const std::vector<int16_t> &block)
+    void write_direct(const std::vector<int16_t> &block,unsigned queued)
     {
         if(!pcm||block.empty())return;
         size_t at=0,frames=block.size()/2;
@@ -529,7 +548,7 @@ public:
             if(n<0){
                 ++recovery_epoch;
                 if(n==-EPIPE)++underruns;
-                if(snd_pcm_recover(pcm,n,1)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
+                if(recover(n,queued)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
                 continue;
             }
             if(!n)break;at+=size_t(n);
@@ -926,10 +945,12 @@ private:
         for (;;) {
             task next;
             bool backlog=false;
+            unsigned queued=0;
             {
                 std::unique_lock lock(mutex);
                 ready.wait(lock, [&] { return closing || failed || !queue.empty(); });
                 if (failed || queue.empty()) return;
+                queued=queue.size();
                 next = std::move(queue.front());
                 queue.pop_front();
                 backlog=!queue.empty();
@@ -954,7 +975,7 @@ private:
                 clip_sound.push_back({r106_clip::ns(begin),r106_clip::ns(synthesized),sound_cpu()-cpu_start});
             const uint64_t samples = machine.m_audio_out.size()/2;
             const uint64_t underruns_before = speaker.underruns;
-            if (audible) speaker.write_direct(machine.m_audio_out);
+            if (audible) speaker.write_direct(machine.m_audio_out,queued);
             if (trace_underruns && speaker.underruns != underruns_before)
                 std::fprintf(stderr, "UNDERRUN tick %llu game %llu\n",
                     (unsigned long long)(processed+1), (unsigned long long)machine.frame_number());
@@ -1275,6 +1296,7 @@ int main(int argc,char **argv){
     const bool tgp_state_probe=std::getenv("VF2_TGP_STATE_PROBE")!=nullptr;
     // Probe only: a sampler window per frame instead of one per report block.
     const bool sample_each_frame=std::getenv("VF2_CPU_SAMPLE_EACH_FRAME")!=nullptr;
+    acm_audio_telemetry audio_telemetry(std::getenv("ACM_AUDIO_RECEIPT"));
     std::unique_ptr<detached_sound> detached;
 #ifdef MODEL2_ORIGINAL
     model2a machine(std::move(roms),coverage_path.empty());
@@ -1700,6 +1722,8 @@ int main(int argc,char **argv){
         const int64_t frame_input_ns=(last_input_frame==f)?last_input_ns:0;
         auto phase=clock::now();
         const auto frame_start=phase;
+        audio_telemetry.begin(unsigned(f+1),frame_start);
+        unsigned audio_activity=0;
         if(sim_gap_trace){gap_row=sim_gap_row{};gap_row.tick=(long long)f+1;gap_row.fs=since(frame_start,gap_origin);}
         bool waited_for_worker=false;
         auto mark=[&](int i){auto now=clock::now();phase_ms[i]+=std::chrono::duration<double,std::milli>(now-phase).count();phase=now;};
@@ -2059,6 +2083,7 @@ int main(int argc,char **argv){
                 if(timing.enabled)timing.fence(2,gpu_queue.pending_status());
                 if(!gpu_queue.drain(gpu_slot,1,f)){std::fprintf(stderr,"Queued renderer drain failed\n");return 1;}
                 timing.mark(render_timing::prior_gpu);
+                audio_activity|=acm_audio_telemetry::upload;
                 if(canvas_ready&&!tile_gpu->upload()){std::fprintf(stderr,"Queued renderer upload failed\n");return 1;}
                 timing.mark(render_timing::tile_upload);
             }
@@ -2079,10 +2104,12 @@ int main(int argc,char **argv){
         // staged tiles are still uploaded: the staging ring is one frame deep,
         // and paint() is what draws them, not upload().
         if(render_repeat&&canvas_ready&&queued_gpu){
+            audio_activity|=acm_audio_telemetry::upload;
             if(!gpu_queue.drain(gpu_slot,2,f)||!tile_gpu->upload())return 1;
         }
         if(render_repeat)canvas_drawn=true;
         if(separate&&canvas_ready&&!canvas_drawn){
+            audio_activity|=acm_audio_telemetry::upload;
             if(queued_gpu&&(!gpu_queue.drain(gpu_slot,3,f)||!tile_gpu->upload()))return 1;
             next_simulation();uintptr_t target=reinterpret_cast<uintptr_t>(gpu->target_handle(gpu_slot));
             if(!tile_gpu->paint(0,target,true,true)||!tile_gpu->paint(1,target,true,false)||!tile_gpu->paint(2,target,true,false)){std::fprintf(stderr,"Tile canvas failed\n");return 1;}
@@ -2123,6 +2150,7 @@ int main(int argc,char **argv){
         timing.mark(render_timing::flush);
         if(capture_tick||frame_capture){
             std::vector<uint32_t> px(size_t(egl.width)*egl.height);std::vector<uint8_t> bytes(px.size()*4);
+            audio_activity|=acm_audio_telemetry::readback;
             glReadPixels(0,0,egl.width,egl.height,GL_RGBA,GL_UNSIGNED_BYTE,bytes.data());
             for(int y=0;y<egl.height;y++)for(int x=0;x<egl.width;x++){auto p=&bytes[(size_t(egl.height-1-y)*egl.width+x)*4];px[size_t(y)*egl.width+x]=0xff000000u|(uint32_t(p[0])<<16)|(uint32_t(p[1])<<8)|p[2];}
             if(capture_tick)capture_pixels=px;
@@ -2173,6 +2201,7 @@ int main(int argc,char **argv){
                 }
                 r165_self=clock::now()-now;
                 r165_total_warmed+=r165_cursor-first;
+                if(r165_cursor>first)audio_activity|=acm_audio_telemetry::preload;
                 if(r165_trace&&r165_cursor>first)
                     std::fprintf(stderr,"R165WARM %llu %zu %.6f\n",(unsigned long long)(f+1),
                                  r165_cursor-first,double(r165_self.count())/1e6);
@@ -2215,6 +2244,7 @@ int main(int argc,char **argv){
             ++presented;swapped=clock::now();timing.mark(render_timing::swap);
             if(sim_gap_trace)gap_row.sw=since(swapped,gap_origin);
         }
+        audio_telemetry.end(swapped,simulation_ns,audio_activity);
         if(r15_probe&&swapped!=clock::time_point{}){
             gpu_queue.note_swap(f,std::chrono::duration_cast<std::chrono::nanoseconds>(swapped.time_since_epoch()).count());
             std::fprintf(stderr,"R15 frame f=%llu cpu_us=%.1f\n",(unsigned long long)f,double(thread_cpu_ns()-probe_cpu_start)/1000.0);

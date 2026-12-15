@@ -43,9 +43,79 @@ protect_guardian() {
     fi
 }
 
+mbus_armed_at=
+
 cleanup_failure() {
     printf '%s cleanup failed: %s (rc=%s)\n' "$overlay_name" "$1" "$2" >&2
     result=67
+}
+
+# Attach existing device observations only after an audio event. Timestamps
+# are monotonic seconds (LCD guardian reports nanoseconds).
+audio_context() {
+    [ -s "$job/audio.log" ] || return 0
+    out=$st/audio-dropouts.log
+    {
+        printf '%s audio dropout telemetry\n' "$overlay_name"
+        cat "$job/audio.log"
+        if [ -r "$job/thermal" ]; then
+            awk '
+                FNR == NR { if ($1=="ACM_AUDIO") event[++n]=$2+0; next }
+                /^AUDIT / {
+                    for (i=1;i<=n;i++)
+                        if ($2<=event[i]+1 && $2+$3/1000>=event[i]-1)
+                            printf "ACM_AUDIO_CONTEXT %.6f clock %s\n",event[i],$0
+                    next
+                }
+                {
+                    split($0,fields,",")
+                    if (fields[2]!="active") next
+                    for (i=1;i<=n;i++) {
+                        d=fields[1]-event[i]
+                        if (d<0) d=-d
+                        if (!(i in distance) || d<distance[i]) {
+                            distance[i]=d
+                            nearest[i]=$0
+                        }
+                    }
+                }
+                END {
+                    for (i=1;i<=n;i++)
+                        if (i in nearest)
+                            printf "ACM_AUDIO_CONTEXT %.6f thermal offset_ms=%.0f %s\n",event[i],distance[i]*1000,nearest[i]
+                }
+            ' "$job/audio.log" "$job/thermal"
+        fi
+        if [ -r "$job/lcd.log" ]; then
+            awk '
+                FNR == NR { if ($1=="ACM_AUDIO") event[++n]=$2+0; next }
+                $1=="APPLY" || $1=="RESTORE" {
+                    t=$4/1000000000
+                    for (i=1;i<=n;i++)
+                        if (t>=event[i]-1 && t<=event[i]+1)
+                            printf "ACM_AUDIO_CONTEXT %.6f lcd %s\n",event[i],$0
+                }
+            ' "$job/audio.log" "$job/lcd.log"
+        fi
+        if [ -n "$mbus_armed_at" ]; then
+            awk -v t="$mbus_armed_at" '
+                $1=="ACM_AUDIO" && t>=$2-1 && t<=$2+1 {
+                    printf "ACM_AUDIO_CONTEXT %.6f mbus armed=%s\n",$2,t
+                }
+            ' "$job/audio.log"
+        fi
+        dmesg | awk '
+            FNR == NR { if ($1=="ACM_AUDIO") event[++n]=$2+0; next }
+            /XRUN|wait for reg load|Mali|LCD/ && /^\[/ {
+                line=$0
+                sub(/^\[[[:space:]]*/, "",line)
+                t=line+0
+                for (i=1;i<=n;i++)
+                    if (t>=event[i]-1 && t<=event[i]+1)
+                        printf "ACM_AUDIO_CONTEXT %.6f kernel %s\n",event[i],$0
+            }
+        ' "$job/audio.log" -
+    } >"$out"
 }
 
 cleanup() {
@@ -83,6 +153,7 @@ cleanup() {
         if [ -f "$job/thermal" ]; then
             temperature=$(awk -F, '$2=="active" && $3 ~ /^[0-9]+$/ {v=$3} END {print v==""?"unknown":v}' "$job/thermal")
         fi
+        audio_context || :
         for receipt in thermal mbus.log lcd.log; do
             if [ -f "$job/$receipt" ]; then
                 "$bb" cp "$job/$receipt" "$st/$overlay_name-$receipt" || :
@@ -90,7 +161,7 @@ cleanup() {
                 "$bb" tail -n 4 "$job/$receipt" >&2 || :
             fi
         done
-        "$bb" rm -f "$job/thermal" "$job/mbus.log" "$job/lcd.log" "$job/lease" "$job/done" "$job/pid" "$job/go" "$job/exit"
+        "$bb" rm -f "$job/thermal" "$job/mbus.log" "$job/lcd.log" "$job/lease" "$job/done" "$job/pid" "$job/go" "$job/exit" "$job/audio.log"
         "$bb" rmdir "$job" || cleanup_failure job-rmdir "$?"
     fi
     verify || cleanup_failure stock-verify "$?"
@@ -142,7 +213,7 @@ done
 
 (
     while [ ! -e "$job/go" ]; do "$bb" sleep 0.1; done
-    export ACM_EXIT_RECEIPT="$job/exit"
+    export ACM_EXIT_RECEIPT="$job/exit" ACM_AUDIO_RECEIPT="$job/audio.log"
     export ACM_STICK_CONTROLS=1 ALSA_CONFIG_PATH="$base/asound.conf" HOME=/tmp
     if [ "$overlay_name" = DAYTONA ]; then
         . "$base/daytona.env"
@@ -178,6 +249,7 @@ if [ "$overlay_name" = VF2 ]; then
         "$bb" sleep 0.2
     done
     [ -n "$armed" ] || exit 68
+    read -r mbus_armed_at _ </proc/uptime
 fi
 : > "$job/go"
 while kill -0 "$game" 2>/dev/null && kill -0 "$watch" 2>/dev/null && { [ -z "$qos" ] || kill -0 "$qos" 2>/dev/null; }; do

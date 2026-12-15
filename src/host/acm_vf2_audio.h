@@ -18,13 +18,29 @@ class audio {
     bool direct=false;
     unsigned long dropped=0,played=0,enqueued=0;
     uint64_t played_samples=0;
+    mutable long last_pcm_delay=-1;
+    mutable acm_audio_telemetry::clock::time_point pcm_delay_at{};
+
+    int recover(snd_pcm_sframes_t code, unsigned queued)
+    {
+        if(code!=-EPIPE&&code!=-ESTRPIPE)return snd_pcm_recover(pcm,code,1);
+        using clock=acm_audio_telemetry::clock;
+        const auto start=clock::now();
+        const auto frame=acm_audio_telemetry::current_frame();
+        const int result=snd_pcm_recover(pcm,code,1);
+        acm_audio_telemetry::record(start,clock::now(),frame,int(code),queued,
+                                    last_pcm_delay,pcm_delay_at,result);
+        return result;
+    }
     void drain(){
         for(;;){
             std::vector<int16_t> block;
+            unsigned queued=0;
             {
                 std::unique_lock<std::mutex> held(lock);
                 wake.wait(held,[&]{return quit||!queue.empty();});
                 if(quit)return;
+                queued=queue.size();
                 block=std::move(queue.front());queue.pop_front();
             }
             size_t at=0,frames=block.size()/2;
@@ -32,7 +48,7 @@ class audio {
                 snd_pcm_sframes_t n=snd_pcm_writei(pcm,block.data()+at*2,frames-at);
                 if(n<0){
                     if(n==-EPIPE)++underruns;
-                    if(snd_pcm_recover(pcm,n,1)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
+                    if(recover(n,queued)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
                     continue;
                 }
                 if(!n)break;at+=size_t(n);
@@ -134,6 +150,8 @@ public:
     {
         snd_pcm_sframes_t delay=0;
         if(snd_pcm_delay(pcm,&delay)<0)return {};
+        last_pcm_delay=delay;
+        pcm_delay_at=acm_audio_telemetry::clock::now();
         static const snd_pcm_sframes_t reserve=[] {
             const char *value=std::getenv("VF2_SOUND_RESERVE_MS");
             const int ms=value?std::clamp(std::atoi(value),30,120):40;
@@ -145,7 +163,7 @@ public:
 #endif
     // A synchronous write from the caller's thread: in detached mode that is
     // the sound worker, which owns the core the device is serviced on.
-    void write_direct(const std::vector<int16_t> &block)
+    void write_direct(const std::vector<int16_t> &block,unsigned queued)
     {
         if(!pcm||block.empty())return;
         size_t at=0,frames=block.size()/2;
@@ -153,7 +171,7 @@ public:
             snd_pcm_sframes_t n=snd_pcm_writei(pcm,block.data()+at*2,frames-at);
             if(n<0){
                 if(n==-EPIPE)++underruns;
-                if(snd_pcm_recover(pcm,n,1)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
+                if(recover(n,queued)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
                 continue;
             }
             if(!n)break;at+=size_t(n);
@@ -334,6 +352,7 @@ private:
         for (;;) {
             task next{};
             bool refill = false;
+            unsigned queued=0;
             {
                 std::unique_lock lock(mutex);
                 const auto has_work = [&] { return failed || closing || !queue.empty(); };
@@ -348,6 +367,7 @@ private:
                 if (!refill) {
                     ready.wait(lock, has_work);
                     if (failed || queue.empty()) return;
+                    queued=queue.size();
                     next = std::move(queue.front());
                     queue.pop_front();
                 }
@@ -366,7 +386,7 @@ private:
             }
             const auto synthesized = clock::now();
             const uint64_t samples = machine.m_audio_out.size()/2;
-            if (audible) speaker.write_direct(machine.m_audio_out);
+            if (audible) speaker.write_direct(machine.m_audio_out,queued);
             const auto written = clock::now();
             if(pcm_proof)for(int16_t value:machine.m_audio_out){
                 const uint16_t sample=uint16_t(value);

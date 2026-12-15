@@ -326,7 +326,7 @@ start_power() {
 }
 
 start_overlay() {
-    rm -f "$st/overlay-exit" "$st/overlay-power" "$st/daytona-steering.log"
+    rm -f "$st/overlay-exit" "$st/overlay-power" "$st/daytona-steering.log" "$st/audio-dropouts.log"
     ACM_STOCK_GAIN="$menu_gain" ACM_STEER_RECEIPT="$st/daytona-steering.log" "$rt/run-overlay-game" "$overlay_name" >>/tmp/.game.log 2>&1 &
     vf2_pid=$!
     state=GAME
@@ -369,6 +369,10 @@ log_overlay_exit() {
         signal=0
         [ "$1" -le 128 ] || signal=$(("$1" - 128))
         say "$overlay_name exit rc=$1 signal=$signal cause=launcher-failure"
+    fi
+    if [ -s "$st/audio-dropouts.log" ]; then
+        cat "$st/audio-dropouts.log" >>"$log" || say "unable to append audio telemetry"
+        flush_log_copy || say "unable to save audio telemetry to stick"
     fi
     if [ "$overlay_name" = DAYTONA ] && [ -s "$st/daytona-steering.log" ]; then
         say "--- Daytona selection trace ---"

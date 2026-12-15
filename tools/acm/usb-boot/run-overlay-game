@@ -37,8 +37,14 @@ protect_guardian() {
     fi
 }
 
+cleanup_failure() {
+    printf '%s cleanup failed: %s (rc=%s)\n' "$overlay_name" "$1" "$2" >&2
+    result=67
+}
+
 cleanup() {
     result=$?
+    printf '%s launcher status before cleanup: %s\n' "$overlay_name" "$result" >&2
     trap - EXIT
     trap '' HUP INT TERM
     if [ -n "$game" ]; then
@@ -49,28 +55,31 @@ cleanup() {
     fi
     if [ -n "$watch" ]; then
         : > "$job/done"
-        wait "$watch" || result=67
+        wait "$watch" || cleanup_failure clock-watch "$?"
     fi
-    if [ -n "$qos" ]; then wait "$qos" || result=67; fi
+    if [ -n "$qos" ]; then wait "$qos" || cleanup_failure mbus-guardian "$?"; fi
     if [ -n "$job" ]; then
         # The LCD guardian is a child of the game and restores after game death.
         for attempt in 1 2 3 4 5 6 7 8 9 10; do
             if "$base/lcd-guardian" verify && "$base/mbus-guardian" verify; then break; fi
             "$bb" sleep 0.2
         done
-        "$base/lcd-guardian" verify && "$base/mbus-guardian" verify || result=67
+        "$base/lcd-guardian" verify || cleanup_failure lcd-verify "$?"
+        "$base/mbus-guardian" verify || cleanup_failure mbus-verify "$?"
     fi
     if [ -n "$job" ]; then
         for receipt in thermal mbus.log lcd.log; do
             if [ -f "$job/$receipt" ]; then
                 "$bb" cp "$job/$receipt" "$st/$overlay_name-$receipt" || :
+                printf '%s %s tail:\n' "$overlay_name" "$receipt" >&2
+                "$bb" tail -n 4 "$job/$receipt" >&2 || :
             fi
         done
         "$bb" rm -f "$job/thermal" "$job/mbus.log" "$job/lcd.log" "$job/lease" "$job/done" "$job/pid" "$job/go"
-        "$bb" rmdir "$job" || result=67
+        "$bb" rmdir "$job" || cleanup_failure job-rmdir "$?"
     fi
-    verify || result=67
-    "$bb" rmdir "$lock" || result=67
+    verify || cleanup_failure stock-verify "$?"
+    "$bb" rmdir "$lock" || cleanup_failure lock-rmdir "$?"
     exit "$result"
 }
 trap cleanup EXIT

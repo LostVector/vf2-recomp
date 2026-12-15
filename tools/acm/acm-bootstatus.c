@@ -49,6 +49,15 @@ static unsigned fb_stride;
 static int fb_w = FB_W;
 static int fb_h = FB_H;
 static int fb_yoff;
+static u32 canvas[PANEL_H][PANEL_W];
+
+#define TIMER_X 64
+#define TIMER_Y 343
+#define TIMER_W 122
+#define TIMER_H 46
+#define BAR_Y 401
+#define BAR_W (PANEL_W - 2 * TIMER_X)
+#define BAR_H 5
 static int swap_rb;
 static unsigned pixel_bytes = 4;
 static int fb_xoff;
@@ -122,16 +131,24 @@ static void panel_to_fb(int x, int y, int *px, int *py)
 
 static void put_px(int x, int y, u32 color)
 {
-    int px, py;
-    unsigned off;
+    if (x >= 0 && x < PANEL_W && y >= 0 && y < PANEL_H)
+        canvas[y][x] = native_color(color);
+}
 
-    if (x < 0 || x >= PANEL_W || y < 0 || y >= PANEL_H)
-        return;
-    panel_to_fb(x, y, &px, &py);
-    if (px < 0 || px >= fb_w || py < 0 || py >= fb_h)
-        return;
-    off = (unsigned)(fb_yoff + py) * fb_stride + (unsigned)(fb_xoff + px) * pixel_bytes;
-    store_color(off, native_color(color));
+/* Copy completed pixels. Never erase the visible framebuffer. */
+__attribute__((noinline)) static void copy_rect(int x, int y, int w, int h)
+{
+    int xx, yy;
+    for (yy = y; yy < y+h; yy++) {
+        for (xx = x; xx < x+w; xx++) {
+            int px, py;
+            unsigned off;
+            panel_to_fb(xx, yy, &px, &py);
+            off = (unsigned)(fb_yoff + py) * fb_stride +
+                  (unsigned)(fb_xoff + px) * pixel_bytes;
+            store_color(off, canvas[yy][xx]);
+        }
+    }
 }
 
 static void fill_rect(int x, int y, int w, int h, u32 color)
@@ -141,18 +158,6 @@ static void fill_rect(int x, int y, int w, int h, u32 color)
     for (yy = 0; yy < h; yy++)
         for (xx = 0; xx < w; xx++)
             put_px(x + xx, y + yy, color);
-}
-
-static void clear_screen(u32 color)
-{
-    u32 v = native_color(color);
-    int y, x;
-
-    for (y = 0; y < fb_h; y++) {
-        unsigned off = (unsigned)(fb_yoff + y) * fb_stride + (unsigned)fb_xoff * pixel_bytes;
-        for (x = 0; x < fb_w; x++)
-            store_color(off + (unsigned)x * pixel_bytes, v);
-    }
 }
 
 static u32 blend(u32 fg, unsigned alpha)
@@ -193,7 +198,7 @@ static void draw_label(int x, int y, const struct boot_label *label, u32 fg)
     }
 }
 
-static void draw_screen(const char *phase, int deadline, int up_tenths)
+static void draw_static(const char *phase)
 {
     int wait = s_eq(phase, "wait");
     int disk = s_eq(phase, "disk");
@@ -205,25 +210,34 @@ static void draw_screen(const char *phase, int deadline, int up_tenths)
     const struct boot_label *sub = wait ? &boot_fallback : disk ? &boot_detected :
                                   usb ? &boot_loading : stock_disk ? &boot_timeout :
                                   stock ? &boot_stock : 0;
-    const int x = 64, total = (wait ? 5 : 30) * 10;
-    int remain = deadline * 10 - up_tenths;
 
-    if (remain < 0) remain = 0;
-    if (remain > total) remain = total;
-    clear_screen(BG);
-    fill_rect(x, 58, 24, 4, ACCENT);
-    draw_label(x + 38, 49, &boot_brand, DIM);
-    draw_label(x, 153, heading, FG);
-    if (sub) draw_label(x, 249, sub, DIM);
-    if (wait || disk) {
-        int seconds = (remain + 9) / 10;
-        const int width = PANEL_W - 2 * x;
-        draw_label(x, 343, boot_digits[seconds / 10], FG);
-        draw_label(x + 30, 343, boot_digits[seconds % 10], FG);
-        draw_label(x + 68, 358, &boot_seconds, DIM);
-        fill_rect(x, 401, width, 5, BARBG);
-        fill_rect(x, 401, width * (total - remain) / total, 5, ACCENT);
-    }
+    fill_rect(0, 0, PANEL_W, PANEL_H, BG);
+    fill_rect(TIMER_X, 58, 24, 4, ACCENT);
+    draw_label(TIMER_X + 38, 49, &boot_brand, DIM);
+    draw_label(TIMER_X, 153, heading, FG);
+    if (sub) draw_label(TIMER_X, 249, sub, DIM);
+}
+
+static int countdown_total(const char *phase)
+{
+    return s_eq(phase, "wait") ? 50 : s_eq(phase, "disk") ? 300 : 0;
+}
+
+static void draw_countdown(int remain, int total)
+{
+    int seconds = (remain + 9) / 10;
+    fill_rect(TIMER_X, TIMER_Y, TIMER_W, TIMER_H, BG);
+    draw_label(TIMER_X, TIMER_Y, boot_digits[seconds / 10], FG);
+    draw_label(TIMER_X + 30, TIMER_Y, boot_digits[seconds % 10], FG);
+    draw_label(TIMER_X + 68, 358, &boot_seconds, DIM);
+    fill_rect(TIMER_X, BAR_Y, BAR_W, BAR_H, BARBG);
+    fill_rect(TIMER_X, BAR_Y, BAR_W * (total - remain) / total, BAR_H, ACCENT);
+}
+
+static void copy_countdown(void)
+{
+    copy_rect(TIMER_X, TIMER_Y, TIMER_W, TIMER_H);
+    copy_rect(TIMER_X, BAR_Y, BAR_W, BAR_H);
 }
 
 #ifdef BOOTSTATUS_HOST_TEST
@@ -273,7 +287,10 @@ int main(int argc, char **argv)
         fb_yoff = 0;
         if (!fb)
             return 1;
-        draw_screen(argv[2], deadline, up);
+        int total = countdown_total(argv[2]);
+        draw_static(argv[2]);
+        if (total) draw_countdown(remain < 0 ? 0 : remain > total ? total : remain, total);
+        copy_rect(0, 0, PANEL_W, PANEL_H);
         write_ppm(argv[5]);
         free(fb);
         fb = 0;
@@ -508,6 +525,53 @@ static int drawable(const struct fb_var_screeninfo *var)
            var->yoffset + var->yres <= var->yres_virtual;
 }
 
+static int fb_fd = -1;
+static int front_page, double_buffered, wait_vsync = 1;
+static unsigned page_generation[2];
+static struct fb_var_screeninfo pan_mode;
+
+static int page_fits(int yoff)
+{
+    return (unsigned)yoff + (unsigned)fb_h <= pan_mode.yres_virtual &&
+           fb_stride * (unsigned)(yoff + fb_h - 1) +
+           (unsigned)(fb_xoff + fb_w) * pixel_bytes <= fb_len;
+}
+
+static void present(unsigned generation)
+{
+    int target = double_buffered ? front_page ^ 1 : 0;
+    int rc, vblank = 0;
+    fb_yoff = double_buffered ? target * fb_h : (int)pan_mode.yoffset;
+    if (page_generation[target] != generation)
+        copy_rect(0, 0, PANEL_W, PANEL_H);
+    else
+        copy_countdown();
+    page_generation[target] = generation;
+    if (!double_buffered)
+        return;
+
+    if (wait_vsync) {
+        rc = k_ioctl(fb_fd, 0x40044620, &vblank); /* FBIO_WAITFORVSYNC */
+        if (rc < 0) wait_vsync = 0;
+    }
+    pan_mode.yoffset = (unsigned)fb_yoff;
+    pan_mode.activate = FB_ACTIVATE_VBL;
+    rc = k_ioctl(fb_fd, FBIOPAN_DISPLAY, &pan_mode);
+    if (rc >= 0) {
+        front_page = target;
+        return;
+    }
+    kmsg_fb("pan unavailable; using dirty rectangles", rc, &pan_mode);
+    double_buffered = 0;
+    fb_yoff = front_page * fb_h;
+    pan_mode.yoffset = (unsigned)fb_yoff;
+    if (page_generation[front_page] != generation)
+        copy_rect(0, 0, PANEL_W, PANEL_H);
+    else
+        copy_countdown();
+    page_generation[0] = generation;
+}
+
 static int fb_open(int flip)
 {
     struct fb_var_screeninfo var;
@@ -581,7 +645,15 @@ static int fb_open(int flip)
         goto fail;
     }
     kmsg_fb("accepted orientation", orientation, &var);
-    k_close(fd);
+    fb_fd = fd;
+    for (unsigned i = 0; i < sizeof var; ++i)
+        ((volatile unsigned char *)&pan_mode)[i] = ((unsigned char *)&var)[i];
+    if (fix.ypanstep && fb_h % fix.ypanstep == 0 &&
+        (fb_yoff == 0 || fb_yoff == fb_h) && page_fits(0) && page_fits(fb_h)) {
+        double_buffered = 1;
+        front_page = fb_yoff == fb_h;
+    }
+    kmsg_fb("page flip enabled", double_buffered, &var);
     return 1;
 
 fail:
@@ -592,16 +664,17 @@ fail:
 static int run(const char *state_path, int flip)
 {
     char phase[32] = "wait";
-    char last_phase[32] = "";
+    char last_phase[32];
+    last_phase[0] = 0;
     int deadline = 5;
     int last_remain = -1;
-    int drawn = 0;
+    unsigned generation = 0;
     int iter;
 
     if (!fb_open(flip))
         return 0;
 
-    /* 450 polls × 100 ms gives a 45 s backstop. */
+    /* 450 polls Ã— 100 ms gives a 45 s backstop. */
     for (iter = 0; iter < 450; iter++) {
         char buf[96];
         int up, remain;
@@ -622,27 +695,33 @@ static int run(const char *state_path, int flip)
         up = uptime_tenths();
         if (up < 0)
             up = 0;
-        remain = deadline * 10 - up;
-        if (remain < 0)
-            remain = 0;
-        if (!s_eq(phase, last_phase) || remain != last_remain) {
-            draw_screen(phase, deadline, up);
-            {
+        {
+            int phase_changed = !s_eq(phase, last_phase);
+            int total = countdown_total(phase);
+            remain = total ? deadline * 10 - up : 0;
+            if (remain < 0) remain = 0;
+            if (remain > total) remain = total;
+
+            if (phase_changed) {
                 unsigned i = 0;
+                draw_static(phase);
+                ++generation;
                 while (phase[i] && i + 1 < sizeof last_phase) {
                     last_phase[i] = phase[i];
                     i++;
                 }
                 last_phase[i] = 0;
             }
-            last_remain = remain;
-            if (!drawn) {
-                drawn = 1;
-                kmsg_first_draw(uptime_tenths());
+            if (phase_changed || remain != last_remain) {
+                if (total) draw_countdown(remain, total);
+                present(generation);
+                if (last_remain < 0) kmsg_first_draw(up);
+                last_remain = remain;
             }
         }
         k_sleep_ms(100);
     }
+    k_close(fb_fd);
     return 0;
 }
 

@@ -917,15 +917,15 @@ problem; the console marker line gives the `rc` values.
   applies that value after opening PCM. The restarted stock menu restores its
   own volume and the stock audio service retains control of speaker routing.
 
-Daytona ramps steering 8 ADC units per tick when held, returns toward centre
-at 24 units per tick on release, and crosses toward centre at 32 units per
-tick during reversal. Circuit selection repeats after 24 ticks and then
-every 12 ticks. The virtual wheel holds 128, 160, or 224 while the physical
-stick is released, depending on the selected course. Transmission uses
-128 for Automatic and 224 for Manual. Set
-`DAYTONA_PANEL_STEER=0` in the runtime environment to use the old mapping, or
-set it to 1 through 24 to change the held steering ramp. Scripted replays use
-the original mapping.
+Daytona's digital steering uses a Saturn-derived response in races. The
+virtual wheel eases toward full lock, then a small dead zone and a second
+filter smooth the output. Releasing the stick recentres the virtual wheel
+while the filter settles. Circuit and transmission selection still repeat
+after 24 ticks and then every 12 ticks. The virtual wheel holds 128, 160, or
+224 for the selected course, and 128 for Automatic or 224 for Manual.
+Set `DAYTONA_PANEL_STEER=0` to use the original arcade keyboard mapping, or
+set it to 1 through 24 to use the previous linear race ramp at that step size.
+Scripted replays use the original mapping.
 
 The launcher records exit status, signal, cause, and temperature, when
 available. The game reports clean exits and requested signals. The launcher

@@ -536,7 +536,7 @@ object, relinks over the existing objects, and strips. Inputs and outputs are
 archived outside git:
 
 ```
-C:/Users/rkuo/orca/archives/vf2-recomp/acm-detached-sound2-20261126/
+<archive>/acm-detached-sound2-20261126/
   vf2-acm-stock-menu        5504116 bytes
     sha256 97cdff23367f72301ee18ec5d6c106fed1879d60a397d62854c156098f7973f8
   acm_main-stock-menu.cpp   103534 bytes

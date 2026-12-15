@@ -88,6 +88,17 @@ The Mini starts a Manual race in first gear and changes one gear per press.
 Start retains the arcade Start input on every screen. The view changes when
 Start is released during a race, provided Coin was never held with it.
 Accelerate confirms the course and transmission screens.
+
+During races the built-in digital pedals use the Saturn '95 accumulators
+from [Hornet at 8073a5e, f_0602fda4 and f_0602eff0](https://github.com/danisandoval/Hornet/blob/8073a5e324ad006b8967e2b999986914c4092212/src/game/code_0602f.cpp).
+At 20 Hz the original throttle rises by 10 and jumps to 184 at 160.
+Release subtracts one per update above 176, then multiplies by 15/16
+and snaps to 56 below 111. Brake rises by 40 and halves on release down
+to 56. At the arcade tick rate the additive rates scale by elapsed 20 Hz
+ticks and the decay factors use the same fractional exponent. Throttle
+56?184 and brake 56?152 map linearly to arcade ADC 0x20?0xe0, with
+brake pressure above 152 saturated at the ADC. Set
+`DAYTONA_PANEL_PEDALS=legacy` for the prior +18/-24 ADC ramp.
 The built-in evdev codes are recorded in [Launcher Integration](LAUNCHER-INTEGRATION.md).
 The [Astro City Mini panel layout](https://docs.joypad.ai/core/buttons/#controller-layout-classification)
 places C at top right. The other right-column control reports Z in the built-in evdev map.

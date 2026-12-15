@@ -207,6 +207,7 @@ public:
 #include "acm_stock_gain.h"
 #ifdef MODEL2_ORIGINAL
 #include "daytona_panel_steering.h"
+#include "daytona_panel_pedals.h"
 #endif
 
 static void step_panel_volume(int steps){
@@ -1589,6 +1590,7 @@ int main(int argc,char **argv){
     int steering=0x80, accelerator=0x20, brake=0x20;
     const bool cabinet_steering=std::getenv("DAYTONA_STOCK_OVERLAY")&&scriptpath.empty();
     daytona_panel_steering panel_steering;
+    daytona_panel_pedals panel_pedals(std::chrono::duration<float>(tick_period).count());
     const char *steering_receipt=std::getenv("ACM_STEER_RECEIPT");
     std::unique_ptr<FILE,decltype(&std::fclose)> steering_log(
         cabinet_steering&&steering_receipt?std::fopen(steering_receipt,"w"):nullptr,&std::fclose);
@@ -1670,9 +1672,6 @@ int main(int argc,char **argv){
         script.apply(frame,scripted);
         machine.m_in0=held[0]&scripted[0];machine.m_in1=held[1]&scripted[1];machine.m_in2=held[2]&scripted[2];machine.m_sw=held[3]&scripted[3];
 #ifdef MODEL2_ORIGINAL
-        const auto pedal=[&](int value,unsigned bit){
-            return std::clamp(value+((machine.m_in2&bit)?-24:18),0x20,0xe0);
-        };
         const int direction=bool(machine.m_in2&1)-bool(machine.m_in2&2);
         if(cabinet_steering){
             const unsigned mode=ram[0x10a0], screen=ram[0x3002], cursor=ram[0x1468];
@@ -1694,8 +1693,8 @@ int main(int argc,char **argv){
             }
             last_logged_selection_mode=mode==18;
         }else steering=daytona_panel_steering::legacy(steering,direction);
-        accelerator=pedal(accelerator,4);
-        brake=pedal(brake,8);
+        panel_pedals.update(accelerator,brake,!(machine.m_in2&4),!(machine.m_in2&8),
+                            cabinet_steering&&racing);
         machine.m_driving_analog={uint8_t(steering),uint8_t(accelerator),uint8_t(brake)};
         if(cabinet_steering&&racing&&!manual)machine.m_driving_gear=0;
         for(unsigned gear=0;gear<=4;++gear)if(!(machine.m_sw&(1<<gear)))machine.m_driving_gear=gear;

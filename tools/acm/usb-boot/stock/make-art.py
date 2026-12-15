@@ -23,7 +23,9 @@ Measured from the stock set (ID 1 and friends):
   font gives 288, so the row is condensed to 0.91 horizontally.
 * The detail text block (lang/N/game_details_low_NN.png) is white text with
   a blue (0,90,255) glow on transparent; four lines, first cap top y=28,
-  line pitch about 36 px, left edge x=93.
+  26 px Source Han Sans JP Bold, with a 36 px line pitch. Native labels
+  start at x=105 in English and x=156 in the other languages. A fixed colon
+  and value column start at x=261 and x=278. The panel has four fields.
 * Everything else is a screenshot or hardware diagram, also transparent.
 
 The screenshot and control-panel slots cannot be reproduced without copying
@@ -87,18 +89,15 @@ ROW_LEFT = 46
 ROW_TOP = 9
 ROW_CONDENSE = 0.91
 
-# Stock detail-block metrics.
-INFO_CAP = 22
-INFO_LEFT = 93
-INFO_FIRST_TOP = 28
-INFO_PITCH = 36
-
-INFO_LINES = [
-    ("Copyright", "SEGA"),
-    ("Release", "1994"),
-    ("PCB", "MODEL2A"),
-    ("Game genre", "Fighting"),
-]
+# Language IDs and the detail panel's four fixed fields.
+DETAIL_LABELS = (
+    ("著作", "稼働", "基板", "ジャンル"),
+    ("Copyright", "Release", "PCB", "Game genre"),
+    ("版權", "發行", "系統", "遊戲類型"),
+    ("版权", "发行", "系统", "游戏类型"),
+)
+FIGHTING = ("格闘", "Fighting", "格鬥", "格斗")
+RACING = ("レース", "Race", "競速", "竞速")
 
 FONT_CANDIDATES = [
     Path("usr/astro/datas/SourceHanSansJP-Bold.otf"),
@@ -202,14 +201,46 @@ def title_row(path: Path, size: tuple[int, int], font: Path) -> None:
     canvas.save(path, "PNG")
 
 
-def detail_block(path: Path, size: tuple[int, int], font: Path) -> None:
-    canvas = Image.new("RGBA", size, TRANSPARENT)
-    top = INFO_FIRST_TOP
-    for label, value in INFO_LINES:
-        glow_text(canvas, f"{label} : {value}", font, INFO_CAP, INFO_LEFT, top)
-        top += INFO_PITCH
-    path.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(path, "PNG")
+def detail_block(
+    size: tuple[int, int], font: Path, language: int, values: tuple[str, ...]
+) -> Image.Image:
+    """Render the four native detail fields in their fixed columns."""
+    mask = Image.new("L", size)
+    text = ImageDraw.Draw(mask)
+    face = ImageFont.truetype(str(font), 26)
+    label_left = 105 if language == 1 else 156
+    # The stock JP font does not contain these Simplified Chinese glyphs.
+    # Noto Sans CJK is the corresponding Source Han Sans design.
+    fallback = None
+    if language == 3:
+        fonts = Path(__file__).resolve().parents[4] / "assets" / "fonts"
+        fallback = ImageFont.truetype(str(fonts / "NotoSansSC-Bold.ttf"), 26)
+
+    def draw_line(x: int, baseline: int, word: str) -> None:
+        if fallback is None or not any(c in "发统戏竞" for c in word):
+            text.text((x, baseline), word, fill=255, font=face, anchor="ls")
+            return
+        for character in word:
+            glyph_font = fallback if character in "发统戏竞" else face
+            text.text((x, baseline), character, fill=255, font=glyph_font, anchor="ls")
+            x += round(glyph_font.getlength(character))
+
+    for row, (label, value) in enumerate(zip(DETAIL_LABELS[language], values, strict=True)):
+        baseline = 50 + 36 * row
+        draw_line(label_left, baseline, label)
+        text.text((261, baseline + 1), ":", fill=255, font=face, anchor="ls")
+        draw_line(279 if row == 1 else 278, baseline, value)
+
+    outline = mask.filter(ImageFilter.MaxFilter(3))
+    halo = Image.new("RGBA", size, GLOW)
+    halo.putalpha(outline.filter(ImageFilter.GaussianBlur(6)))
+    edge = Image.new("RGBA", size, (0, 102, 255, 255))
+    edge.putalpha(outline)
+    ink = Image.new("RGBA", size, PAPER)
+    ink.putalpha(mask)
+    halo.alpha_composite(edge)
+    halo.alpha_composite(ink)
+    return halo
 
 
 def title_card(path: Path, size: tuple[int, int], font: Path) -> None:
@@ -228,14 +259,15 @@ def title_card(path: Path, size: tuple[int, int], font: Path) -> None:
 
 
 def main() -> None:
-    global LABEL, INFO_LINES
+    global LABEL
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--font", help="path to SourceHanSansJP-Bold.otf")
     parser.add_argument("--daytona", action="store_true", help="generate the Daytona ID 51 placeholders")
+    parser.add_argument("--details-only", action="store_true", help="regenerate only the text panels")
     args = parser.parse_args()
     if args.daytona:
         LABEL = "DAYTONA USA"
-        INFO_LINES = (("Game", "DAYTONA USA"), ("Genre", "Racing"), ("Players", "1"), ("Controls", "Start + Coin hold to quit"))
+
     font = find_font(args.font)
     print("font:", font)
 
@@ -243,11 +275,16 @@ def main() -> None:
     for name, size in SIZES.items():
         if args.daytona:
             name = name.replace("_050", "_051").replace("title_50.png", "title_51.png")
+        if args.details_only and "game_details_low" not in name:
+            continue
         target = here / name
         if name.endswith(("title_50.png", "title_51.png")):
             title_row(target, size, font)
         elif "game_details_low" in name:
-            detail_block(target, size, font)
+            language = int(target.parent.name)
+            pcb = "MODEL2" if args.daytona else "MODEL2A"
+            genre = (RACING if args.daytona else FIGHTING)[language]
+            detail_block(size, font, language, ("©SEGA", "1994", pcb, genre)).save(target)
         else:
             title_card(target, size, font)
         print(name, size)

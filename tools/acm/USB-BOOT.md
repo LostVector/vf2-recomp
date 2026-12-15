@@ -1103,3 +1103,27 @@ power switch still did not power off; see the diagnostic payload above.
   release setting.
 - Decide whether to keep the `--capture` frame for release builds; it is here
   to diagnose the first boot.
+
+### Arcade menu boot status install and rollback
+
+The redesigned boot status is built offline from commit `42a4f5a` and
+packaged in `build/daytona/r311/`. Use the previously approved
+[nandc-only FEL sequence](#executed-run-december-6-2026-2151-pst-early-exit-nandc)
+with this directory's `install_nandc_uRamdisk` for step 4. Verify the
+installer hash before transferring it. The installer has no `nandb.img` and
+its init writes only `/dev/nandc`. It requires the prepared stick in 2P.
+
+| File | SHA-256 |
+| --- | --- |
+| `nandc.img` | `f569e857b2547816d0823ec59fdc0ec5e59599db5527c034ab1f1ba035c8fb5a` |
+| `install_nandc_uRamdisk` | `b053e3d087c628eb671900c7593132d13a25f2a3dda4e009ee75210061d6bb0e` |
+| `bootstatus` | `41e2fa2eb6309cf1038a0d214e1828fad0972f753e4c38efb7f4157f870d1da9` |
+| `rollback-install_nandc_uRamdisk` (December 8) | `8a21aee9b195a553d4a3144b6566415e6ce4cb17ea4205b80f4aa565cbd14d18` |
+| `rollback-nandc.img` (December 8) | `0ab1d2cbdd6c9bfb31308955f4971cde9bec1f7f333d7aca613f1c813c4bfa87` |
+
+The FAT has 26,624 bytes free. The ramdisk readback differs from the
+December 8 boot-status ramdisk only in the `bootstatus` executable. The
+kernel and init do not change. The five-second fallback mounts
+`/dev/nandd` and calls `switch_root /tmp/nandd /sbin/init` if the Mini
+detects no mass-storage interface. To roll back, repeat the same approved
+sequence and supply `rollback-install_nandc_uRamdisk` at step 4.

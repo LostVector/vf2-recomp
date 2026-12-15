@@ -44,10 +44,11 @@ public:
     debounce_state debounce() const { return {choice,held,repeat,centered,opposite}; }
 
     // 0 = driving, 1 = circuit, 2 = transmission.
-    int apply(int value,int direction,int menu,bool both=false){
-        if(!ramp)return legacy(value,direction);
+    int apply(int value,int direction,int menu,bool both=false,unsigned cursor=0){
         if(menu!=previous_menu){
-            choice=repeat=centered=opposite=0;
+            // The guest can already have a cursor when a selector opens.
+            choice=menu?int(std::min(cursor,menu==1?2u:1u)):0;
+            repeat=centered=opposite=0;
             held=direction;
             wheel=output=0.0f;
             previous_menu=menu;
@@ -87,6 +88,7 @@ public:
             // wheel at the chosen item until the guest confirms the course.
             return limits[menu==2?choice*2:choice];
         }
+        if(!ramp)return legacy(value,direction);
         if(ramp<0)return digital_race(direction);
         const int target=center+96*direction;
         const bool reversing=direction&&(value-center)*direction<0;

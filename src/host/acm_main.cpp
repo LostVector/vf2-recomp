@@ -1540,8 +1540,8 @@ int main(int argc,char **argv){
     const char *steering_receipt=std::getenv("ACM_STEER_RECEIPT");
     std::unique_ptr<FILE,decltype(&std::fclose)> steering_log(
         cabinet_steering&&steering_receipt?std::fopen(steering_receipt,"w"):nullptr,&std::fclose);
-    int last_logged_menu=0;
-    unsigned last_logged_panel=0;
+    int last_logged_selection_mode=0;
+    if(steering_log)std::setvbuf(steering_log.get(),nullptr,_IOLBF,0);
     if(!load_state_path.empty()){
         // The host filters the analog pedals and steering itself; the machine
         // now carries the filtered latch, so continue the filter from it rather
@@ -1613,25 +1613,24 @@ int main(int argc,char **argv){
         const int direction=bool(machine.m_in2&1)-bool(machine.m_in2&2);
         if(cabinet_steering){
             const auto &ram=machine.workram();
-            const int steering_menu=daytona_panel_steering::selection_screen(ram[0x10a0],ram[0x3002]);
-            const unsigned panel=unsigned(~held[2])&3;
+            const unsigned mode=ram[0x10a0], screen=ram[0x3002], cursor=ram[0x1468];
+            const int steering_menu=daytona_panel_steering::selection_screen(mode,screen);
+            const unsigned panel=unsigned(~machine.m_in2)&3;
             const int input_adc=steering;
-            steering=panel_steering.apply(steering,direction,steering_menu,panel==3);
-            if(steering_log&&steering_menu){
-                const bool changed=last_logged_menu!=steering_menu||last_logged_panel!=panel||input_adc!=steering;
+            // Keep the course wheel position through the pre-transmission animation.
+            // The transmission screen then starts from its own guest cursor.
+            if(mode!=18||steering_menu)
+                steering=panel_steering.apply(steering,direction,steering_menu,panel==3,cursor);
+            if(steering_log&&(mode==18||last_logged_selection_mode)){
                 const auto state=panel_steering.debounce();
-                if(changed||panel||state.centered<4||(frame%8)==0){
-                    std::fprintf(steering_log.get(),
-                        "ACM_STEER tick=%llu panel=%u dir=%d adc_in=%d adc_out=%d guest=%u,%u screen=%u selected=%u cursor=%u mode=%u phase=%u choice=%d held=%d repeat=%d centered=%d opposite=%d\n",
-                        (unsigned long long)(frame+1),panel,direction,input_adc,steering,
-                        unsigned(ram[0x1000]),unsigned(ram[0x1020]),unsigned(ram[0x3002]),
-                        unsigned(ram[0x1460]),unsigned(ram[0x1468]),unsigned(ram[0x10a0]),unsigned(ram[0x10a9]),
-                        state.choice,state.held,state.repeat,state.centered,state.opposite);
-                    if(changed||(frame%16)==0)std::fflush(steering_log.get());
-                }
+                std::fprintf(steering_log.get(),
+                    "ACM_STEER tick=%llu panel=%u dir=%d adc_in=%d adc_out=%d guest=%u,%u screen=%u selected=%u cursor=%u mode=%u phase=%u choice=%d held=%d repeat=%d centered=%d opposite=%d\n",
+                    (unsigned long long)(frame+1),panel,direction,input_adc,steering,
+                    unsigned(ram[0x1000]),unsigned(ram[0x1020]),screen,
+                    unsigned(ram[0x1460]),cursor,mode,unsigned(ram[0x10a9]),
+                    state.choice,state.held,state.repeat,state.centered,state.opposite);
             }
-            last_logged_menu=steering_menu;
-            last_logged_panel=panel;
+            last_logged_selection_mode=mode==18;
         }else steering=daytona_panel_steering::legacy(steering,direction);
         accelerator=pedal(accelerator,4);
         brake=pedal(brake,8);

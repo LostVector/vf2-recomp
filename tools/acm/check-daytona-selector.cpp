@@ -37,4 +37,21 @@ int main()
     assert(poll(1)==128);
     for(int i=0;i<4;++i)assert(poll(0)==128);
     assert(poll(1)==160);
+
+    // Match the captured guest cursor on entry, then retain the requested
+    // position across guest confirmation, a timer reset and five seconds idle.
+    daytona_panel_steering entered;
+    assert(entered.apply(128,0,1,false,1)==160);
+    for(int i=0;i<300;++i)assert(entered.apply(160,0,1,false,0)==160);
+    assert(entered.apply(160,0,2,false,1)==224);
+    for(int i=0;i<300;++i)assert(entered.apply(224,0,2,false,0)==224);
+
+    daytona_panel_steering tap;
+    assert(tap.apply(128,0,1)==128);
+    assert(tap.apply(128,1,1)==160);
+    for(int i=0;i<300;++i)assert(tap.apply(160,0,1)==160);
+    assert(tap.apply(160,0,2)==128);
+    assert(tap.apply(128,1,2)==224);
+    for(int i=0;i<300;++i)assert(tap.apply(224,0,2)==224);
+    std::puts("selector cursor entry, course/transmission transition and five-second holds passed");
 }

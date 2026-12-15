@@ -371,9 +371,9 @@ log_overlay_exit() {
         say "$overlay_name exit rc=$1 signal=$signal cause=launcher-failure"
     fi
     if [ "$overlay_name" = DAYTONA ] && [ -s "$st/daytona-steering.log" ]; then
-        say "--- Daytona selection trace, last 768 samples ---"
-        tail -n 768 "$st/daytona-steering.log" >>"$log" 2>/dev/null || :
-        flush_log_copy || :
+        say "--- Daytona selection trace ---"
+        cat "$st/daytona-steering.log" >>"$log" || say "unable to append Daytona selection trace"
+        flush_log_copy || say "unable to save Daytona selection trace to stick"
     fi
 }
 

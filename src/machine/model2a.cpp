@@ -1199,6 +1199,25 @@ model2a::render_inputs model2a::current_render_inputs() const
 	return r;
 }
 
+// Palette writes update cached pens immediately. Colour-table writes
+// refresh the first bank lazily, so the RAM alone cannot reproduce all
+// cached entries used by the System 24 tile renderer.
+void model2a::append_slot_pens(std::vector<uint8_t> &out)
+{
+	render_wait();
+	m2::StateWriter writer(out, nullptr, true);
+	writer.pod(m_pens);
+	writer.pod(m_palette_dirty);
+}
+
+bool model2a::load_slot_pens(const uint8_t *data)
+{
+	m2::StateReader reader(data, SLOT_PENS_BYTES);
+	reader.pod(m_pens);
+	reader.pod(m_palette_dirty);
+	return reader.done();
+}
+
 std::vector<uint64_t> model2a::render_input_hashes() const
 {
 	auto h = [](const void *p, size_t n) { return m2::state_hash(static_cast<const uint8_t *>(p), n); };

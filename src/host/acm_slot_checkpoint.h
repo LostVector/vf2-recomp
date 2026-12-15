@@ -12,7 +12,7 @@ inline void report(const char *action, size_t raw, size_t compressed,
 {
     const auto time = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
-    std::fprintf(stderr, "Slot checkpoint %s: sound %zu -> %zu bytes, %.2f ms\n",
+    std::fprintf(stderr, "Slot checkpoint %s: sound and pens %zu -> %zu bytes, %.2f ms\n",
         action, raw, compressed, time);
 }
 
@@ -24,6 +24,7 @@ inline bool save(model2a &game, model2a &sound, const std::string &path, std::st
         error = "Sound board could not be saved at a task boundary";
         return false;
     }
+    game.append_slot_pens(raw);
     std::vector<uint8_t> compressed(ZSTD_compressBound(raw.size()));
     const size_t size = ZSTD_compress(compressed.data(), compressed.size(), raw.data(), raw.size(), 1);
     if (ZSTD_isError(size)) {
@@ -41,13 +42,14 @@ inline bool load(model2a &game, model2a &sound, const std::string &path, std::st
     std::vector<uint8_t> compressed;
     if (!acm_checkpoint::load(game, path, error, &compressed)) return false;
     const auto size = ZSTD_getFrameContentSize(compressed.data(), compressed.size());
-    if (!size || size > max_sound_bytes) {
+    if (size <= model2a::SLOT_PENS_BYTES || size > max_sound_bytes + model2a::SLOT_PENS_BYTES) {
         error = "Invalid checkpoint sound frame size";
         return false;
     }
     std::vector<uint8_t> raw(size);
     if (ZSTD_decompress(raw.data(), raw.size(), compressed.data(), compressed.size()) != raw.size() ||
-            !sound.load_sound_checkpoint(raw.data(), raw.size())) {
+            !sound.load_sound_checkpoint(raw.data(), raw.size() - model2a::SLOT_PENS_BYTES) ||
+            !game.load_slot_pens(raw.data() + raw.size() - model2a::SLOT_PENS_BYTES)) {
         error = "Checkpoint sound state validation failed";
         return false;
     }

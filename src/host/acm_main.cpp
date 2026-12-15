@@ -180,9 +180,7 @@ public:
     void end(){glDisable(GL_SCISSOR_TEST);glDisable(GL_BLEND);glDisableVertexAttribArray(0);glDisableVertexAttribArray(1);glBindBuffer(GL_ARRAY_BUFFER,0);}
 };
 class controls {
-#ifndef MODEL2_ORIGINAL
     std::chrono::steady_clock::time_point quit_hold_start{};
-#endif
     std::vector<int> fds;
     bool keys[KEY_MAX+1]={};
 public:
@@ -208,17 +206,18 @@ public:
         set(1,0x10,active(KEY_DOWN));set(1,0x20,active(KEY_UP));set(1,0x40,active(KEY_RIGHT));set(1,0x80,active(KEY_LEFT));
 #endif
 #ifdef MODEL2_ORIGINAL
-        if(active(KEY_ESC)||active(KEY_POWER))stopping=1;
-#else
-        const bool quit_combo=active(KEY_F1)&&active(KEY_F2);
-        if(quit_combo){
-            if(quit_hold_start==std::chrono::steady_clock::time_point{})quit_hold_start=std::chrono::steady_clock::now();
-            else if(std::chrono::steady_clock::now()-quit_hold_start>=std::chrono::seconds(2))stopping=1;
-        }else quit_hold_start={};
-        // ESC stays as a development escape. The power switch belongs to the
-        // stock menu, so this frontend must not consume KEY_POWER.
-        if(active(KEY_ESC))stopping=1;
+        static const bool stock_overlay=std::getenv("DAYTONA_STOCK_OVERLAY")!=nullptr;
+        if(!stock_overlay){
+            if(active(KEY_ESC)||active(KEY_POWER))stopping=1;
+            return;
+        }
 #endif
+        if(active(KEY_F1)&&active(KEY_F2)){
+            const auto now=std::chrono::steady_clock::now();
+            if(quit_hold_start==std::chrono::steady_clock::time_point{})quit_hold_start=now;
+            if(now-quit_hold_start>=std::chrono::seconds(2))stopping=1;
+        }else quit_hold_start={};
+        if(active(KEY_ESC))stopping=1;
     }
 };
 #ifdef MODEL2_ORIGINAL

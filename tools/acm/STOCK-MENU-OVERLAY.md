@@ -1,4 +1,87 @@
-# VF2 in the stock Aster City Mini menu (stick overlay)
+# Daytona and VF2 in the stock Astro City Mini menu
+
+## R303 stick payload
+
+The overlay adds two rows after the 37 factory games. The stock title
+list and image paths are checked for collisions before adding them.
+
+```text
+38,50,VF2
+39,51,DAYTONA
+```
+
+Both rows use generated text placeholders. At boot the bridge composes
+the cabinet's existing genre badge into the writable overlay copy.
+The stick tree contains no Sega artwork, screenshots, ROMs or firmware
+images. The bridge is a repack of the verified xz squashfs for the current
+ACM-CFW boot path. It leaves the installed nandc and NAND untouched.
+
+The dispatcher hands the two allowlisted names to the resident
+supervisor. It passes every other game's original arguments through to
+`astro.real`. The supervisor stops the stock menu and its watchers before
+launch, waits for verified hardware restoration, resets the display
+daemon and its message queues, and restarts the menu. It owns the power
+switch only during the transition or game session.
+
+Both launchers use 1344 MHz at 1.46 V with a 74 C guard and restore
+1200 MHz at 1.32 V. VF2 uses the R301 soft-locked 57.52 Hz build and
+the OOM-protected LCD and MBUS guardians with simulation on CPUs 1?3.
+Daytona uses the R302 adaptive RMP build with the ordered material bank
+enabled by default. Its stick-mode host adds the same two-second
+Start+Coin hold and leaves power handling to the supervisor.
+The clock watchdog is protected from the OOM killer for both games.
+
+ROMs are read directly from the stick at `roms/vf2.zip` and
+`roms/daytona.zip`, mounted at `/mnt/vf2` in the overlay. Daytona's
+cabinet NVRAM lives at `/tmp/vf2/daytona.nv`. It survives trips back to
+the menu within a boot and resets after power-off. This follows the
+overlay's existing volatile state policy. The runtime does not write
+game data back to the stick. Existing boot diagnostics may append to
+`vf2-boot.log` when the owner boots the stick.
+
+`build-stock-menu-overlay.sh BASE_STICK USB_BOOT_SOURCE RELEASE_INPUTS OUTPUT`
+repackages a verified bridge and the release runtime into a new PC
+directory. The release inputs are the two games, glibc-compatible
+R301 guards and shims, profile and audio environment, and the local
+R302 atlas bank. Mali and ALSA come from the stock root, as in the
+existing launcher. Supply ROMs separately.
+
+### Owner boot checklist
+
+1. Copy the supplied `boot`, `vf2` and `roms` directories to the root of
+   the existing ACM-CFW stick. Supply both ZIPs under `roms`.
+2. Boot with the stick and check that entries 38 and 39 appear with readable
+   labels. Launch VF2, reach a match and check audio, orientation and buttons.
+   A short Start+Coin press should leave the game running. Hold both for two
+   seconds and verify the stock menu returns.
+3. Repeat with Daytona. Check that a race starts and that the two-second
+   hold returns to the menu without rebooting.
+4. Start a factory game and leave it with the normal stock controls.
+5. In separate sessions, use the power switch during VF2 and during Daytona.
+   Expect the stock shutdown screen and a normal power-off each time.
+6. Boot without the stick and check that only the stock entries appear.
+7. Inspect `vf2-boot.log` if an entry or return fails. Typical lines, with
+   timestamps omitted, include:
+
+```text
+generate title.dat rc=0 entries=38,50,VF2;39,51,DAYTONA
+install placeholder art rc=0 files=40
+compose title_51 lang=0 rc=0
+supervisor VF2 start
+supervisor VF2 exit rc=0
+supervisor DAYTONA start
+supervisor DAYTONA exit rc=0
+```
+
+A game exit is followed by the supervisor's display-reset steps. A
+`restore failed` line means the supervisor deferred the menu restart
+because the hardware did not verify at idle. The current R303 checks
+run from a RAM development boot. The full stock-root memory check,
+physical input hold, stock-title round trip and switch tests require
+the owner's stick boot.
+
+## Historical VF2-only overlay notes
+
 
 Status: **implemented, offline-verified; on-device verification pending.**
 This is the Phase 1 launcher integration. It changes **only the USB stick**.
@@ -225,18 +308,16 @@ have the same effect. Resetting the daemon and unlinking
 `/game_to_switch`/`switch_to_game` gives the restarted menu exactly the boot
 state.
 
-After a return the supervisor writes one snapshot at the VF2 exit (before the
-reset) and two more 3 s and 10 s after the menu restart. Each records `ps w`,
-the menu pid/wchan/`/proc/PID/syscall`/status/fd, the daemon wchan/syscall,
-the `/tmp/.game.log` and `dmesg` tails, meminfo, `/tmp/vf2` and every readable
-`/sys/class/disp/disp/attr/*` and `/sys/class/graphics/fb0` attribute. The 3 s
-and 10 s snapshots copy the whole supervisor log to the stick as
-`/boot/vf2-supervisor.log`, so a hang after the VF2 exit is still visible after
-power-off.
+After a return the supervisor writes one small snapshot line at the VF2 exit
+(before the reset) and two more 3 s and 10 s after the menu restart. Each line
+carries the state, the menu pid, whether it is alive, its wchan/syscall, and the
+daemon pids. The full `ps`/status/fd/`dmesg`/meminfo/disp-attribute dump was
+removed after run 9 proved the short form is enough; the `display reset: ...
+rc=` lines that bracket the restart are still logged in full.
 
 State changes are logged to `/tmp/vf2/vf2-supervisor.log`, flushed to
-`/boot/vf2-boot.log` as one line at a VF2 start and at a VF2 exit, and copied
-whole to `/boot/vf2-supervisor.log` at the two return-path snapshots.
+`/boot/vf2-boot.log` as one line at a VF2 start, at a VF2 exit and at each of
+the two return-path snapshots.
 
 All run-time state lives in `/tmp/vf2` (the `/var/volatile` tmpfs), not `/run`:
 the stock root's overlay is remounted read-only and has no tmpfs on `/run`, so
@@ -423,11 +504,27 @@ image byte-reproducible; two consecutive builds produced the same two hashes.
 The squashfs contains only `/bin/busybox` and the `/bin/sh` symlink, so the
 init invokes every external command through `$BB`. The build now extracts the
 `$BB <applet>` names from the init and fails if the payload busybox does not
-provide one. The artifacts are archived outside git at:
+provide one.
+
+The current image is the run-9 payload with the trimmed return-path snapshots
+(December 8, 2026). Only `vf2/runtime/vf2-supervisor` changed; the squashfs is
+byte-identical to run 9:
+
+| Artifact | Size | SHA256 |
+| --- | --- | --- |
+| `boot/batocera` | 3,502,080 | `0ba006dcbd800bfff9ae2a6cc5ddf3ad13ce81af746c9e38d44710c37ec77e62` |
+| `vf2-usb-boot.img` | 67,108,864 | `24b83442113880c9dba9eb348ad385164cc9ca6e8e1523a5d8c5941ee4b57e96` |
+| `vf2/runtime/vf2-supervisor` | 14,459 | `a366dd999a82431dfe1582b8e35814b470358f14db30dab079c42ff04f3885ad` |
+
+The artifacts are archived outside git at:
 
 ```
-<archive>/usb-stock-menu-20261207/
+<archive>/vf2-recomp/usb-stock-menu-20261207/
+<archive>/vf2-recomp/usb-stock-menu-20261207-run9/
+<archive>/vf2-recomp/usb-stock-menu-20261208-run9-trim/
 ```
+
+The earlier table above is the December 7 build and is kept for history.
 
 ### Frontend rebuild recipe
 
@@ -531,9 +628,9 @@ start and one at the VF2 exit:
 [184.2] supervisor vf2 exit rc=0
 ```
 
-The full state machine log is `/tmp/vf2/vf2-supervisor.log` (tmpfs, gone on
-power-off), and it is copied whole to `/boot/vf2-supervisor.log` at the return
-snapshots:
+The state machine log is `/tmp/vf2/vf2-supervisor.log` (tmpfs, gone on
+power-off); the transition and snapshot lines are also appended to
+`/boot/vf2-boot.log` on the stick:
 
 ```
 [121.5] supervisor start pid=524 state=/tmp/vf2
@@ -548,8 +645,8 @@ snapshots:
 [125.3] state VF2 pid=545
 [184.1] vf2 exited rc=0
 [184.1] vf2 exit flushed to stick
-[184.1] === snapshot vf2-exit state=VF2 menu_pid= ===
-...
+[184.1] snapshot vf2-exit state=VF2 menu_pid= alive=0 disptrans=524
+[184.1] snapshot vf2-exit stick rc=0
 [184.2] display reset: disptrans pids=524
 [184.2] display reset: disptrans stopped pids=none
 [184.2] display reset: mqreset rc=0
@@ -557,19 +654,15 @@ snapshots:
 [184.5] display reset: disptrans running pid=558
 [184.5] watchers started heartbeat=560 overcurrent=561
 [184.5] state MENU pid=563
-[187.6] === snapshot menu-3s state=MENU menu_pid=563 ===
-...
-[187.7] snapshot menu-3s log flushed to stick
-[189.6] === snapshot menu-10s state=MENU menu_pid=563 ===
-...
-[189.7] snapshot menu-10s log flushed to stick
+[187.6] snapshot menu-3s state=MENU menu_pid=563 alive=1 wchan=... syscall=... disptrans=558
+[187.7] snapshot menu-3s stick rc=0
+[189.6] snapshot menu-10s state=MENU menu_pid=563 alive=1 wchan=... syscall=... disptrans=558
+[189.7] snapshot menu-10s stick rc=0
 ```
 
-The snapshot body contains `ps w`, `menu alive wchan=... syscall=...`, the
-menu's `status` and `fd`, each `disptrans pid=... wchan=... syscall=...`, the
-`.game.log` and `dmesg` tails, meminfo, `/tmp/vf2` and the disp/fb attribute
-values. A menu blocked in `mq_receive` shows syscall 277 (`mq_timedreceive`
-on ARM EABI) in `/proc/PID/syscall`.
+A menu blocked in `mq_receive` shows syscall 277 (`mq_timedreceive` on ARM
+EABI) in the snapshot's `syscall=` field. A non-zero `stick rc` means the line
+could not be appended; the running state is otherwise unchanged.
 
 `stop_pid` logs SIGTERM/SIGKILL with the `kill` rc; a menu that ignores SIGTERM
 costs 2 s and escalates to SIGKILL. If the menu ever exits on its own with a
@@ -671,10 +764,10 @@ that case out.
 6. Hold **F1+F2** for two seconds. VF2 must exit and the menu must come back
    (no reboot, no power-off). A quick tap must not quit. The supervisor logs
    the exit, resets `disptrans` (`display reset: ... rc=0` lines), restarts the
-   menu and copies the full log to `/boot/vf2-supervisor.log` at +3 s and
-   +10 s. If VF2 cannot start, the supervisor logs the exit and restarts the
-   menu; `vf2-boot.log` then has `supervisor vf2 start argv=...` and
-   `supervisor vf2 exit rc=N`.
+   menu and appends a one-line state snapshot to `/boot/vf2-boot.log` at the
+   exit and +3 s / +10 s. If VF2 cannot start, the supervisor logs the exit and
+   restarts the menu; `vf2-boot.log` then has `supervisor vf2 start argv=...`
+   and `supervisor vf2 exit rc=N`.
 7. Launch a stock game (e.g. entry 1), play for a moment, and exit as usual.
    It must behave exactly as before; the dispatcher is only in the path.
 8. During VF2, flip the power switch off. The normal "shutting down" screen
@@ -707,12 +800,11 @@ that case out.
    - A `supervisor vf2 start` line but no `supervisor vf2 exit` means the unit
      was powered off during VF2 (expected) or the supervisor died. A
      `supervisor vf2 exit` followed by no menu is covered by the return
-     snapshots: `/boot/vf2-supervisor.log` has the exit snapshot (before the
-     daemon reset) plus the +3 s and +10 s state. If `astromenu` is alive with
+     snapshots: `/boot/vf2-boot.log` has the exit line (before the daemon reset)
+     plus the `menu-3s` and `menu-10s` lines. If `astromenu` is alive with
      `syscall=277` (ARM `mq_timedreceive`) it is still blocked on the display
-     handshake; if it is not in the process list, read `/tmp/.game.log` in the
-     snapshot (the menu's stderr) and the `display reset:` lines to see whether
-     `disptrans` came back.
+     handshake; if `alive=0`, read `/tmp/.game.log` in `/tmp/vf2/` and the
+     `display reset:` lines to see whether `disptrans` came back.
    - No `==== vf2 init start` block and no console marker means the nandc
      initramfs never loaded our squashfs; this is stick detection or timing,
      not the overlay.

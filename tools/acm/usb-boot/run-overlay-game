@@ -1,0 +1,143 @@
+#!/bin/ash
+# Run the staged VF2 candidate under its independent clock and register guards.
+set -eu
+base=${ACM_OVERLAY_RUNTIME:-/usr/astro/vf2}
+st=${ACM_OVERLAY_STATE:-/tmp/vf2}
+roms=${ACM_OVERLAY_ROMS:-/mnt/vf2/roms}
+bb=${ACM_OVERLAY_BUSYBOX:-/bin/busybox}
+libs="$base:${ACM_OVERLAY_STOCK_LIBS:-/usr/lib:/lib}"
+. "$base/overlay-games.sh"
+
+verify() {
+    "$base/lcd-guardian" verify && "$base/mbus-guardian" verify &&
+        [ "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq)" = 1200000 ] &&
+        [ "$(cat /sys/class/regulator/regulator.3/microvolts)" = 1320000 ]
+}
+if [ "${1:-}" = verify ]; then verify; exit $?; fi
+overlay_game "${1:-}" || exit 64
+shift
+presentation=57.52
+interval=0
+[ -r "$roms/$overlay_rom" ] || { echo "Missing ROM: $roms/$overlay_rom" >&2; exit 64; }
+"$bb" mkdir -p "$st"
+for arg in "$@"; do
+    [ "$arg" != --release-rom ] || exit 64
+done
+
+# Coordinate with the existing Daytona arm without changing its launchers.
+lock="$st/clock.lock"
+"$bb" mkdir "$lock" || exit 66
+job=
+game=
+watch=
+qos=
+protect_guardian() {
+    if ! printf '%s\n' -1000 2>/dev/null > "/proc/$2/oom_score_adj"; then
+        printf 'VF2: could not protect %s (PID %s) from the OOM killer\n' "$1" "$2" >&2
+    fi
+}
+
+cleanup() {
+    result=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    if [ -n "$game" ]; then
+        kill -TERM "$game" 2>/dev/null || :
+        "$bb" sleep 1
+        kill -KILL "$game" 2>/dev/null || :
+        wait "$game" 2>/dev/null || :
+    fi
+    if [ -n "$watch" ]; then
+        : > "$job/done"
+        wait "$watch" || result=67
+    fi
+    if [ -n "$qos" ]; then wait "$qos" || result=67; fi
+    if [ -n "$job" ]; then
+        # The LCD guardian is a child of the game and restores after game death.
+        for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if "$base/lcd-guardian" verify && "$base/mbus-guardian" verify; then break; fi
+            "$bb" sleep 0.2
+        done
+        "$base/lcd-guardian" verify && "$base/mbus-guardian" verify || result=67
+    fi
+    if [ -n "$job" ]; then
+        for receipt in thermal mbus.log lcd.log; do
+            if [ -f "$job/$receipt" ]; then
+                "$bb" cp "$job/$receipt" "$st/$overlay_name-$receipt" || :
+            fi
+        done
+        "$bb" rm -f "$job/thermal" "$job/mbus.log" "$job/lcd.log" "$job/lease" "$job/done" "$job/pid" "$job/go"
+        "$bb" rmdir "$job" || result=67
+    fi
+    verify || result=67
+    "$bb" rmdir "$lock" || result=67
+    exit "$result"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+"$base/mbus-guardian" verify
+"$base/lcd-guardian" verify
+job=$("$bb" mktemp -d "$st/clock-job.XXXXXX")
+echo "$overlay_name run directory $job" >&2
+: > "$job/lease"
+if [ "$overlay_name" = VF2 ]; then export VF2_WATCH_ISOLATE=1; else unset VF2_WATCH_ISOLATE; fi
+VF2_WATCH_SESSION=1 "$base/clock-watch" "$job/thermal" "$job/lease" "$job/done" "$job/pid" 0 1344000 -1 -1 &
+watch=$!
+protect_guardian clock-watch "$watch"
+active=
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if "$bb" grep -q ',active,[0-9]*,1344000,1344000,1344000,1344000,1344000,1460000$' "$job/thermal" 2>/dev/null; then active=1; break; fi
+    "$bb" sleep 0.2
+done
+[ -n "$active" ] || exit 68
+
+(
+    while [ ! -e "$job/go" ]; do "$bb" sleep 0.1; done
+    export ALSA_CONFIG_PATH="$base/asound.conf" HOME=/tmp
+    if [ "$overlay_name" = DAYTONA ]; then
+        . "$base/daytona.env"
+        export DAYTONA_STOCK_OVERLAY=1 DAYTONA_ATLAS_PRELOAD="${DAYTONA_ATLAS_PRELOAD:-1}"
+        export DAYTONA_ATLAS_BANK="$base/atlas-bank.txt"
+        exec "$base/ld-linux-armhf.so.3" --library-path "$libs" \
+            "$base/daytona-acm" "$roms/$overlay_rom" --rotate 270 --no-sound-board \
+            --detached-audio speaker --nvram "$st/daytona.nv" "$@"
+    fi
+    . "$base/env.sh"
+    export VF2_STOCK_HOST=1 ALSA_CONFIG_PATH="$base/asound.conf" HOME=/tmp
+    . "$base/profile.sh"
+    unset R270_PRESENT_CSV R270_IOCTL_CSV VF2_SIM_CPU
+    export LD_PRELOAD="$base/sim-affinity.so"
+    if [ "$interval" = 0 ]; then
+        export LD_PRELOAD="$LD_PRELOAD:$base/lcd-pace.so"
+        export R274_GUARDIAN="$base/lcd-guardian" R274_LEASE="$job/lease" R274_RECEIPT="$job/lcd.log"
+        export R270_EDGE_MONITOR=1 R270_EXPECTED_PRESENTS=0
+    fi
+    exec "$base/ld-linux-armhf.so.3" --library-path "$libs" \
+        "$base/vf2-acm" "$roms/$overlay_rom" --rotate 270 --no-sound-board --detached-audio speaker "$@"
+) &
+game=$!
+printf '%s\n' "$game" > "$job/pid"
+if [ "$overlay_name" = VF2 ]; then
+    "$base/mbus-guardian" on-session "$game" "$job/lease" "$job/mbus.log" &
+    qos=$!
+    protect_guardian mbus-guardian "$qos"
+    armed=
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if "$bb" grep -q '^APPLY 00000001$' "$job/mbus.log" 2>/dev/null; then armed=1; break; fi
+        "$bb" sleep 0.2
+    done
+    [ -n "$armed" ] || exit 68
+fi
+: > "$job/go"
+while kill -0 "$game" 2>/dev/null && kill -0 "$watch" 2>/dev/null && { [ -z "$qos" ] || kill -0 "$qos" 2>/dev/null; }; do
+    : > "$job/lease"
+    "$bb" sleep 1
+done
+if kill -0 "$game" 2>/dev/null; then exit 68; fi
+status=0
+wait "$game" || status=$?
+game=
+exit "$status"

@@ -228,16 +228,23 @@ def title_card(path: Path, size: tuple[int, int], font: Path) -> None:
 
 
 def main() -> None:
+    global LABEL, INFO_LINES
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--font", help="path to SourceHanSansJP-Bold.otf")
+    parser.add_argument("--daytona", action="store_true", help="generate the Daytona ID 51 placeholders")
     args = parser.parse_args()
+    if args.daytona:
+        LABEL = "DAYTONA USA"
+        INFO_LINES = (("Game", "DAYTONA USA"), ("Genre", "Racing"), ("Players", "1"), ("Controls", "Start + Coin hold to quit"))
     font = find_font(args.font)
     print("font:", font)
 
     here = Path(__file__).resolve().parent
     for name, size in SIZES.items():
+        if args.daytona:
+            name = name.replace("_050", "_051").replace("title_50.png", "title_51.png")
         target = here / name
-        if name.endswith("title_50.png"):
+        if name.endswith(("title_50.png", "title_51.png")):
             title_row(target, size, font)
         elif "game_details_low" in name:
             detail_block(target, size, font)

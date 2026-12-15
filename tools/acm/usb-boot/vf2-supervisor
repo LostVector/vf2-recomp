@@ -46,6 +46,7 @@ export PATH
 
 home=/usr/astro
 rt=$home/vf2
+. "$rt/overlay-games.sh"
 st=/tmp/vf2
 log=$st/vf2-supervisor.log
 req=$st/vf2-request
@@ -321,45 +322,47 @@ start_power() {
     return 1
 }
 
-start_vf2() {
-    args=$1
-    (
-        cd /tmp || cd /
-        . "$rt/env.sh"
-        VF2_STOCK_HOST=1
-        ALSA_CONFIG_PATH="$rt/asound.conf"
-        HOME=/tmp
-        export VF2_STOCK_HOST ALSA_CONFIG_PATH HOME
-        # Same launch as the working standalone build (run 4/5): the stock
-        # `-o lcd` already maps to 270, and the explicit --rotate 270 after it
-        # pins the cabinet's upright panel even if the menu ever passes hdmi.
-        exec "$rt/ld-linux-armhf.so.3" \
-            --library-path "$rt:/usr/lib:/lib" \
-            "$rt/vf2-acm" /mnt/vf2/roms/vf2.zip $args \
-            --no-sound-board --detached-audio speaker --report-every 300 \
-            --rotate 270
-    ) >>/tmp/.game.log 2>&1 &
+start_overlay() {
+    "$rt/run-overlay-game" "$overlay_name" >>/tmp/.game.log 2>&1 &
     vf2_pid=$!
-    state=VF2
-    say "state VF2 pid=$vf2_pid argv=$args"
+    state=GAME
+    say "state GAME name=$overlay_name pid=$vf2_pid"
 }
 
-transition_vf2() {
-    req_args=$1
+transition_overlay() {
+    if ! overlay_game "$1"; then
+        say "invalid overlay request"
+        return
+    fi
     state=SWITCH
-    say "request argv=$req_args"
     stop_watchers
     stop_pid "$menu_pid" menu
     menu_pid=
     rm -f /tmp/.heartbeat /tmp/.app_hangup
-    say "menu markers cleared"
     mark "$ack"
-    if flush_to_stick "[$(stamp)] supervisor vf2 start argv=$req_args"; then
-        say "vf2 start flushed to stick"
-    else
-        say "vf2 start flush FAILED"
+    flush_to_stick "[$(stamp)] supervisor $overlay_name start" || :
+    start_overlay
+}
+
+# If the launcher itself died, independent guards need time to expire
+# its lease and restore hardware before the menu takes the display back.
+wait_restore() {
+    attempts=0
+    while ! "$rt/run-overlay-game" verify >/tmp/vf2/verify.log 2>&1; do
+        [ "$attempts" -lt 10 ] || return 1
+        attempts=$((attempts + 1))
+        sleep 1
+    done
+    say "restore verified for $overlay_name"
+}
+
+# Let the game launcher finish its guarded restore before stock shutdown.
+stop_overlay() {
+    if alive "$vf2_pid"; then
+        kill -TERM "$vf2_pid" 2>/dev/null
+        wait "$vf2_pid" 2>/dev/null
     fi
-    start_vf2 "$req_args"
+    wait_restore
 }
 
 # Only one poweroff on the console. In MENU the stock menu already runs
@@ -379,9 +382,9 @@ power_check() {
         MENU)
             say "power in MENU: stock menu owns the shutdown"
             ;;
-        VF2|SWITCH|BOOT)
+        GAME|SWITCH|BOOT|RESTORE)
             say "power in $state: supervisor owns the shutdown"
-            stop_pid "$vf2_pid" vf2
+            stop_overlay || say "restore verification failed before shutdown"
             vf2_pid=
             state=SHUTDOWN
             /usr/bin/astro-shutdown
@@ -427,7 +430,7 @@ while :; do
         if [ -f "$req" ]; then
             req_args=$(head -n 1 "$req" 2>/dev/null)
             rm -f "$req"
-            transition_vf2 "$req_args"
+            transition_overlay "$req_args"
         elif ! alive "$menu_pid"; then
             wait "$menu_pid" 2>/dev/null
             rc=$?
@@ -447,20 +450,26 @@ while :; do
             fi
         fi
         ;;
-    VF2)
+    GAME)
         if ! alive "$vf2_pid"; then
             wait "$vf2_pid" 2>/dev/null
             rc=$?
             vf2_pid=
-            say "vf2 exited rc=$rc"
-            if flush_to_stick "[$(stamp)] supervisor vf2 exit rc=$rc"; then
+            say "$overlay_name exited rc=$rc"
+            if flush_to_stick "[$(stamp)] supervisor $overlay_name exit rc=$rc"; then
                 say "vf2 exit flushed to stick"
             else
                 say "vf2 exit flush FAILED"
             fi
             rm -f "$ack"
             # Capture the display state VF2 left before resetting anything.
-            snap_data vf2-exit
+            snap_data game-exit
+            if ! wait_restore; then
+                say "restore verification failed; stock menu restart deferred"
+                flush_to_stick "[$(stamp)] supervisor $overlay_name restore failed"
+                state=RESTORE
+                continue
+            fi
             reset_display
             start_menu
             snap_t0=$(uptime_s)

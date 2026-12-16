@@ -1912,9 +1912,13 @@ int main(int argc,char **argv){
             (reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count));
 #else
         const auto draw_start=clock::now();
-        const auto deadline=next_tick+acm_frame_deadline::period;
+        // The stock LCD helper reports the measured panel period plus its
+        // scanout phase correction. Sample it once for this tick.
+        const auto stock_period=stock_fixed_pacing&&vf2_display_pace_period_ns?
+            std::chrono::nanoseconds(vf2_display_pace_period_ns()):acm_frame_deadline::period;
+        const auto deadline=next_tick+stock_period;
         const bool can_skip=auto_skip&&have_presented_inputs&&!capture_tick&&!frame_capture;
-        const bool deadline_skip=frame_deadline.skip(draw_start,deadline,can_skip);
+        const bool deadline_skip=frame_deadline.skip(draw_start,deadline,can_skip,stock_period);
         const bool skip_draw=deadline_skip||
             (reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count&&!(capture_tick||frame_capture));
         if(stock_fixed_pacing)
@@ -2267,7 +2271,7 @@ int main(int argc,char **argv){
         bool resynced=false;
         if(!uncapped&&!headless){
 #ifndef MODEL2_ORIGINAL
-            const auto pace_period=stock_fixed_pacing?acm_frame_deadline::period:
+            const auto pace_period=stock_fixed_pacing?stock_period:
                 (vf2_display_pace_period_ns?std::chrono::nanoseconds(vf2_display_pace_period_ns()):tick_period);
             next_tick+=pace_period;
 #else

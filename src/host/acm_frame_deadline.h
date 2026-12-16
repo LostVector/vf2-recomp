@@ -10,9 +10,9 @@ public:
     static constexpr duration period{17385257}; // 57.52 Hz
     static constexpr unsigned max_consecutive_skips = 3;
 
-    bool skip(clock::time_point now, clock::time_point deadline, bool eligible)
+    bool skip(clock::time_point now, clock::time_point deadline, bool eligible, duration tick = period)
     {
-        const bool behind = eligible && now >= deadline + period;
+        const bool behind = eligible && now >= deadline + tick;
         rebase = behind && consecutive == max_consecutive_skips;
         rebases += rebase;
         if (behind && !rebase) {

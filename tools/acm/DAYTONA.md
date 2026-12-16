@@ -1433,3 +1433,34 @@ The R302 ARM release matched the replay endpoint signatures at RMP
 window, Beginner presented 57.024 frames/s with 27 new-frame skips,
 Intermediate 57.418 with six, and Expert 55.258 with 118. All three
 recorded zero severe misses. Intermediate recorded one race XRUN.
+
+## Native output resolution and window-copy contention
+
+The December 11, 2026 R46 Daytona test used CRC `192683a4` (R32), full
+draw, atlas 16 MiB, Q400, and measured 1200/360 MHz. Repeat-frame
+presentation was disabled across arms. It scored cold frames 1627–4626,
+excluding captures and adjacent intervals.
+
+| Render path | Job | Clean FPS | Late >4.35 ms | Audio underruns |
+|---|---|---:|---:|---:|
+| 496×384 with rotated bilinear upscale | `20261211-012902-codex-r46-A-extra` | 56.560 | 54 | 10 |
+| 640×480 canvas with 1:1 copy | `20261211-013033-codex-r46-H1-full` | 48.683 | 975 | 73 |
+| 640×480 directly into the rotated window | `20261211-013228-codex-r46-H2` | 42.357 | 2,212 | 139 |
+
+The native-size control's pending GPU fence age was 12.762 ms median and
+14.526 ms p99. At 640×480 the 3D looked slightly crisper, the 2D showed
+harder pixel steps, and the checkerboard transparency was more apparent
+without the final bilinear blend. H2 also changed target format and depth
+precision. Keep the 496×384 render path. The job records, frame timings
+and captures are under `build/daytona/r46-results`.
+
+The related R43 Daytona test constrained the window clear and compositor
+draw together to one letterbox pixel while preserving swaps and native
+scene rendering. Overall simulation CPU p99 fell by 1.631 ms across
+balanced A1/C1/C2/A2 arms and by 1.678 ms in the trees. It did not isolate
+the copy from clear, coverage and target effects. The four December 11
+jobs were `20261211-005530-codex-r43-A1`,
+`20261211-005700-codex-r43-C1`, `20261211-005828-codex-r43-C2` and
+`20261211-005956-codex-r43-A2`, also on CRC `192683a4`.
+See `build/daytona/r43-results` for the raw results and destination split.
+These reductions are Daytona measurements.

@@ -12,8 +12,10 @@ public:
 
     bool skip(clock::time_point now, clock::time_point deadline, bool eligible)
     {
-        if (eligible && consecutive < max_consecutive_skips &&
-                now + render_cost + std::chrono::microseconds(500) > deadline) {
+        const bool behind = eligible && now >= deadline + period;
+        rebase = behind && consecutive == max_consecutive_skips;
+        rebases += rebase;
+        if (behind && !rebase) {
             ++consecutive;
             ++skipped;
             max_consecutive = std::max(max_consecutive, consecutive);
@@ -23,12 +25,7 @@ public:
         return false;
     }
 
-    void rendered(duration work)
-    {
-        // React immediately to a costly scene and discount an isolated
-        // spike only after seeing cheaper frames.
-        render_cost = std::max(work, render_cost + (work - render_cost) / 4);
-    }
+    bool stalled() const { return rebase; }
 
     void simulated(duration work, duration lag)
     {
@@ -36,16 +33,16 @@ public:
         worst_lag = std::max(worst_lag, lag);
     }
 
-    unsigned skipped = 0, max_consecutive = 0;
+    unsigned skipped = 0, max_consecutive = 0, rebases = 0;
     duration worst_sim{}, worst_lag{};
 
     void reset_window()
     {
-        skipped = max_consecutive = 0;
+        skipped = max_consecutive = rebases = 0;
         worst_sim = worst_lag = duration::zero();
     }
 
 private:
     unsigned consecutive = 0;
-    duration render_cost{};
+    bool rebase = false;
 };

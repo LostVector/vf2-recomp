@@ -1506,13 +1506,14 @@ int main(int argc,char **argv){
         tile_prepare_ms+=milliseconds(start);return ok;
     };
 #ifndef MODEL2_ORIGINAL
-    const bool stock_fixed_pacing=std::getenv("VF2_STOCK_HOST")&&!headless&&!uncapped&&
+    const bool stock_paced=std::getenv("VF2_STOCK_HOST")&&!headless&&!uncapped&&
         !simulation_only&&!graphics_only;
     const char *skip_setting=std::getenv("VF2_FRAMESKIP");
-    const bool auto_skip=stock_fixed_pacing&&(!skip_setting||std::strcmp(skip_setting,"0")!=0);
+    const bool auto_skip=stock_paced&&(!skip_setting||std::strcmp(skip_setting,"0")!=0);
+    const bool stock_fixed_pacing=auto_skip;
     acm_frame_deadline frame_deadline;
-    if(stock_fixed_pacing)std::fprintf(stderr,"VF2 clock: fixed 57.52 Hz, frame skip %s\n",
-        auto_skip?"on":"off");
+    if(stock_paced)std::fprintf(stderr,"VF2 pacing: %s\n",
+        auto_skip?"fixed 57.52 Hz with backlog-only frame skip":"legacy clock and draw cadence");
 #else
     constexpr bool auto_skip=false;
 #endif
@@ -2262,10 +2263,6 @@ int main(int argc,char **argv){
             }
         }
 #endif
-#ifndef MODEL2_ORIGINAL
-        if(auto_skip&&!skip_draw&&!render_repeat)
-            frame_deadline.rendered(clock::now()-draw_start);
-#endif
         int64_t deadline_ns=0;
         bool resynced=false;
         if(!uncapped&&!headless){
@@ -2305,6 +2302,12 @@ int main(int argc,char **argv){
             frame_deadline.reset_window();
         }
 #endif
+#ifndef MODEL2_ORIGINAL
+        if(stock_fixed_pacing&&frame_deadline.stalled()){
+            next_tick=clock::now();
+            resynced=true;
+        }
+#endif
         audio_telemetry.end(swapped,simulation_ns,audio_activity);
         if(r15_probe&&swapped!=clock::time_point{}){
             gpu_queue.note_swap(f,std::chrono::duration_cast<std::chrono::nanoseconds>(swapped.time_since_epoch()).count());
@@ -2341,9 +2344,9 @@ int main(int argc,char **argv){
 #ifndef MODEL2_ORIGINAL
             if(stock_fixed_pacing){
                 const auto ms=[](auto t){return std::chrono::duration<double,std::milli>(t).count();};
-                std::fprintf(stderr,"; lag_ms %.2f worst_lag_ms %.2f skipped %u max_consecutive %u worst_sim_ms %.2f target %dx%d",
+                std::fprintf(stderr,"; lag_ms %.2f worst_lag_ms %.2f skipped %u max_consecutive %u rebases %u worst_sim_ms %.2f target %dx%d",
                     std::max(0.0,ms(now-next_tick)),ms(frame_deadline.worst_lag),frame_deadline.skipped,
-                    frame_deadline.max_consecutive,ms(frame_deadline.worst_sim),
+                    frame_deadline.max_consecutive,frame_deadline.rebases,ms(frame_deadline.worst_sim),
                     vf2_render_target_size().w,vf2_render_target_size().h);
                 frame_deadline.reset_window();
             }

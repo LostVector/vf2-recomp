@@ -480,7 +480,7 @@ void main(){
         return ok;
     }
     bool prepare(const gpu2d_frame &f)override{return stage(f)&&upload();}
-    bool paint(unsigned pass,uintptr_t target,bool flip_y,bool clear)override{
+    bool paint(unsigned pass,uintptr_t target,bool flip_y,bool clear,bool clear_depth=false)override{
         if(pass>=3||version==~0ull||staged)return false;
         GLint prior=0;
         if(target){
@@ -491,7 +491,7 @@ void main(){
         glViewport(0,0,vf2_render_target_size().w,vf2_render_target_size().h);glDisable(GL_DEPTH_TEST);glDisable(GL_SCISSOR_TEST);glDisable(GL_BLEND);glDisable(GL_CULL_FACE);glDisable(GL_DITHER);
         if(clear){
             uint32_t pen=pass==0?last_pens[0]:0;
-            glClearColor(((pen>>16)&255)/255.f,((pen>>8)&255)/255.f,(pen&255)/255.f,(pen>>24)/255.f);glClear(GL_COLOR_BUFFER_BIT);
+            glClearColor(((pen>>16)&255)/255.f,((pen>>8)&255)/255.f,(pen&255)/255.f,(pen>>24)/255.f);glClear(GL_COLOR_BUFFER_BIT|(clear_depth?GL_DEPTH_BUFFER_BIT:0));
         }
         glUseProgram(program);glUniform1f(flip_loc,flip_y?-1.f:1.f);
         if(gpu_line_scroll){glActiveTexture(GL_TEXTURE3);glBindTexture(GL_TEXTURE_2D,scroll_texture);}
@@ -506,6 +506,17 @@ void main(){
         if(counts[pass])glDrawArrays(GL_TRIANGLES,starts[pass],counts[pass]);
         for(unsigned i=0;i<4;i++)glDisableVertexAttribArray(i);glBindBuffer(GL_ARRAY_BUFFER,0);
         if(target)glBindFramebuffer(GL_FRAMEBUFFER,prior);return glGetError()==GL_NO_ERROR;
+    }
+    bool paint_canvas(uintptr_t target)override{
+        if(!target)return false;
+        GLint prior=0;
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING,&prior);
+        glBindFramebuffer(GL_FRAMEBUFFER,fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,GLuint(target),0);
+        const bool ok=glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE&&
+            paint(0,0,true,true)&&paint(1,0,true,false)&&paint(2,0,true,false);
+        glBindFramebuffer(GL_FRAMEBUFFER,prior);
+        return ok;
     }
     bool submit(const gpu2d_frame &f)override{
         if(!prepare(f))return false;

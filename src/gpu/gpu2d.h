@@ -52,8 +52,9 @@ public:
     // all inputs needed by upload(), so the board may advance between them.
     virtual bool stage(const gpu2d_frame &frame)=0;
     virtual bool upload()=0;
-    virtual bool paint(unsigned pass,uintptr_t target,bool flip_y,bool clear)=0;
+    virtual bool paint(unsigned pass,uintptr_t target,bool flip_y,bool clear,bool clear_depth=false)=0;
     // RGBA texture, row zero at v=0 as with the host's CPU layer uploads.
     virtual uintptr_t target_handle(unsigned pass)const=0;
+    virtual bool paint_canvas(uintptr_t target)=0;
 };
 std::unique_ptr<gpu2d> gpu2d_create_gles2();

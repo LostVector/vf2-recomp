@@ -2031,6 +2031,12 @@ class gles2 final:public gpu3d {
                          (unsigned long long)painted_frames+1,phase,elapsed);
     }
 
+#ifndef MODEL2_ORIGINAL
+    const bool combined_canvas_clear=std::getenv("VF2_COMPACT_CANVAS_PASS")!=nullptr;
+#else
+    static constexpr bool combined_canvas_clear=false;
+#endif
+
     bool paint_batch(const gpu3d_frame &f,int target,bool owners){
         auto phase=trace_slow_submits?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
         GLint prior;glGetIntegerv(GL_FRAMEBUFFER_BINDING,&prior);
@@ -2044,8 +2050,9 @@ class gles2 final:public gpu3d {
         if(!owners&&f.underlay){
             // Clear depth before any colour drawing. A mid-frame depth clear
             // can split a tile-based GPU's render pass and spill the colour.
-            glDepthMask(GL_TRUE);glClearDepthf(1);glDisable(GL_SCISSOR_TEST);glClear(GL_DEPTH_BUFFER_BIT);
-            if(!f.underlay(f.layers)){glBindFramebuffer(GL_FRAMEBUFFER,prior);return false;}
+            glDepthMask(GL_TRUE);glClearDepthf(1);glDisable(GL_SCISSOR_TEST);
+            if(!combined_canvas_clear)glClear(GL_DEPTH_BUFFER_BIT);
+            if(!f.underlay(f.layers,combined_canvas_clear)){glBindFramebuffer(GL_FRAMEBUFFER,prior);return false;}
         }
         trace_submit_phase("target-underlay",phase);
         if(trace_slow_submits)phase=std::chrono::steady_clock::now();
@@ -2350,8 +2357,9 @@ class gles2 final:public gpu3d {
         if(!owners&&f.underlay){
             // Clear depth before any colour drawing. A mid-frame depth clear
             // can split a tile-based GPU's render pass and spill the colour.
-            glDepthMask(GL_TRUE);glClearDepthf(1);glDisable(GL_SCISSOR_TEST);glClear(GL_DEPTH_BUFFER_BIT);
-            if(!f.underlay(f.layers)){glBindFramebuffer(GL_FRAMEBUFFER,prior);return false;}
+            glDepthMask(GL_TRUE);glClearDepthf(1);glDisable(GL_SCISSOR_TEST);
+            if(!combined_canvas_clear)glClear(GL_DEPTH_BUFFER_BIT);
+            if(!f.underlay(f.layers,combined_canvas_clear)){glBindFramebuffer(GL_FRAMEBUFFER,prior);return false;}
         }
         glViewport(0,0,width,height);glEnable(GL_DEPTH_TEST);glDepthFunc(GL_LESS);glDepthMask(GL_TRUE);glClearDepthf(1.f);glDisable(GL_CULL_FACE);glDisable(GL_BLEND);glDisable(GL_SCISSOR_TEST);
         glDisable(GL_DITHER);glClearColor(owners?1.f:0.f,owners?1.f:0.f,owners?1.f:0.f,owners?1.f:0.f);if(owners||!f.underlay)glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);

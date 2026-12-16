@@ -1464,10 +1464,15 @@ int main(int argc,char **argv){
     model2a::render_inputs presented_inputs{};
     bool have_presented_inputs=false,presented_canvas=false,presented_separate=false;
     uint64_t repeated_frames=0;
+#ifndef MODEL2_ORIGINAL
+    const bool compact_canvas_pass=std::getenv("VF2_COMPACT_CANVAS_PASS")!=nullptr;
+#else
+    constexpr bool compact_canvas_pass=false;
+#endif
     auto layers=[&](gpu3d_frame &frame){
         if(!canvas_ready)return;
         frame.layers=tile_gpu.get();
-        frame.underlay=[](void *p){auto *tiles=static_cast<gpu2d*>(p);return tiles->paint(0,0,true,true)&&tiles->paint(1,0,true,false);};
+        frame.underlay=[](void *p,bool clear_depth){auto *tiles=static_cast<gpu2d*>(p);return tiles->paint(0,0,true,true,clear_depth)&&tiles->paint(1,0,true,false);};
         frame.overlay=[](void *p){return static_cast<gpu2d*>(p)->paint(2,0,true,false);};
     };
     // Probe only (VF2_SIM_GAP): the serial window between the end of the
@@ -2161,7 +2166,9 @@ int main(int argc,char **argv){
             audio_activity|=acm_audio_telemetry::upload;
             if(queued_gpu&&(!gpu_queue.drain(gpu_slot,3,f)||!tile_gpu->upload()))return 1;
             next_simulation();uintptr_t target=reinterpret_cast<uintptr_t>(gpu->target_handle(gpu_slot));
-            if(!tile_gpu->paint(0,target,true,true)||!tile_gpu->paint(1,target,true,false)||!tile_gpu->paint(2,target,true,false)){std::fprintf(stderr,"Tile canvas failed\n");return 1;}
+            const bool painted=compact_canvas_pass?tile_gpu->paint_canvas(target):
+                (tile_gpu->paint(0,target,true,true)&&tile_gpu->paint(1,target,true,false)&&tile_gpu->paint(2,target,true,false));
+            if(!painted){std::fprintf(stderr,"Tile canvas failed\n");return 1;}
             canvas_drawn=true;canvas_slot=gpu_slot;
         }
         mark(1);

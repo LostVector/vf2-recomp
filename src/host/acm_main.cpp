@@ -12,6 +12,9 @@
 #include "arm_cpu_samples.h"
 #include "guest_pc_profile.h"
 #include "acm_slot_checkpoint.h"
+#ifndef MODEL2_ORIGINAL
+#include "acm_frame_deadline.h"
+#endif
 #include "acm_audio_telemetry.h"
 #include "gpu3d_snapshot.h"
 #include "../gpu/geometry_frame.h"
@@ -1502,8 +1505,19 @@ int main(int argc,char **argv){
         else ok=tile_gpu->submit(frame);
         tile_prepare_ms+=milliseconds(start);return ok;
     };
+#ifndef MODEL2_ORIGINAL
+    const bool stock_fixed_pacing=std::getenv("VF2_STOCK_HOST")&&!headless&&!uncapped&&
+        !simulation_only&&!graphics_only;
+    const char *skip_setting=std::getenv("VF2_FRAMESKIP");
+    const bool auto_skip=stock_fixed_pacing&&(!skip_setting||std::strcmp(skip_setting,"0")!=0);
+    acm_frame_deadline frame_deadline;
+    if(stock_fixed_pacing)std::fprintf(stderr,"VF2 clock: fixed 57.52 Hz, frame skip %s\n",
+        auto_skip?"on":"off");
+#else
+    constexpr bool auto_skip=false;
+#endif
     const bool early_tiles=std::getenv("VF2_EARLY_TILE_STAGING")&&queued_gpu&&pipeline&&
-                           camera_packets&&!graphics_only&&!reduced_cadence;
+                           camera_packets&&!graphics_only&&!reduced_cadence&&!auto_skip;
     std::atomic<bool> tile_renderer_idle{false};
     auto tile_capture=model2a::vblank_tiles::unavailable;
     gpu2d_frame pending_tiles;
@@ -1587,6 +1601,9 @@ int main(int argc,char **argv){
     const uint64_t first_frame=f;
     auto since=[](auto end,auto start){return std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count();};
     double phase_ms[6]={};auto window_began=began;std::vector<uint32_t> capture_pixels;
+#ifndef MODEL2_ORIGINAL
+    auto stock_clock_began=began;
+#endif
 #ifdef MODEL2_ORIGINAL
     const bool verify_midi=std::getenv("DAYTONA_VERIFY_MIDI")!=nullptr;
     uint64_t midi_fingerprint=14695981039346656037ull;
@@ -1893,7 +1910,14 @@ int main(int argc,char **argv){
         const bool skip_draw=!(capture_tick||frame_capture)&&(skip_for_deadline||
             (reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count));
 #else
-        const bool skip_draw=reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count&&!(capture_tick||frame_capture);
+        const auto draw_start=clock::now();
+        const auto deadline=next_tick+acm_frame_deadline::period;
+        const bool can_skip=auto_skip&&have_presented_inputs&&!capture_tick&&!frame_capture;
+        const bool deadline_skip=frame_deadline.skip(draw_start,deadline,can_skip);
+        const bool skip_draw=deadline_skip||
+            (reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count&&!(capture_tick||frame_capture));
+        if(stock_fixed_pacing)
+            frame_deadline.simulated(std::chrono::nanoseconds(simulation_ns),draw_start-deadline);
 #endif
         int r165_gate=-1,r165_course=-1,r165_mode=-1;
         std::chrono::nanoseconds r165_self{};
@@ -2238,12 +2262,16 @@ int main(int argc,char **argv){
             }
         }
 #endif
+#ifndef MODEL2_ORIGINAL
+        if(auto_skip&&!skip_draw&&!render_repeat)
+            frame_deadline.rendered(clock::now()-draw_start);
+#endif
         int64_t deadline_ns=0;
         bool resynced=false;
         if(!uncapped&&!headless){
 #ifndef MODEL2_ORIGINAL
-            const auto pace_period=vf2_display_pace_period_ns
-                ?std::chrono::nanoseconds(vf2_display_pace_period_ns()):tick_period;
+            const auto pace_period=stock_fixed_pacing?acm_frame_deadline::period:
+                (vf2_display_pace_period_ns?std::chrono::nanoseconds(vf2_display_pace_period_ns()):tick_period);
             next_tick+=pace_period;
 #else
             next_tick+=tick_period;
@@ -2255,6 +2283,9 @@ int main(int argc,char **argv){
                 while(clock::now()<present_target){}
             }else std::this_thread::sleep_until(present_target);
             const auto now=clock::now();            if(frame_trace_path)sleep_end_ns=since(now,began);
+#ifndef MODEL2_ORIGINAL
+            if(!stock_fixed_pacing)
+#endif
             if(now-next_tick>std::chrono::milliseconds(100)){next_tick=now;resynced=true;}
         }
         if(present_at_tick&&!headless&&!simulation_only&&!skip_draw){
@@ -2264,6 +2295,16 @@ int main(int argc,char **argv){
             ++presented;swapped=clock::now();timing.mark(render_timing::swap);
             if(sim_gap_trace)gap_row.sw=since(swapped,gap_origin);
         }
+#ifndef MODEL2_ORIGINAL
+        if(stock_fixed_pacing&&f==first_frame){
+            // Shader/atlas startup belongs to the launch, before the first
+            // picture. Anchor once and preserve the clock during gameplay.
+            next_tick=clock::now();
+            stock_clock_began=next_tick-acm_frame_deadline::period;
+            window_began=stock_clock_began;
+            frame_deadline.reset_window();
+        }
+#endif
         audio_telemetry.end(swapped,simulation_ns,audio_activity);
         if(r15_probe&&swapped!=clock::time_point{}){
             gpu_queue.note_swap(f,std::chrono::duration_cast<std::chrono::nanoseconds>(swapped.time_since_epoch()).count());
@@ -2283,10 +2324,31 @@ int main(int argc,char **argv){
             std::fprintf(stderr,"SIMGAP %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld\n",
                 gap_row.tick,gap_row.fs,gap_row.ss,gap_row.se,gap_row.jn,gap_row.ps,gap_row.pe,gap_row.cs,gap_row.ce,gap_row.nx,gap_row.sw);
         if(sample_each_frame)cpu_samples.dump_window(f+1);
-        if(f%report_every==report_every-1){
+#ifndef MODEL2_ORIGINAL
+        const auto report_frame=stock_fixed_pacing?f-first_frame:f;
+#else
+        const auto report_frame=f;
+#endif
+        if(report_frame%report_every==report_every-1){
             auto now=clock::now();rusage usage{};getrusage(RUSAGE_SELF,&usage);
-            double elapsed=std::chrono::duration<double>(now-began).count(),window=std::chrono::duration<double>(now-window_began).count();
-            std::fprintf(stderr,"Frame %llu; %.2f fps average, %.2f recent; peak RSS %ld KiB; ms/frame CPU %.2f render %.2f sync %.2f composite %.2f swap %.2f audio/input/pace %.2f\n",(unsigned long long)(f+1),(f+1)/elapsed,report_every/window,usage.ru_maxrss,phase_ms[0]/report_every,phase_ms[1]/report_every,phase_ms[2]/report_every,phase_ms[3]/report_every,phase_ms[4]/report_every,phase_ms[5]/report_every);
+#ifndef MODEL2_ORIGINAL
+            const auto report_start=stock_fixed_pacing?stock_clock_began:began;
+#else
+            const auto report_start=began;
+#endif
+            double elapsed=std::chrono::duration<double>(now-report_start).count(),window=std::chrono::duration<double>(now-window_began).count();
+            std::fprintf(stderr,"Frame %llu; %.2f fps average, %.2f recent; peak RSS %ld KiB; ms/frame CPU %.2f render %.2f sync %.2f composite %.2f swap %.2f audio/input/pace %.2f",(unsigned long long)(f+1),(f-first_frame+1)/elapsed,report_every/window,usage.ru_maxrss,phase_ms[0]/report_every,phase_ms[1]/report_every,phase_ms[2]/report_every,phase_ms[3]/report_every,phase_ms[4]/report_every,phase_ms[5]/report_every);
+#ifndef MODEL2_ORIGINAL
+            if(stock_fixed_pacing){
+                const auto ms=[](auto t){return std::chrono::duration<double,std::milli>(t).count();};
+                std::fprintf(stderr,"; lag_ms %.2f worst_lag_ms %.2f skipped %u max_consecutive %u worst_sim_ms %.2f target %dx%d",
+                    std::max(0.0,ms(now-next_tick)),ms(frame_deadline.worst_lag),frame_deadline.skipped,
+                    frame_deadline.max_consecutive,ms(frame_deadline.worst_sim),
+                    vf2_render_target_size().w,vf2_render_target_size().h);
+                frame_deadline.reset_window();
+            }
+#endif
+            std::fputc('\n',stderr);
             std::fill(phase_ms,phase_ms+6,0);window_began=now;
             cpu_samples.dump(f+1);
             if(g_rom_residency)machine.rom_residency_report();

@@ -361,6 +361,7 @@ start_power() {
 }
 
 start_overlay() {
+    game_log_start=$(wc -l </tmp/.game.log 2>/dev/null) || game_log_start=0
     rm -f "$st/overlay-exit" "$st/overlay-power" "$st/daytona-steering.log" "$st/audio-dropouts.log"
     ACM_RESUME_SLOT="$resume_slot" ACM_STOCK_GAIN="$menu_gain" ACM_STEER_RECEIPT="$st/daytona-steering.log" "$rt/run-overlay-game" "$overlay_name" >>/tmp/.game.log 2>&1 &
     vf2_pid=$!
@@ -409,6 +410,10 @@ log_overlay_exit() {
         signal=0
         [ "$1" -le 128 ] || signal=$(("$1" - 128))
         say "$overlay_name exit rc=$1 signal=$signal cause=launcher-failure"
+    fi
+    if [ "$overlay_name" = VF2 ]; then
+        tail -n "+$((game_log_start + 1))" /tmp/.game.log |
+            grep '^Frame .*; lag_ms ' >>"$log" && flush_log_copy
     fi
     if [ -s "$st/audio-dropouts.log" ]; then
         cat "$st/audio-dropouts.log" >>"$log" || say "unable to append audio telemetry"

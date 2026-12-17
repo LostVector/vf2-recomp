@@ -1270,6 +1270,8 @@ int main(int argc,char **argv){
     std::signal(SIGINT,stop);std::signal(SIGTERM,stop);
     vf2_egl_context egl;if(!egl.open(headless)){std::fprintf(stderr,"EGL initialization failed: %x\n",eglGetError());return 1;}
     const bool queued_gpu=std::getenv("VF2_GPU_QUEUE")&&!simulation_only;
+    const bool post_swap_fence=queued_gpu&&!headless&&
+        !std::getenv("VF2_DE_ACTIVE")&&std::getenv("VF2_POST_SWAP_FENCE");
     const int simulation_core=std::getenv("VF2_SIM_CPU")?std::atoi(std::getenv("VF2_SIM_CPU")):-1;
     // Pinning the simulation to a core the render threads cannot use isolates it
     // (sim p95 17.18 vs 17.65) but costs the render pipeline a core, which is
@@ -2274,8 +2276,12 @@ int main(int argc,char **argv){
         timing.mark(render_timing::composite);
         if(timing.serialized)glFinish();
         timing.mark(render_timing::gpu_composite);
-        if(queued_gpu){if(!gpu_queue.end_frame(gpu_slot,f,frame_input_ns))return 1;}
-        else if(g_sync_gpu)glFinish();
+        if(queued_gpu){
+            if(post_swap_fence){
+                // Leave the window commands pending for EGL's next flip page.
+                if(!gpu_queue.drain(gpu_slot,5,f))return 1;
+            }else if(!gpu_queue.end_frame(gpu_slot,f,frame_input_ns))return 1;
+        }else if(g_sync_gpu)glFinish();
         timing.mark(render_timing::flush);
         if(input.pause_request&&!stopping){
             // Capture the frame which is about to be presented, before the
@@ -2402,6 +2408,7 @@ int main(int argc,char **argv){
         if(!present_at_tick){
             if(frame_trace_path)swap_start_ns=since(clock::now(),began);
             if(!egl.swap()){std::fprintf(stderr,"EGL swap failed: %x\n",eglGetError());return 1;}
+            if(post_swap_fence&&!gpu_queue.end_frame(gpu_slot,f,frame_input_ns))return 1;
             ++presented;
             mark(4);swapped=phase;timing.mark(render_timing::swap);
             if(sim_gap_trace)gap_row.sw=since(swapped,gap_origin);
@@ -2486,6 +2493,7 @@ int main(int argc,char **argv){
             // The sleep is charged to the pace stage by the mark(5) below.
             if(frame_trace_path)swap_start_ns=since(clock::now(),began);
             if(!egl.swap()){std::fprintf(stderr,"EGL swap failed: %x\n",eglGetError());return 1;}
+            if(post_swap_fence&&!gpu_queue.end_frame(gpu_slot,f,frame_input_ns))return 1;
             ++presented;swapped=clock::now();timing.mark(render_timing::swap);
             if(sim_gap_trace)gap_row.sw=since(swapped,gap_origin);
         }

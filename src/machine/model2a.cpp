@@ -5076,10 +5076,11 @@ template<class IO> void model2a::sound_checkpoint_state(IO &io)
 	for (auto &line : m_line_queue) io.vec(line);
 	io.bytes(&m_level, sizeof m_level);
 	io.bytes(&m_limit, sizeof m_limit);
-	m_68k->checkpoint_state(io);
 #ifdef MODEL2_ORIGINAL
+	m_68k->checkpoint_state(io);
 	m_original_sound->checkpoint_state(io);
 #else
+	m_68k->checkpoint_state(io, &m_snd_bus->ram_tag, &m_snd_bus->scsp_tag);
 	io.bytes(m_soundram.data(), m_soundram.size() * sizeof(u16));
 	std::vector<uint8_t> chip;
 	if constexpr (!IO::loading) m_scsp->save_checkpoint(chip);

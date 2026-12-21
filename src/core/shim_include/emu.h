@@ -229,14 +229,18 @@ protected:
 	}
 	template <typename T> void save_item(T &, const char *) {}
 	template <typename T> void save_pointer(T *, const char *, size_t) {}
-	template<class IO> void execution_state(IO &io, const void *delay_tag)
+	template<class IO> void execution_state(IO &io, const void *ram_tag, const void *scsp_tag)
 	{
 		io.pod(m_cycles_running); io.pod(m_total_base); io.pod(m_access_to_be_redone);
-		bool delayed = m_access_before_delay_tag != nullptr;
+		// Keep the original one-byte representation of no wait and a RAM wait.
+		// The SCSP also has a wait state, including on the non-fast RAM bus.
+		uint8_t delayed = m_access_before_delay_tag ?
+			(m_access_before_delay_tag == scsp_tag ? 2 : 1) : 0;
 		io.pod(delayed);
 		if constexpr (IO::loading) {
-			io.check(!delayed || delay_tag);
-			m_access_before_delay_tag = delayed ? delay_tag : nullptr;
+			const void *tag = delayed == 1 ? ram_tag : delayed == 2 ? scsp_tag : nullptr;
+			io.check(delayed == 0 || tag);
+			m_access_before_delay_tag = tag;
 		}
 	}
 

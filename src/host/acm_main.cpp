@@ -1,3 +1,4 @@
+#include "vf2_mali_worker.h"
 // Small native fbdev/EGL frontend for the Astro City Mini. The board and the
 // game's native code are unchanged; desktop SDL3/RmlUi are not needed here.
 #include "../machine/model2a.h"
@@ -1268,7 +1269,7 @@ int main(int argc,char **argv){
     if(!detached_audio.empty()&&!load_state_path.empty()&&!slot_resume)
         std::fprintf(stderr,"Detached audio: worker board starts from power-on; the checkpoint carries no sound state\n");
     std::signal(SIGINT,stop);std::signal(SIGTERM,stop);
-    vf2_egl_context egl;if(!egl.open(headless)){std::fprintf(stderr,"EGL initialization failed: %x\n",eglGetError());return 1;}
+    vf2_egl_context egl;if(!vf2_mali::initialize([&]{return egl.open(headless);})){std::fprintf(stderr,"EGL initialization failed: %x\n",eglGetError());return 1;}
     const bool queued_gpu=std::getenv("VF2_GPU_QUEUE")&&!simulation_only;
     const bool post_swap_fence=queued_gpu&&!headless&&
         !std::getenv("VF2_DE_ACTIVE")&&std::getenv("VF2_POST_SWAP_FENCE");

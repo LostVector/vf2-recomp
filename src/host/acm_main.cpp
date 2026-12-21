@@ -2571,8 +2571,15 @@ int main(int argc,char **argv){
                                 return 1;
                             }
                             if(saved)menu.slots[menu.slot]=true;
-                            if(saved&&use_native)native.slot_thumbnail(menu.slot,stem(menu.slot)+".png");
                             menu.message=saved?"GAME SAVED":"SAVE FAILED";
+                            if(!saved)std::fprintf(stderr,"Pause slot save failed: dir='%s' slot=%u\n",
+                                save_dir.c_str(),menu.slot);
+                            if(saved&&use_native){
+                                // Show that it worked: back to the System Menu.
+                                native.slot_thumbnail(menu.slot,stem(menu.slot)+".png");
+                                menu.mode=acm_pause_screen::action::none;
+                                menu.message={};
+                            }
                         }
                         if(action==acm_pause_screen::action::load)
                             pause_exit=74+int(menu.slot);

@@ -49,6 +49,8 @@ int main(int argc,char **argv){
         press(x,B::ok); shot(x,"exit-confirm");
         acm_pause_screen r; r.update(0); r.selected=3;
         press(r,B::ok); shot(r,"reset-confirm");
+        acm_pause_screen f; f.update(0); f.selected=1;
+        press(f,B::ok); f.message="SAVE FAILED"; shot(f,"save-failed");
         if(x.mode!=A::exit||!x.confirming())++failures;
     }
     return failures?1:0;

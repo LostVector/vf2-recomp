@@ -123,7 +123,7 @@ public:
             }
         }else if(menu.message=="SAVE FAILED"){
             put(out,dialog);
-            put_centered(out,label[1],640,208+115,0xffff4040u);
+            text(out,"SAVE FAILED",640,208+115,3,0xffff6060u);
         }
     }
     int width() const {return W;}
@@ -208,6 +208,20 @@ private:
                 };
                 d=0xff000000u|mix(16,tr)|mix(8,tg)|mix(0,tb);
             }
+    }
+    // Message text from the boot-status 8x8 font, centred on logical (cx, cy).
+    void text(std::vector<uint32_t> &out,std::string_view s,int cx,int cy,int scale,uint32_t color) const {
+        const int w=int(s.size())*8*scale,x0=sx_px(cx)-w/2,y0=sy_px(cy)-4*scale;
+        for(size_t i=0;i<s.size();++i){
+            const unsigned char c=s[i];
+            for(int row=0;row<8;++row)for(int col=0;col<8;++col){
+                if(!(bootstatus_font8x8[c<128?c:'?'][row]&(1<<col)))continue;
+                for(int dy=0;dy<scale;++dy)for(int dx=0;dx<scale;++dx){
+                    const int x=x0+int(i)*8*scale+col*scale+dx,y=y0+row*scale+dy;
+                    if(x>=0&&x<W&&y>=0&&y<H)out[size_t(y)*W+x]=color;
+                }
+            }
+        }
     }
     void put_centered(std::vector<uint32_t> &out,const sprite &s,int cx,int cy,uint32_t tint=0xffffffffu) const {
         put(out,s,sx_px(cx)-s.w/2-s.x,sy_px(cy)-s.h/2-s.y,tint);

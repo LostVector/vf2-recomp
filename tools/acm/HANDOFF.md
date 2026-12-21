@@ -4,6 +4,10 @@ Current VF2 checkpoint from November 27, 2026. The sections below it retain the 
 
 For Daytona USA, see the [current Daytona priorities](DAYTONA.md#current-priorities).
 
+See the [December experiment log](EXPERIMENT-LOG.md) for later results and
+[boot-screen findings](BOOT-SCREEN-FINDINGS.md) for NANDC, USB detection and
+display investigation.
+
 ## Current VF2 performance plan
 
 The performance investigation is paused. The current target is sustained

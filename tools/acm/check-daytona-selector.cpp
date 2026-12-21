@@ -3,6 +3,7 @@
 
 #include <cassert>
 #include <cstdio>
+#include <vector>
 
 int main()
 {
@@ -53,5 +54,35 @@ int main()
     assert(tap.apply(160,0,2)==128);
     assert(tap.apply(128,1,2)==224);
     for(int i=0;i<300;++i)assert(tap.apply(224,0,2)==224);
+    // The sound queue index may change without changing the live handler.
+    // Follow the scheduler's linked tasks and ignore callbacks in inactive slots.
+    std::vector<uint8_t> workram(0x5000);
+    auto put=[&](size_t offset,uint32_t word){
+        for(unsigned byte=0;byte<4;++byte)
+            workram[offset+byte]=uint8_t(word>>(8*byte));
+    };
+    put(0x4008,0x380);
+    put(0x438c,0x225464);
+    auto dispatch=[&](uint32_t address){
+        if(address==0x22558c+4 || address==0x2255d0+4)return 0x2256e0u;
+        if(address==0x22558c+36 || address==0x2255d0+36)return 0x225c24u;
+        return 0u;
+    };
+    workram[0x43e2]=1;
+    assert(daytona_panel_steering::live_selector(workram,2,dispatch)==0);
+    put(0x4380,0x80000000);
+    for(unsigned index=0;index<16;++index){
+        workram[0x3002]=uint8_t(index);
+        assert(daytona_panel_steering::live_selector(workram,2,dispatch)==1);
+    }
+    workram[0x43e2]=9;
+    assert(daytona_panel_steering::live_selector(workram,2,dispatch)==2);
+    put(0x438c,0x22549c);
+    assert(daytona_panel_steering::live_selector(workram,2,dispatch)==2);
+    workram[0x43e2]=8;
+    assert(daytona_panel_steering::live_selector(workram,2,dispatch)==0);
+    put(0x4008,0x80000000);
+    assert(daytona_panel_steering::live_selector(workram,2,dispatch)==0);
+
     std::puts("selector cursor entry, course/transmission transition and five-second holds passed");
 }

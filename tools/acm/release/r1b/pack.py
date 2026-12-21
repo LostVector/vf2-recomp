@@ -14,6 +14,8 @@ assert a.parse_uimage(kernel,'kernel')['header_crc_ok']
 template=a.parse_uimage(old,'R1 URAMDISK')
 entries=a.parse_cpio(a.gunzip_first(template['payload']))
 assert next(e['data'] for e in entries if e['name']=='init')==(p/'init-release').read_bytes()
+assert next(e['data'] for e in entries if e['name']=='usb-poll-delay')==(out/'usb-poll-delay').read_bytes()
+assert next(e['data'] for e in entries if e['name']=='bs7-stock-wrapper')==(p/'bs7-stock-wrapper').read_bytes()
 new=[dict(e,data=(out/'bootstatus').read_bytes()) if e['name']=='bootstatus' else e for e in entries]
 assert [e['name'] for e,n in zip(entries,new) if e!=n]==['bootstatus']
 cpio=a.pack_cpio(new)

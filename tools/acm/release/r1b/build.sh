@@ -10,6 +10,8 @@ python3 "$source/extract-strip.py" "$2" "$3" "$out/strip-data.h"
     arm-linux-gnueabihf-gcc -Os -marm -march=armv7ve -mfpu=neon-vfpv4 \
         -mtune=cortex-a7 -ffunction-sections -fdata-sections \
         -static -nostdlib -ffreestanding -Wl,--build-id=none -I"$out" bootstatus.c -o "$out/bootstatus"
+    arm-linux-gnueabihf-gcc -Os -marm -march=armv7ve -mfpu=neon-vfpv4 -mtune=cortex-a7 \
+        -static -nostdlib -ffreestanding -Wl,--build-id=none -s usb-poll-delay.c -o "$out/usb-poll-delay"
 )
 printf '%s  %s\n' f250dac14b7af5fabd67b13b50158d42b35958bc592b52800bfaa8127d23a5c4 \
     "$out/bootstatus" | sha256sum --check

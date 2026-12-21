@@ -2,7 +2,7 @@
 set -eu
 . /tmp/save-ui-arm-a/recipes/arm-a-env.sh
 cd /tmp/acm-save-ui
-root=/tmp/acm-save-ui/gate
+root=/tmp/save-ui-arm-a/fixture
 runtime=/work/vf2-recomp/build/acm/runtime
 stock=/tmp/r337-n31/dry/nand-root/usr/lib
 case "$1" in

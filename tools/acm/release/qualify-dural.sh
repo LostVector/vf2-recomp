@@ -16,7 +16,7 @@ for variant in reference candidate; do
         binary="$root/build/vf2-acm"
     fi
     VF2_FRAME_TRACE="$out/$variant.csv" qemu-arm-static -cpu cortex-a7 \
-        -E LD_PRELOAD="$root/build/evdev.so" "$runtime/ld-linux-armhf.so.3" \
+        -E LD_PRELOAD="$root/fixture/evdev.so" "$runtime/ld-linux-armhf.so.3" \
         --library-path "$runtime:$stock/usr/lib:$stock/lib" "$binary" \
         /work/vf2-recomp/roms/vf2.zip --uncapped --no-sound-board --detached-audio muted \
         --load-state /tmp/r312/dural-input.checkpoint --script /tmp/r324/dural-inputs.txt \

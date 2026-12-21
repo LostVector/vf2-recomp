@@ -6,17 +6,6 @@ root=/tmp/save-ui-arm-a/slot-qualification
 runtime=/work/vf2-recomp/build/acm/runtime
 stock=/tmp/r337-n31/dry/nand-root/usr/lib
 mkdir -p "$root"
-sed '/^void glReadPixels() {}/d' tools/acm/check-daytona-evdev.c >"$root/evdev.c"
-cat >>"$root/evdev.c" <<'EOS'
-unsigned eglSwapBuffers(ptr d,ptr s){return 1;}
-void glReadPixels(int x,int y,int w,int h,unsigned format,unsigned type,void *out){
-    unsigned char *pixels=out;
-    for(int j=0;j<h;++j)for(int i=0;i<w;++i){
-        *pixels++=i%256; *pixels++=j%256; *pixels++=128; *pixels++=255;
-    }
-}
-EOS
-arm-linux-gnueabihf-gcc -O2 -shared -fPIC -o "$root/evdev.so" "$root/evdev.c" -ldl
 cat >"$root/pause.events" <<'EOS'
 30 59 1
 30 60 1
@@ -37,7 +26,7 @@ EOS
 
 play() {
     exe=$1 rom=$2; shift 2
-    qemu-arm-static -cpu cortex-a7 -E LD_PRELOAD="$root/evdev.so" "$runtime/ld-linux-armhf.so.3" \
+    qemu-arm-static -cpu cortex-a7 -E LD_PRELOAD="/tmp/save-ui-arm-a/fixture/evdev.so" "$runtime/ld-linux-armhf.so.3" \
         --library-path "$runtime:$stock:/tmp/r337-n31/dry/nand-root/lib" \
         "$exe" "$rom" --uncapped --no-sound-board --detached-audio muted "$@"
 }

@@ -59,3 +59,9 @@ void glReadPixels(int x, int y, int width, int height, unsigned format, unsigned
         }
     }
 }
+
+void glGetFramebufferAttachmentParameteriv(unsigned target, unsigned attachment,
+                                           unsigned name, int *value)
+{
+    *value = name == 0x8D6C ? 4 : 0; /* GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_SAMPLES_EXT */
+}

@@ -46,7 +46,7 @@ Paths beginning `release/`, `usb-boot/` and `vf2-candidate/` are relative to `to
 | `NANDC:/usb-poll-delay` | `1c43df9c9433f46c3b29038852ed2d38e6b64127a838e3d646e8e6db306c8758` | `13a70eb` exact ARM rebuild. | Extracted ramdisk and compiled byte comparison |
 | `NANDC:/bs7-stock-wrapper` | `a8076d3d28d21e02012b20eaf7dbf75409a6277134439025f282e368e3305abf` | `13a70eb` exact shell blob. | Extracted ramdisk |
 | `NANDC:/bin/busybox and applet symlinks` | `17aade0fb62f22d8821b6088d4cb984f52fd646f34792e93c38688dc7fd1fc5a` | External BusyBox input inherited from R1, including applet symlink metadata. | Extracted ramdisk. SHA-256 is the BusyBox executable |
-| `R1b installation uRamdisk` | `9887bfa6e924c763ab67cbdae8893e0ed1af28e8bc671b21e07be8d28a613237` | UNCOMMITTED exact recipe. `install-r1b/build.py`, `init` and `io` with archived installer template. | PC installer archive and device receipt. The installed partition is listed above |
+| `R1b installation uRamdisk` | `9887bfa6e924c763ab67cbdae8893e0ed1af28e8bc671b21e07be8d28a613237` | `6bfc244` exact rebuild via `release/r1b-installer/build.py` with archived installer template. | PC installer archive and device receipt. The installed partition is listed above |
 
 The historical Arm A reproducer consumes the original archived renderer, host and PGO artifacts. The save-UI release recipe compiles the four ported features from the branch and trains fresh PGO. Original experiment-only PCM pointer probes, wake-on-publication, selector tracing, and boot diagnostic renderers are outside the shipped port. The EGL test fixture is used only for offline gates.
 

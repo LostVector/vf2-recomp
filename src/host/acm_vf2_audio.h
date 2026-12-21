@@ -59,6 +59,8 @@ class audio {
 public:
     // The device's own view, for the detached sound board's report.
     uint64_t submitted=0,underruns=0,errors=0;
+    bool pause_output(){return !pcm||snd_pcm_drop(pcm)>=0;}
+    bool resume_output(){return !pcm||snd_pcm_prepare(pcm)>=0;}
     ~audio(){
         {std::lock_guard<std::mutex> held(lock);quit=true;}
         wake.notify_all();
@@ -265,6 +267,29 @@ public:
         return true;
     }
 
+    bool pause() {
+        std::unique_lock lock(mutex);
+        pause_requested=true;
+        ready.notify_all();
+        if(!ready.wait_for(lock,std::chrono::seconds(2),[&]{return parked||failed;})||failed){
+            pause_requested=false;
+            ready.notify_all();
+            return false;
+        }
+        if(speaker.pause_output())return true;
+        pause_requested=false;
+        ready.notify_all();
+        return false;
+    }
+
+    bool resume() {
+        std::lock_guard lock(mutex);
+        const bool ok=speaker.resume_output();
+        pause_requested=false;
+        ready.notify_all();
+        return ok;
+    }
+
     bool finish(bool drain)
     {
         {
@@ -357,7 +382,7 @@ private:
             unsigned queued=0;
             {
                 std::unique_lock lock(mutex);
-                const auto has_work = [&] { return failed || closing || !queue.empty(); };
+                const auto has_work = [&] { return failed || closing || pause_requested || !queue.empty(); };
 #ifndef MODEL2_ORIGINAL
                 if (run_ahead && speaker.submitted && !speaker.errors && !has_work()) {
                     lock.unlock();
@@ -368,6 +393,13 @@ private:
 #endif
                 if (!refill) {
                     ready.wait(lock, has_work);
+                    if(!closing&&!failed&&pause_requested&&queue.empty()){
+                        parked=true;
+                        ready.notify_all();
+                        ready.wait(lock,[&]{return closing||failed||!pause_requested;});
+                        parked=false;
+                        continue;
+                    }
                     if (failed || queue.empty()) return;
                     queued=queue.size();
                     next = std::move(queue.front());
@@ -382,6 +414,7 @@ private:
             if (!machine.run_sound_frame(next.events)) {
                 std::lock_guard lock(mutex);
                 failed = true;
+                ready.notify_all();
                 if (pcm_proof) room.notify_one();
                 std::fprintf(stderr, "Detached sound rejected MIDI at tick %llu\n", (unsigned long long)processed+1);
                 return;
@@ -423,7 +456,7 @@ private:
     const bool pcm_proof = !audible && std::getenv("VF2_SOUND_PCM_HASH");
     uint64_t pcm_hash = 14695981039346656037ull;
     std::deque<task> queue;
-    bool failed = false, closing = false;
+    bool failed = false, closing = false, pause_requested=false, parked=false;
     uint64_t processed = 0, midi_bytes = 0, generated = 0, cycles_at_start = 0, pc_total = 0, rejected = 0, starved = 0;
     size_t throttle_skip = 0, throttle_mod = 0;
     std::vector<uint64_t> pc_hits;

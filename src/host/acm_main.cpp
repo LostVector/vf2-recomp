@@ -12,6 +12,8 @@
 #include "arm_cpu_samples.h"
 #include "guest_pc_profile.h"
 #include "acm_slot_checkpoint.h"
+#include "acm_pause_screen.h"
+#include "acm_save_pair.h"
 #ifndef MODEL2_ORIGINAL
 #include "acm_frame_deadline.h"
 #endif
@@ -278,6 +280,8 @@ public:
             }
         }
         fds.push_back({fd});}}}
+    bool pause_enabled=false, menu_poll=false, pause_request=false, pause_rearm=false;
+    unsigned menu_buttons=0;
     ~controls(){for(const auto &device:fds)if(device.fd>=0)close(device.fd);}
     void poll(uint8_t ports[4]
 #ifdef MODEL2_ORIGINAL
@@ -309,7 +313,7 @@ public:
                 if(event.type!=EV_KEY||event.code>KEY_MAX)continue;
                 (stick?device.down:keys)[event.code]=event.value!=0;
                 pressed[event.code]|=event.value==1;
-                if(stick){
+                if(stick&&!menu_poll&&!pause_rearm){
                     if(event.code==KEY_F2)volume.select(event.value);
                     if(event.code==KEY_C||event.code==KEY_Z)volume.button(event.code==KEY_C,event.value);
                 }
@@ -323,9 +327,28 @@ public:
             }
             for(unsigned key=0;key<=KEY_MAX;++key)keys[key]|=device.down[key];
         }
-        if(stick)step_panel_volume(volume.steps);
         auto active=[&](int key){return keys[key]||pressed[key];};
         for(int i=0;i<4;i++)ports[i]=255;
+        if(pause_enabled){
+            menu_buttons=(active(KEY_UP)?acm_pause_screen::up:0)|(active(KEY_DOWN)?acm_pause_screen::down:0)|
+                (active(KEY_LEFT)?acm_pause_screen::left:0)|(active(KEY_RIGHT)?acm_pause_screen::right:0)|
+                ((active(KEY_A)||active(KEY_X))?acm_pause_screen::ok:0)|
+                ((active(KEY_B)||active(KEY_Y))?acm_pause_screen::back:0)|
+                ((active(KEY_F1)||active(KEY_F2)||active(KEY_C)||active(KEY_Z))?acm_pause_screen::opener:0);
+            if(active(KEY_POWER)){stop_cause=game_stop::power;stopping=1;return;}
+            if(active(KEY_ESC)){stop_cause=game_stop::escape;stopping=1;return;}
+            if(menu_poll)return;
+            if(pause_rearm){
+                pause_rearm=menu_buttons!=0;
+                return;
+            }
+            if(active(KEY_F1)&&active(KEY_F2)){
+                pause_request=true;
+                volume={};
+                return;
+            }
+        }
+        if(stick)step_panel_volume(volume.steps);
         auto set=[&](int port,uint8_t bit,bool held){if(held)ports[port]&=~bit;};
         set(0,1,(stick?volume.credit:active(KEY_F2))||active(KEY_5));set(0,0x10,active(KEY_F1)||active(KEY_ENTER));
 #ifdef MODEL2_ORIGINAL
@@ -386,7 +409,7 @@ public:
             return;
         }
 #endif
-        if(active(KEY_F1)&&active(KEY_F2)){
+        if(!pause_enabled&&active(KEY_F1)&&active(KEY_F2)){
             const auto now=std::chrono::steady_clock::now();
             if(quit_hold_start==std::chrono::steady_clock::time_point{})quit_hold_start=now;
             if(now-quit_hold_start>=std::chrono::seconds(2)){stop_cause=game_stop::chord;stopping=1;}
@@ -455,6 +478,8 @@ class audio {
 public:
     // The device's own view, for the detached sound board's report.
     uint64_t submitted=0,underruns=0,errors=0;
+    bool pause_output(){return !pcm||snd_pcm_drop(pcm)>=0;}
+    bool resume_output(){return !pcm||snd_pcm_prepare(pcm)>=0;}
     ~audio(){
         {std::lock_guard<std::mutex> held(lock);quit=true;}
         wake.notify_all();
@@ -694,6 +719,29 @@ public:
         }
         ready.notify_one();
         return true;
+    }
+
+    bool pause() {
+        std::unique_lock lock(mutex);
+        pause_requested=true;
+        ready.notify_all();
+        if(!ready.wait_for(lock,std::chrono::seconds(2),[&]{return parked||failed;})||failed){
+            pause_requested=false;
+            ready.notify_all();
+            return false;
+        }
+        if(speaker.pause_output())return true;
+        pause_requested=false;
+        ready.notify_all();
+        return false;
+    }
+
+    bool resume() {
+        std::lock_guard lock(mutex);
+        const bool ok=speaker.resume_output();
+        pause_requested=false;
+        ready.notify_all();
+        return ok;
     }
 
     bool finish(bool drain)
@@ -954,7 +1002,14 @@ private:
             unsigned queued=0;
             {
                 std::unique_lock lock(mutex);
-                ready.wait(lock, [&] { return closing || failed || !queue.empty(); });
+                ready.wait(lock, [&] { return closing || failed || pause_requested || !queue.empty(); });
+                if(!closing&&!failed&&pause_requested&&queue.empty()){
+                    parked=true;
+                    ready.notify_all();
+                    ready.wait(lock,[&]{return closing||failed||!pause_requested;});
+                    parked=false;
+                    continue;
+                }
                 if (failed || queue.empty()) return;
                 queued=queue.size();
                 next = std::move(queue.front());
@@ -972,6 +1027,7 @@ private:
             if (!machine.run_sound_frame(next.events)) {
                 std::lock_guard lock(mutex);
                 failed = true;
+                ready.notify_all();
                 space_ready.notify_all();
                 std::fprintf(stderr, "Detached sound rejected MIDI at tick %llu\n", (unsigned long long)processed+1);
                 return;
@@ -1009,7 +1065,7 @@ private:
     std::mutex mutex;
     std::condition_variable ready;
     std::deque<task> queue;
-    bool failed = false, closing = false;
+    bool failed = false, closing = false, pause_requested=false, parked=false;
     uint64_t processed = 0, midi_bytes = 0, generated = 0, cycles_at_start = 0, pc_total = 0, rejected = 0, starved = 0;
     size_t throttle_skip = 0, throttle_mod = 0;
     std::vector<uint64_t> pc_hits;
@@ -1408,6 +1464,21 @@ int main(int argc,char **argv){
     const auto &native=machine.native_stats();std::fprintf(stderr,"i960 native: %zu functions, %zu instructions, %zu bytes\n",native.functions,native.instructions,native.code_bytes);
     std::fprintf(stderr,"TGP: %s\n",machine.tgp().precompiled()?"precompiled instruction handlers":"interpreter");
     controls input;audio sound;if(!mute&&!headless)sound.open();
+    input.pause_enabled=std::getenv("ACM_PAUSE_MENU")&&detached&&!headless&&!simulation_only&&!graphics_only;
+    const char *pause_directory=std::getenv("ACM_PAUSE_SAVEDIR");
+    const std::string save_dir=pause_directory?pause_directory:"";
+    int pause_exit=0;
+    auto pause_receipt=[](const char *phase,uint64_t frame){
+        long mapped=0,resident=0;
+        if(auto *status=std::fopen("/proc/self/statm","r")){
+            if(std::fscanf(status,"%ld %ld",&mapped,&resident)!=2)resident=0;
+            std::fclose(status);
+        }
+        rusage usage{};
+        getrusage(RUSAGE_SELF,&usage);
+        std::fprintf(stderr,"ACM_PAUSE %s frame=%llu rss_kib=%ld peak_kib=%ld\n",phase,
+            (unsigned long long)frame,resident*sysconf(_SC_PAGESIZE)/1024,usage.ru_maxrss);
+    };
     input_script script;std::string error;if(!scriptpath.empty()&&!script.load(scriptpath,error)){std::fprintf(stderr,"%s\n",error.c_str());return 1;}
     using clock=std::chrono::steady_clock;
     auto milliseconds=[](clock::time_point start){return std::chrono::duration<double,std::milli>(clock::now()-start).count();};
@@ -1860,7 +1931,7 @@ int main(int argc,char **argv){
             if(trace_input_time)std::fprintf(stderr,"INPUTCALL tick %llu game %llu ns %lld\n",
                 (unsigned long long)(f+1),(unsigned long long)machine.frame_number(),
                 (long long)since(clock::now(),began));
-            if(!stopping&&(!frames||f+1<frames)){
+            if(!stopping&&!input.pause_request&&(!frames||f+1<frames)){
                 if(early_tiles){
                     tile_capture=model2a::vblank_tiles::unavailable;
                     tile_renderer_idle.store(false,std::memory_order_relaxed);
@@ -1915,7 +1986,7 @@ int main(int argc,char **argv){
         // a picture after a skip, and every tick still takes inputs.
         const bool skip_for_deadline=adaptive_draw&&drew_previous&&
             draw_start+draw_estimate+std::chrono::microseconds(500)>next_tick+tick_period;
-        const bool skip_draw=!(capture_tick||frame_capture)&&(skip_for_deadline||
+        const bool skip_draw=!(capture_tick||frame_capture||input.pause_request)&&(skip_for_deadline||
             (reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count));
 #else
         const auto draw_start=clock::now();
@@ -1924,10 +1995,10 @@ int main(int argc,char **argv){
         const auto stock_period=stock_fixed_pacing&&vf2_display_pace_period_ns?
             std::chrono::nanoseconds(vf2_display_pace_period_ns()):acm_frame_deadline::period;
         const auto deadline=next_tick+stock_period;
-        const bool can_skip=auto_skip&&have_presented_inputs&&!capture_tick&&!frame_capture;
+        const bool can_skip=auto_skip&&have_presented_inputs&&!capture_tick&&!frame_capture&&!input.pause_request;
         const bool deadline_skip=frame_deadline.skip(draw_start,deadline,can_skip,stock_period);
         const bool skip_draw=deadline_skip||
-            (reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count&&!(capture_tick||frame_capture));
+            (!input.pause_request&&reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count&&!(capture_tick||frame_capture));
         if(stock_fixed_pacing)
             frame_deadline.simulated(std::chrono::nanoseconds(simulation_ns),draw_start-deadline);
 #endif
@@ -2206,6 +2277,119 @@ int main(int argc,char **argv){
         if(queued_gpu){if(!gpu_queue.end_frame(gpu_slot,f,frame_input_ns))return 1;}
         else if(g_sync_gpu)glFinish();
         timing.mark(render_timing::flush);
+        if(input.pause_request&&!stopping){
+            // Capture the frame which is about to be presented, before the
+            // overlay paints. Read back only on the pause edge.
+            pause_receipt("before",machine.frame_number());
+            constexpr int thumb_w=160, thumb_h=120;
+            std::array<uint32_t,thumb_w*thumb_h> thumbnail{};
+            const int logical_w=rotate%180?egl.height:egl.width;
+            const int logical_h=rotate%180?egl.width:egl.height;
+            const int view_w=std::min(logical_w,logical_h*4/3);
+            const int view_h=std::min(logical_h,logical_w*3/4);
+            {
+                std::vector<uint8_t> rgba(size_t(egl.width)*egl.height*4);
+                glReadPixels(0,0,egl.width,egl.height,GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());
+                for(int y=0;y<thumb_h;++y){
+                    const int ly=(logical_h-view_h)/2+y*view_h/thumb_h;
+                    for(int x=0;x<thumb_w;++x){
+                        const int lx=(logical_w-view_w)/2+x*view_w/thumb_w;
+                        const int px=rotate==90?ly:rotate==270?egl.width-1-ly:rotate==180?egl.width-1-lx:lx;
+                        const int py=rotate==90?lx:rotate==270?egl.height-1-lx:rotate==180?ly:egl.height-1-ly;
+                        const auto *rgb=&rgba[(size_t(py)*egl.width+px)*4];
+                        thumbnail[size_t(y)*thumb_w+x]=0xff000000u|(uint32_t(rgb[0])<<16)|(uint32_t(rgb[1])<<8)|rgb[2];
+                    }
+                }
+            }
+            if(queued_gpu&&!gpu_queue.drain(gpu_slot,4,f))return 1;
+            const auto pause_swap_start=clock::now();
+            if(!egl.swap())return 1;
+            ++presented;
+            const auto pause_swapped=clock::now();
+            audio_telemetry.end(pause_swapped,simulation_ns,audio_activity|acm_audio_telemetry::readback);
+            if(frame_trace_path){
+                auto elapsed=[&](auto time){return since(time,began);};
+                frame_trace.push_back({wait_ns,simulation_ns,elapsed(pause_swapped),
+                    elapsed(next_tick),elapsed(pause_swap_start),0,true,{}});
+            }
+            if(detached->pause()){
+                acm_pause_screen menu;
+                auto stem=[&](unsigned n){return save_dir+"/000"+char('0'+n);};
+                for(unsigned n=0;n<2&&!save_dir.empty();++n)
+                    menu.slots[n]=acm_save_pair::recover(save_dir,stem(n))&&
+                        acm_save_pair::exists(stem(n)+".bin");
+                input.menu_poll=true;
+                bool first_menu_frame=true;
+                {
+                    compositor pause_display;
+                    if(!pause_display.init())return 1;
+                    std::array<uint32_t,acm_pause_screen::width*acm_pause_screen::height> pixels;
+                    unsigned prior_buttons=~0u;
+                    bool repaint=true;
+                    while(!stopping){
+                        uint8_t unused[4];
+                        input.poll(unused);
+                        const auto action=menu.update(input.menu_buttons);
+                        if(action==acm_pause_screen::action::resume)break;
+                        if(action==acm_pause_screen::action::save){
+                            const bool saved=!save_dir.empty()&&acm_save_pair::publish(save_dir,stem(menu.slot),
+                                [&](const std::string &path){return write_png(path.c_str(),thumbnail.data(),thumb_w,thumb_h);},
+                                [&](const std::string &path){
+                                    std::string error;
+                                    const bool ok=acm_slot_checkpoint::save(machine,detached->sound_board(),path,error);
+                                    if(!ok)std::fprintf(stderr,"Pause slot save: %s\n",error.c_str());
+                                    return ok;
+                                });
+                            if(saved)menu.slots[menu.slot]=true;
+                            menu.message=saved?"GAME SAVED":"SAVE FAILED";
+                        }
+                        if(action==acm_pause_screen::action::load)
+                            pause_exit=74+int(menu.slot);
+                        if(action==acm_pause_screen::action::reset)pause_exit=76;
+                        if(action==acm_pause_screen::action::exit||pause_exit){stopping=1;break;}
+                        repaint|=prior_buttons!=input.menu_buttons;
+                        prior_buttons=input.menu_buttons;
+                        if(!repaint){
+                            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                            continue;
+                        }
+                        repaint=false;
+#ifdef MODEL2_ORIGINAL
+                        menu.draw(pixels,"DAYTONA USA");
+#else
+                        menu.draw(pixels,"VIRTUA FIGHTER 2");
+#endif
+                        pause_display.begin(egl.width,egl.height,rotate);
+                        pause_display.image(pause_display.upload(0,0,pixels.data(),menu.width,menu.height),
+                            0,0,496,384,true);
+                        pause_display.end();
+                        if(!egl.swap())return 1;
+                        if(first_menu_frame){
+                            pause_receipt("open",machine.frame_number());
+                            first_menu_frame=false;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    }
+                }
+                pause_receipt("closed",machine.frame_number());
+                input.menu_poll=false;
+                input.pause_rearm=true;
+                if(!stopping&&!detached->resume())return 1;
+            }else {
+                input.pause_rearm=true;
+                std::fprintf(stderr,"Pause: detached sound could not park\n");
+            }
+            input.pause_request=false;
+            const auto now=clock::now();
+            next_tick=now;
+#ifndef MODEL2_ORIGINAL
+            stock_clock_began+=now-frame_start;
+            window_began=now;
+            frame_deadline={};
+#endif
+            have_presented_inputs=false;
+            continue;
+        }
         if(capture_tick||frame_capture){
             std::vector<uint32_t> px(size_t(egl.width)*egl.height);std::vector<uint8_t> bytes(px.size()*4);
             audio_activity|=acm_audio_telemetry::readback;
@@ -2540,5 +2724,5 @@ if(frames&&machine.sound_scsp_updates())std::fprintf(stderr,"Sound board: 68000 
         std::fprintf(stderr,"Draw cadence: %llu presented, %llu skipped; %.2f presented fps\n",
         (unsigned long long)presented,(unsigned long long)(f-presented),presented/elapsed);
     std::fprintf(stderr,"%llu frames, %.3fs, %.2f fps, peak RSS %ld KiB, capture %s\n",(unsigned long long)f,elapsed,f/elapsed,usage.ru_maxrss,captured?"saved":"none");
-    return 0;
+    return pause_exit;
 }

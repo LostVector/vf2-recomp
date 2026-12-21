@@ -30,3 +30,26 @@ overlay_menu_gain() {
         *) return 1 ;;
     esac
 }
+
+
+# A game can die between publishing the thumbnail and replacing the BIN.
+# Recover while no one is running the title or displaying its stock cards.
+overlay_recover_slots() {
+    local dir="$1" slot stem
+    [ -d "$dir" ] || return 0
+    for slot in 0 1; do
+        stem="$dir/000$slot"
+        [ -e "$stem.transaction" ] || continue
+        if [ -e "$stem.next.bin" ]; then
+            if [ -e "$stem.prev.png" ]; then
+                mv -f "$stem.prev.png" "$stem.png" || return 1
+            elif [ ! -e "$stem.old-png" ]; then
+                rm -f "$stem.png" || return 1
+            fi
+            sync || return 1
+        fi
+        rm -f "$stem.transaction" || return 1
+        sync || return 1
+        rm -f "$stem.next.bin" "$stem.next.png" "$stem.prev.png" "$stem.old-png" || return 1
+    done
+}

@@ -18,12 +18,16 @@ verify() {
 if [ "${1:-}" = verify ]; then verify; exit $?; fi
 overlay_game "${1:-}" || exit 64
 shift
+savedir="/mnt/vf2/vf2/savedata/$overlay_name"
+slot_dir=
+if [ "$(readlink "/usr/astro/savedata/$overlay_name")" = "$savedir" ] &&
+        [ -d "$savedir" ] && [ -w "$savedir" ]; then
+    slot_dir=$savedir
+fi
 case "${ACM_DE_RETRY:-0}:${ACM_RESUME_SLOT:-}" in
     0:0|0:1)
-        savedir="/mnt/vf2/vf2/savedata/$overlay_name"
         checkpoint="$savedir/000${ACM_RESUME_SLOT}.bin"
-        if [ "$(readlink "/usr/astro/savedata/$overlay_name")" = "$savedir" ] &&
-                [ -s "$checkpoint" ]; then
+        if [ -n "$slot_dir" ] && [ -s "$checkpoint" ]; then
             set -- --resume-slot "$checkpoint" "$@"
         else
             echo "$overlay_name slot $ACM_RESUME_SLOT has no visible USB checkpoint, starting New Game" >&2
@@ -336,6 +340,7 @@ done
 (
     while [ ! -e "$job/go" ]; do "$bb" sleep 0.1; done
     export ACM_EXIT_RECEIPT="$job/exit" ACM_AUDIO_RECEIPT="$job/audio.log"
+    export ACM_PAUSE_MENU=1 ACM_PAUSE_SAVEDIR="$slot_dir"
     export ACM_STICK_CONTROLS=1 ALSA_CONFIG_PATH="$base/asound.conf" HOME=/tmp
     if [ "$overlay_name" = DAYTONA ]; then
         . "$base/daytona.env"

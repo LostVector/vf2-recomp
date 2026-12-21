@@ -302,6 +302,11 @@ start_watchers() {
 mount_overlay_saves() {
     local native=/usr/games/save usb=/mnt/vf2/vf2/savedata title added=
     local upper="$st/savedata-native" lower="$st/savedata-usb"
+    if awk '$2 == "/mnt/vf2" { found=1 } END { exit !found }' /proc/mounts &&
+            [ -d /mnt/vf2/vf2/runtime ]; then
+        mkdir -p "$usb/VF2" "$usb/DAYTONA" ||
+            say "USB save directories could not be initialized"
+    fi
     [ -d "$usb" ] || return 0
     if awk -v path="$native" '$2 == path && $3 == "overlayfs" { found=1 } END { exit !found }' /proc/mounts; then
         return 0
@@ -311,6 +316,10 @@ mount_overlay_saves() {
     mkdir -p "$upper" "$lower" || return 0
     for title in VF2 DAYTONA; do
         [ -d "$usb/$title" ] || continue
+        if ! overlay_recover_slots "$usb/$title"; then
+            say "USB saves for $title could not be recovered"
+            continue
+        fi
         if [ -e "$native/$title" ] || [ -L "$native/$title" ]; then
             say "USB saves for $title shadowed by an existing stock directory"
             continue
@@ -537,6 +546,18 @@ while :; do
             wait "$vf2_pid" 2>/dev/null
             rc=$?
             vf2_pid=
+            if [ "$rc" -ge 74 ] && [ "$rc" -le 76 ] &&
+                    [ ! -e "$st/overlay-power" ] && wait_restore &&
+                    overlay_recover_slots "/mnt/vf2/vf2/savedata/$overlay_name"; then
+                case "$rc" in
+                    74) resume_slot=0 ;;
+                    75) resume_slot=1 ;;
+                    76) resume_slot= ;;
+                esac
+                say "$overlay_name pause restart slot=${resume_slot:-new}"
+                start_overlay
+                continue
+            fi
             if [ "$rc" -eq 72 ] && [ -n "$resume_slot" ] &&
                     [ ! -e "$st/overlay-power" ] && wait_restore; then
                 say "$overlay_name rejected slot $resume_slot, starting New Game"
@@ -558,6 +579,15 @@ while :; do
                 flush_to_stick "[$(stamp)] supervisor $overlay_name restore failed"
                 state=RESTORE
                 continue
+            fi
+            if ! overlay_recover_slots "/mnt/vf2/vf2/savedata/$overlay_name"; then
+                say "Could not repair interrupted save; hiding the USB savedata view"
+                if awk '$2 == "/usr/games/save" && $3 == "overlayfs" { found=1 } END { exit !found }' /proc/mounts &&
+                        ! umount /usr/games/save; then
+                    say "USB savedata unmount failed; menu restart deferred"
+                    state=RESTORE
+                    continue
+                fi
             fi
             reset_display
             rm -f /tmp/.heartbeat

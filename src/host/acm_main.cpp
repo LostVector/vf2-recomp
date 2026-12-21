@@ -435,6 +435,167 @@ class audio {
     // Detached mode: the sound worker owns the device and writes to it itself,
     // on its own core. A separate writer thread here lived on the render cores,
     // where a heavy combat frame starved it into dropped blocks.
+    const bool forward_mode=false
+#ifndef MODEL2_ORIGINAL
+        ||std::getenv("VF2_PCM_FORWARD_WRAP")!=nullptr
+#endif
+        ;
+    const bool boundary_stop=forward_mode;
+    uint64_t forward_corrections=0, recovery_requests=0, recovery_failures=0;
+    snd_pcm_uframes_t playback_start=0;
+    std::vector<int16_t> recovery_silence;
+    const bool pcm_measure=forward_mode;
+    int64_t prior_pcm_at=0, prior_pcm_delay=0;
+    uint64_t prior_pcm_submitted=0;
+    unsigned pointer_glitches=0;
+    bool pointer_anomaly=false;
+    std::array<unsigned,257> pcm_delay_ms{};
+
+    static int64_t pcm_clock_ns()
+    {
+        const auto now=acm_audio_telemetry::clock::now().time_since_epoch();
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+    }
+
+    int configure_software_parameters()
+    {
+        snd_pcm_sw_params_t *sw;
+        snd_pcm_sw_params_alloca(&sw);
+        int status=snd_pcm_sw_params_current(pcm,sw);
+        snd_pcm_uframes_t boundary=0;
+        if(status>=0)status=snd_pcm_sw_params_get_boundary(sw,&boundary);
+        if(status>=0&&boundary_stop){
+            status=snd_pcm_sw_params_set_stop_threshold(pcm,sw,boundary);
+            if(status>=0)status=snd_pcm_sw_params_set_silence_threshold(pcm,sw,0);
+            if(status>=0)status=snd_pcm_sw_params_set_silence_size(pcm,sw,forward_mode?0:boundary);
+            if(status>=0)status=snd_pcm_sw_params(pcm,sw);
+            if(status>=0)status=snd_pcm_sw_params_current(pcm,sw);
+        }
+        snd_pcm_uframes_t start=0,stop=0,silence_threshold=0,silence_size=0,avail_min=0;
+        if(status>=0)status=snd_pcm_sw_params_get_start_threshold(sw,&start);
+        if(status>=0)status=snd_pcm_sw_params_get_stop_threshold(sw,&stop);
+        if(status>=0)status=snd_pcm_sw_params_get_silence_threshold(sw,&silence_threshold);
+        if(status>=0)status=snd_pcm_sw_params_get_silence_size(sw,&silence_size);
+        if(status>=0)status=snd_pcm_sw_params_get_avail_min(sw,&avail_min);
+        if(status>=0){
+            std::fprintf(stderr,"PCM_SW boundary=%lu start=%lu stop=%lu silence_threshold=%lu silence_size=%lu avail_min=%lu\n",
+                         (unsigned long)boundary,(unsigned long)start,(unsigned long)stop,
+                         (unsigned long)silence_threshold,(unsigned long)silence_size,(unsigned long)avail_min);
+            playback_start=start;
+            if(boundary_stop&&(!boundary||stop!=boundary||silence_threshold||silence_size!=(forward_mode?0:boundary)))
+                return -EINVAL;
+        }
+        return status;
+    }
+
+    bool reprepare_with_silence(int64_t at, const char *reason)
+    {
+        ++recovery_requests;
+        ++recovery_epoch;
+        prior_pcm_at=0;
+        pointer_anomaly=false;
+        const int drop_status=snd_pcm_drop(pcm);
+        int status=drop_status<0?drop_status:snd_pcm_prepare(pcm);
+        size_t written=0;
+        while(status>=0&&written<playback_start){
+            const auto result=snd_pcm_writei(pcm,recovery_silence.data()+written*2,playback_start-written);
+            if(result<=0){status=result<0?static_cast<int>(result):-EIO;break;}
+            written+=result;
+        }
+        if(status>=0&&snd_pcm_state(pcm)==SND_PCM_STATE_PREPARED)
+            status=snd_pcm_start(pcm);
+        if(status<0){++recovery_failures;++errors;}
+        std::fprintf(stderr,"PCM_FORWARD_RECOVERY ns=%lld reason=%s silence_frames=%zu rc=%d elapsed_ms=%.3f\n",
+                     (long long)at,reason,written,status,(pcm_clock_ns()-at)/1e6);
+        return status>=0;
+    }
+
+    bool observe_pcm(int rc,snd_pcm_sframes_t avail,snd_pcm_sframes_t delay,int64_t at)
+    {
+        if(!pcm_measure||rc<0||!playback_rate||!playback_buffer||
+           snd_pcm_state(pcm)!=SND_PCM_STATE_RUNNING){
+            prior_pcm_at=0;
+            pointer_anomaly=false;
+            return true;
+        }
+        const auto record_delay=[&](snd_pcm_sframes_t sample){
+            if(sample<0)return;
+            const size_t bin=std::min<int64_t>(pcm_delay_ms.size()-1,sample*1000ll/playback_rate);
+            ++pcm_delay_ms[bin];
+        };
+        const int64_t elapsed=at-prior_pcm_at;
+        const int64_t written=static_cast<int64_t>(submitted-prior_pcm_submitted);
+        const int64_t advanced=prior_pcm_delay+written-delay;
+        const int64_t expected=elapsed/1000*playback_rate/1000000;
+        // ALSA may update by one period at a time. A forward jump greater
+        // than elapsed playback plus a period, a backwards jump, or avail
+        // beyond capacity is observable, but does not by itself prove cause.
+        const bool comparable=prior_pcm_at&&elapsed>0&&elapsed<1000000000;
+        const bool overrun=avail>static_cast<snd_pcm_sframes_t>(playback_buffer)||delay<0;
+        const bool backwards=comparable&&advanced < -2;
+        const bool jumped=comparable&&advanced>expected+static_cast<int64_t>(playback_period)+2;
+        if((overrun||backwards||jumped)&&!pointer_anomaly){
+            ++pointer_glitches;
+            std::fprintf(stderr,
+                "PCM_POINTER_GLITCH ns=%lld count=%u avail=%ld delay=%ld buffer=%lu before_delay=%lld written=%lld advanced=%lld expected=%lld comparable=%d beyond_buffer=%d backwards=%d jumped=%d\n",
+                (long long)at,pointer_glitches,(long)avail,(long)delay,(unsigned long)playback_buffer,
+                (long long)prior_pcm_delay,(long long)written,(long long)advanced,(long long)expected,
+                comparable,overrun,backwards,jumped);
+        }
+        pointer_anomaly=overrun||backwards||jumped;
+        if(forward_mode&&comparable&&jumped&&
+           std::abs(advanced-expected-static_cast<int64_t>(playback_buffer))<=static_cast<int64_t>(playback_period)){
+            const auto forwarded=snd_pcm_forward(pcm,playback_buffer);
+            snd_pcm_sframes_t new_avail=-1,new_delay=-1;
+            const int verify=snd_pcm_avail_delay(pcm,&new_avail,&new_delay);
+            const auto checked=pcm_clock_ns();
+            const auto elapsed_frames=(checked-prior_pcm_at)/1000*playback_rate/1000000;
+            const auto expected_delay=prior_pcm_delay+written-elapsed_frames;
+            std::fprintf(stderr,
+                "PCM_FORWARD ns=%lld before_delay=%lld after_jump=%ld after_delay=%ld expected_delay=%lld elapsed_ms=%.3f frames=%ld verify=%d\n",
+                (long long)at,(long long)prior_pcm_delay,(long)delay,(long)new_delay,(long long)expected_delay,
+                (checked-prior_pcm_at)/1e6,(long)forwarded,verify);
+            if(forwarded!=static_cast<snd_pcm_sframes_t>(playback_buffer)||verify<0||
+               new_delay<static_cast<snd_pcm_sframes_t>(playback_period))
+                return reprepare_with_silence(checked,"forward-verification");
+            ++forward_corrections;
+            ++recovery_epoch;
+            delay=new_delay;
+            at=checked;
+            pointer_anomaly=false;
+        }else if(forward_mode&&(pointer_anomaly||delay<static_cast<snd_pcm_sframes_t>(playback_period))){
+            return reprepare_with_silence(at,pointer_anomaly?"non-ring-anomaly":"low-delay");
+        }
+        record_delay(delay);
+        prior_pcm_at=at;
+        prior_pcm_delay=delay;
+        prior_pcm_submitted=submitted;
+        return true;
+    }
+
+    void report_pcm() const
+    {
+        if(!pcm_measure)return;
+        unsigned count=0;
+        for(auto bin:pcm_delay_ms)count+=bin;
+        const auto percentile=[&](unsigned percent){
+            if(!count)return -1;
+            const unsigned target=(count-1)*percent/100;
+            unsigned seen=0;
+            for(size_t i=0;i<pcm_delay_ms.size();++i){
+                seen+=pcm_delay_ms[i];
+                if(seen>target)return int(i);
+            }
+            return -1;
+        };
+        std::fprintf(stderr,"PCM_DELAY samples=%u p50_ms=%d p95_ms=%d p99_ms=%d pointer_glitches=%u\n",
+                     count,percentile(50),percentile(95),percentile(99),pointer_glitches);
+        if(forward_mode&&direct)
+            std::fprintf(stderr,"PCM_FORWARD_COUNTS corrected=%llu manual_recoveries=%llu failures=%llu\n",
+                         (unsigned long long)forward_corrections,(unsigned long long)recovery_requests,
+                         (unsigned long long)recovery_failures);
+    }
+
     bool direct=false;
     unsigned long dropped=0,played=0,enqueued=0;
     uint64_t played_samples=0;
@@ -479,12 +640,13 @@ class audio {
 public:
     // The device's own view, for the detached sound board's report.
     uint64_t submitted=0,underruns=0,errors=0;
-    bool pause_output(){return !pcm||snd_pcm_drop(pcm)>=0;}
+    bool pause_output(){prior_pcm_at=0;pointer_anomaly=false;return !pcm||snd_pcm_drop(pcm)>=0;}
     bool resume_output(){return !pcm||snd_pcm_prepare(pcm)>=0;}
     ~audio(){
         {std::lock_guard<std::mutex> held(lock);quit=true;}
         wake.notify_all();
         if(writer.joinable())writer.join();
+        if(forward_mode&&direct)report_pcm();
         if(pcm)snd_pcm_close(pcm);
         std::fprintf(stderr,"Audio: %lu blocks enqueued, %lu to the device (%llu samples), %lu dropped\n",
             enqueued,played,(unsigned long long)played_samples,dropped);
@@ -534,7 +696,15 @@ public:
         }
         const char *name=getenv("VF2_PCM");if(!name)name="default";
         int e=snd_pcm_open(&pcm,name,SND_PCM_STREAM_PLAYBACK,0);
-        if(e>=0)e=snd_pcm_set_params(pcm,SND_PCM_FORMAT_S16_LE,SND_PCM_ACCESS_RW_INTERLEAVED,2,44100,1,100000);
+        unsigned buffer_us=100000;
+#ifndef MODEL2_ORIGINAL
+        if(direct) {
+            if(const char *ms=std::getenv("VF2_SOUND_BUFFER_MS"))
+                buffer_us=1000u*std::clamp(std::atoi(ms),80,220);
+        }
+#endif
+        if(e>=0)e=snd_pcm_set_params(pcm,SND_PCM_FORMAT_S16_LE,SND_PCM_ACCESS_RW_INTERLEAVED,2,44100,1,buffer_us);
+        if(e>=0&&direct&&forward_mode)e=configure_software_parameters();
         if(e<0){std::fprintf(stderr,"ALSA: %s\n",snd_strerror(e));if(pcm)snd_pcm_close(pcm);pcm=nullptr;return false;}
         restore_stock_pcm_gain();
         snd_pcm_hw_params_t *hp=nullptr;snd_pcm_hw_params_malloc(&hp);
@@ -550,6 +720,15 @@ public:
                 rate,period,buffer,periods);
         }
         snd_pcm_hw_params_free(hp);
+        if(forward_mode&&direct){
+            if(!playback_start||!playback_buffer||playback_start>playback_buffer||!playback_period||!playback_rate){
+                std::fprintf(stderr,"PCM forward: invalid negotiated start/buffer geometry\n");
+                snd_pcm_close(pcm);
+                pcm=nullptr;
+                return false;
+            }
+            recovery_silence.assign(playback_start*2,0);
+        }
         if(!direct)writer=std::thread([this]{drain();});
         return true;
     }
@@ -573,10 +752,16 @@ public:
     {
         if(!pcm||block.empty())return;
         size_t at=0,frames=block.size()/2;
+        if(forward_mode){
+            snd_pcm_sframes_t avail=-1,delay=-1;
+            const int status=snd_pcm_avail_delay(pcm,&avail,&delay);
+            if(!observe_pcm(status,avail,delay,pcm_clock_ns()))return;
+        }
         while(at<frames){
             snd_pcm_sframes_t n=snd_pcm_writei(pcm,block.data()+at*2,frames-at);
             if(n<0){
                 ++recovery_epoch;
+                prior_pcm_at=0;
                 if(n==-EPIPE)++underruns;
                 if(recover(n,queued)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
                 continue;

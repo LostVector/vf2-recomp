@@ -298,3 +298,21 @@ A narrow visual workaround to qualify is holding the last complete 3D picture fo
 **Verified on a disposable FAT image.** The live supervisor reported “USB save directories could not be initialized” with `/mnt/vf2` read-only. The stock symlink `/usr/astro/savedata -> ../games/save` is inherited from NAND. The supervisor creates the title directories and per-title absolute symlinks in the lower layer of the stock save view. The dispatcher forwards only title and slot. The launcher requires the expected visible title symlink and a mounted FAT directory; ordinary read-only state no longer disables the save action.
 
 Commit `8064824` serializes the boot mkdir, save, and recovery windows with a common lock in RAM. Game publication syncs the pair and volume, then restores and verifies read-only state. The supervisor restores read-only state after an uncatchable kill, then repairs any pending transaction in a new window. A real loop-mounted FAT fixture exercised boot mkdir and the visible stock link, save and overwrite, game and shell SIGTERM, denied remount, and SIGKILL immediately after the PNG rename. The previous pair was restored and `fsck.vfat -n` passed. The fixture uses the modern overlayfs workdir syntax and scoped GNU `sync -f` to flush that same test volume. Evidence is in `build/daytona/beginner-glitch/usb-save-gate/result-final.log`.
+
+### Independent MAME reference
+
+**Verified on two releases.** Debian MAME 0.251 and 0.289 each verified the local Daytona ROM set. Each headless run began with new configuration and NVRAM. The Lua replay gives coin at 350, Start at 380, gas pulses at 420 and 510 and then holds gas from 690. The countdown transition is the alignment marker. MAME reaches 3→2 at capture tick 1505 and this project reaches it at 1508. The literal frame counters are offset across emulators.
+
+```sh
+SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy DAYTONA_CAPTURE_DIR=/replay/snap \
+  /usr/games/mame daytona -rompath /replay/roms -video none -sound none \
+  -nothrottle -skip_gameinfo -nvram_directory /replay/nvram-cold \
+  -cfg_directory /replay/cfg-cold -autoboot_delay 0 \
+  -autoboot_script /replay/beginner.lua -seconds_to_run 33
+```
+
+Both MAME versions drop the near-world road and right wall at 1505, with the car, HUD and rolling-start banner still visible. Both restore them at 1506. The same pixel gate reports 0%, 57.0%, 0% green on ticks 1504–1506. The adjacent triplets are in `build/daytona/beginner-glitch/mame-reference/mame-dropout-comparison.png`. The match with an independent documented Model 2 driver strongly supports original-game behavior. A physical arcade-board capture remains unverified. There is no observed i960/TGP mismatch to fix for this event.
+
+If a visual workaround is desired, qualify one held 3D picture only on Beginner when the rolling-start countdown changes from 3 to 2 and near-world road coverage drops. Keep the current 2D countdown, input, sound and guest tick. Limit the hold to a single presented tick and only use a complete prior 3D picture. Use relative game phase and coverage, with no fixed frame number in the runtime. A qualified workaround must pass the existing pixel gate, preserve core and geometry hashes, and leave the rest of the rolling-start frame sequence unchanged. The shipped presentation remains native until that gate is approved.
+
+The reference script is `tools/acm/check-daytona-mame.lua` (copied as `beginner.lua` for both local runs). See the [MAME Lua screen snapshot API](https://docs.mamedev.org/luascript/ref-devices.html#screen-device).

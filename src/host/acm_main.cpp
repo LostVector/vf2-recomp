@@ -283,6 +283,8 @@ public:
         }
         fds.push_back({fd});}}}
     bool pause_enabled=false, menu_poll=false, pause_request=false, pause_rearm=false;
+    // Keys still held when the pause menu closed; each is ignored until released.
+    bool rearm_held[KEY_MAX+1]={};
     unsigned menu_buttons=0;
     ~controls(){for(const auto &device:fds)if(device.fd>=0)close(device.fd);}
     void poll(uint8_t ports[4]
@@ -329,6 +331,15 @@ public:
             }
             for(unsigned key=0;key<=KEY_MAX;++key)keys[key]|=device.down[key];
         }
+        if(pause_rearm){
+            for(unsigned key=0;key<=KEY_MAX;++key)rearm_held[key]=keys[key]||pressed[key];
+            pause_rearm=false;
+        }
+        for(unsigned key=0;key<=KEY_MAX;++key)
+            if(rearm_held[key]){
+                if(keys[key])keys[key]=pressed[key]=false;
+                else rearm_held[key]=false;
+            }
         auto active=[&](int key){return keys[key]||pressed[key];};
         for(int i=0;i<4;i++)ports[i]=255;
         if(pause_enabled){
@@ -340,10 +351,6 @@ public:
             if(active(KEY_POWER)){stop_cause=game_stop::power;stopping=1;return;}
             if(active(KEY_ESC)){stop_cause=game_stop::escape;stopping=1;return;}
             if(menu_poll)return;
-            if(pause_rearm){
-                pause_rearm=menu_buttons!=0;
-                return;
-            }
             if(active(KEY_F1)&&active(KEY_F2)){
                 pause_request=true;
                 volume={};

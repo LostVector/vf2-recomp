@@ -1,21 +1,28 @@
 # VF2 USB release handoff
 
-Updated December 6, 2026. Resume from the local `usb-release` worktree. It starts at `31451ab3` on `LostVector/vf2-recomp`, with the MSAA, audio, atlas guidance, and button mapping merged. The performance investigation is paused. Standalone USB boot for our build is still unverified.
+Updated December 20, 2026. The cabinet reached the menu from the installed
+1.40 V NANDC image with the R1b boot screen. The performance investigation
+is paused.
 
 ## Goal
 
-An owner sets up the original Astro City Mini and a USB stick once, supplies their VF2 Version 2.1 `vf2.zip`, and plays using the built-in screen, controls, and speaker with the PC disconnected. Powering on without the stick opens the factory menu. Game updates replace files on the stick. Stock-menu and save-state integration are follow-ups.
-
-## First experiment
-
-1. Read [the performance handoff](HANDOFF.md) for the existing dev setup and [the RAM development session](README.md#ram-development-session) for the current launch path. Verify the Mini's live boot state and the local recovery backup. The last confirmed run used the PC-driven RAM environment.
-2. Inspect the [ACM-CFW installation guide](https://acm-cfw.github.io/01_getting_started/1_Installation/) and local package for the original Mini. ACM-CFW documents USB boot with a one-time firmware install and factory boot with the stick absent. Verify the boot layout and compatibility with the stock Mali and ALSA libraries. Coordinate before writing persistent firmware or formatting a drive containing user data.
-3. Prove a lightweight USB launch into the existing ARM frontend. With the PC disconnected, reach character select, finish a match, and confirm screen orientation, both button rows, audio, and volume controls. Power off, remove the stick, and confirm factory boot. Record the exact boot image, runtime, launch flags, results, and recovery procedure in this worktree before building the Windows setup utility.
+An owner sets up the original Astro City Mini and a USB stick once, supplies
+their VF2 Version 2.1 ROM, and plays with the built-in screen, controls, and
+speaker with the PC disconnected. The USB update replaces files on the stick.
+Powering on without the stick should open the factory menu.
 
 ## Progress
 
-The offline payload, its verification record, and the remaining hardware gate
-are in [USB-BOOT.md](USB-BOOT.md). The hardware run is pending.
+- [USB-BOOT.md](USB-BOOT.md) records the standalone payload, boot chain and
+  NANDC installer. [STOCK-MENU-OVERLAY.md](STOCK-MENU-OVERLAY.md) covers the
+  stick runtime launched from the factory menu.
+- [BOOT-SCREEN-FINDINGS.md](BOOT-SCREEN-FINDINGS.md) records the R1b cabinet
+  pass, NANDC readbacks and rollback, the USB detection grace periods, and
+  the startup flicker investigation.
+- [EXPERIMENT-LOG.md](EXPERIMENT-LOG.md) records the cabinet and offline
+  results for the voltage-advisory runtime and Daytona selector.
+- For a release on another unit, verify that unit's backups, cold boot to
+  the menu, game input and audio, and factory boot with the stick removed.
 
 ## Known-good interactive reference
 
@@ -37,6 +44,6 @@ These paths are relative to the Windows user's home directory on the setup PC.
 
 In the archive, start with `vf2-interactive-gpk-update.json` for exact launch flags, `build-interactive-gpk.sh` for the build, `acm_main-interactive-gpk.cpp` and `acm_volume_chord.h` for the overlay, and `vf2-live-atlas16-validation-20261127.json` for the soak.
 
-## Package after the boot proof
+## Release packaging
 
 Reproduce the trained build and tested launch preset. Build a guided Windows setup flow that validates the user's ROM by contents, confirms the target drive, backs up the Mini, and stages files on USB. Package a versioned release, checksum, quick-start, and tested recovery steps. Review runtime redistribution and notices. Keep game data, ROM-derived build inputs, and firmware backups local. Direct any future PR to `LostVector/vf2-recomp`.

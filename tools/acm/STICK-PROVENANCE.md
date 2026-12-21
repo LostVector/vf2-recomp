@@ -7,7 +7,7 @@ Paths beginning `release/`, `usb-boot/` and `vf2-candidate/` are relative to `to
 | Path | SHA-256 | Source and recipe | Evidence |
 | --- | --- | --- | --- |
 | `boot/batocera` | `0fffca160f33f38b1d715c433d3d00916e589859ae25a3d786582e25288ab09c` | UNCOMMITTED exact provenance. Candidate source/input in `build-usb-boot.sh` and the archived boot bundle. | R315 inherited file. Latest installed bytes are unverified |
-| `vf2/runtime/asound.conf` | `eb3d9f5643a947d48dbb118895e21ae9731cd0aed29bfa72f23f7216102279f4` | UNCOMMITTED exact provenance. Candidate source/input in `tools/acm/asound.conf`. | R315 inherited file. Latest installed bytes are unverified |
+| `vf2/runtime/asound.conf` | `eb3d9f5643a947d48dbb118895e21ae9731cd0aed29bfa72f23f7216102279f4` | `708a644` exact `tools/acm/asound.conf` blob. | R315 inherited file. Latest installed bytes are unverified |
 | `vf2/runtime/atlas-bank.txt` | `0f313cc39f3f22d0ad8bf81079d6541d266ba1c9994c05adbe8f7c7c69c74d70` | UNCOMMITTED exact provenance. Candidate source/input in R315 stick archive. | R315 inherited file. Latest installed bytes are unverified |
 | `vf2/runtime/clock-watch` | `685f54d87cbad5ca0b7cd57c4125de641501542a6207fbf12405e69b217c7c1c` | UNCOMMITTED exact build recipe. Matching C source in `0400e46` and this branch at `vf2-candidate/clock-watch.c`. | Advisory SHA256SUMS. Linaro 4.9.4 `-std=gnu99 -Os -static -s -mthumb` produces the same size with a different build ID and a few byte differences |
 | `vf2/runtime/compose-icon` | `584965f52bebf3a42169e0da9a41ce546e798d0d962976da91c98df6eaefa317` | UNCOMMITTED exact provenance. Candidate source/input in `usb-boot/compose-icon.c` and `build-usb-boot.sh`. | R315 inherited file. Latest installed bytes are unverified |
@@ -51,3 +51,21 @@ Paths beginning `release/`, `usb-boot/` and `vf2-candidate/` are relative to `to
 The historical Arm A reproducer consumes the original archived renderer, host and PGO artifacts. The save-UI release recipe compiles the four ported features from the branch and trains fresh PGO. Original experiment-only PCM pointer probes, wake-on-publication, selector tracing, and boot diagnostic renderers are outside the shipped port. The EGL test fixture is used only for offline gates.
 
 The R1b build reproduces the installed NANDC payload using the verified archived R1 image as input. It builds both shipped custom helper executables from source and checks the unchanged R1 kernel and initramfs members before packing. The earlier kernel and installer source lineage remains listed separately.
+
+## USB squashfs payload
+
+These are the members of the archived `boot/batocera` squashfs listed above. Kit libraries in its `lib/` directory match the eight individual runtime-library hashes already listed. The `/bin/sh` entry is a symlink to BusyBox. The latest on-stick copy of this squashfs is unverified.
+
+| Member | SHA-256 | Source and recipe |
+| --- | --- | --- |
+| `/sbin/init` | `f6ee961632dcb29fd3405790dbbb63ee32b388770706ffaa5ce06e58b56488d8` | Exact `409ef71` blob in `usb-boot/init`. |
+| `/bin/busybox` | `189fe7e40251a79bc029db93edd78ffed0c70cd319ab5dee2603ae7fdb267a2a` | External input. |
+| `/opt/vf2/asound.conf` | `eb3d9f5643a947d48dbb118895e21ae9731cd0aed29bfa72f23f7216102279f4` | Exact `708a644` blob in `tools/acm/asound.conf`. |
+| `/opt/vf2/compose-icon` | `584965f52bebf3a42169e0da9a41ce546e798d0d962976da91c98df6eaefa317` | UNCOMMITTED exact build provenance. Candidate `usb-boot/compose-icon.c`. |
+| `/opt/vf2/env.sh` | `09638357c4db8ad9838933474a0c8caf9d08ba89fadc29d068c7c84dc4e634d3` | UNCOMMITTED generated copy. Inspect `usb-boot.env` and `build-usb-boot.sh`. |
+| `/opt/vf2/evlog` | `a54adab2b5a15d3f516f8d22803a6872e412cfb1ef8ac4a1d9e4f7288b135723` | UNCOMMITTED exact build provenance. Candidate `usb-boot/evlog.c`. |
+| `/opt/vf2/run-vf2.sh` | `b060d867dade01adcf793651ec13fe00cf8098af21634f32b70c762675259de4` | UNCOMMITTED exact provenance. Candidate `usb-boot/run-vf2.sh`. |
+| `/opt/vf2/switchroot` | `3f68694f4ae57ba72f2297a9f2ee5d1ebc524c48674107abf682db0502ee931f` | UNCOMMITTED exact build provenance. Candidate `usb-boot/switchroot.c`. |
+| `/opt/vf2/vf2-acm` | `97cdff23367f72301ee18ec5d6c106fed1879d60a397d62854c156098f7973f8` | UNCOMMITTED exact build provenance for the fallback frontend inside this archive. |
+
+The subsequent save-window fix is `8064824`. It has not been included in the installed hashes in this inventory.

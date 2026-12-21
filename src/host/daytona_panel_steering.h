@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstdint>
+#include <span>
 
 class daytona_panel_steering {
     static constexpr int center=0x80;
@@ -32,12 +34,36 @@ class daytona_panel_steering {
         return center+int(std::lround(output));
     }
 public:
-    // The main mode stays 18 across the selector and its transitions.
-    // The selector state distinguishes circuit (15) from transmission (2).
-    static int selection_screen(unsigned mode,unsigned screen){
-        if(mode!=18)return 0;
-        if(screen==15)return 1;
-        return screen==2?2:0;
+    // Mirror the Rev A guest scheduler's active task chain. The selector's
+    // two callbacks dispatch through ROM tables. Only the handlers that
+    // read the steering ADC and write the cursor accept steering input.
+    template<class ReadRom>
+    static int live_selector(std::span<const uint8_t> workram, unsigned task_count, ReadRom read_rom){
+        constexpr uint32_t shell = 0x225464, linked_shell = 0x22549c;
+        constexpr uint32_t circuit = 0x2256e0, mission = 0x225c24;
+        const auto word=[&](size_t offset){
+            return uint32_t(workram[offset]) | uint32_t(workram[offset+1])<<8 |
+                   uint32_t(workram[offset+2])<<16 | uint32_t(workram[offset+3])<<24;
+        };
+        int64_t offset=0x4000;
+        for(unsigned i=0;i<task_count;++i){
+            if(offset<0 || uint64_t(offset)+0x63>workram.size())break;
+            const size_t task=size_t(offset);
+            if(word(task)&0x80000000u){
+                const uint32_t callback=word(task+0x0c);
+                if(callback==shell||callback==linked_shell){
+                    const unsigned step=workram[task+0x62];
+                    if(step<17){
+                        const uint32_t table=callback==shell?0x22558c:0x2255d0;
+                        const uint32_t handler=read_rom(table+4*step);
+                        if(handler==circuit)return 1;
+                        if(handler==mission)return 2;
+                    }
+                }
+            }
+            offset+=static_cast<int32_t>(word(task+8));
+        }
+        return 0;
     }
 
     struct debounce_state { int choice, held, repeat, centered, opposite; };

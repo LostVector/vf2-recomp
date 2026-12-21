@@ -1590,6 +1590,7 @@ int main(int argc,char **argv){
     int steering=0x80, accelerator=0x20, brake=0x20;
     const bool cabinet_steering=std::getenv("DAYTONA_STOCK_OVERLAY")&&scriptpath.empty();
     daytona_panel_steering panel_steering;
+    const unsigned selector_task_count=machine.peek32(0x02802444);
     daytona_panel_pedals panel_pedals(std::chrono::duration<float>(tick_period).count());
     const char *steering_receipt=std::getenv("ACM_STEER_RECEIPT");
     std::unique_ptr<FILE,decltype(&std::fclose)> steering_log(
@@ -1675,7 +1676,8 @@ int main(int argc,char **argv){
         const int direction=bool(machine.m_in2&1)-bool(machine.m_in2&2);
         if(cabinet_steering){
             const unsigned mode=ram[0x10a0], screen=ram[0x3002], cursor=ram[0x1468];
-            const int steering_menu=daytona_panel_steering::selection_screen(mode,screen);
+            const int steering_menu=mode==18?daytona_panel_steering::live_selector(
+                ram,selector_task_count,[&](uint32_t address){return machine.peek32(address);}):0;
             const unsigned panel=unsigned(~machine.m_in2)&3;
             const int input_adc=steering;
             // Keep the course wheel position through the pre-transmission animation.
@@ -1685,11 +1687,11 @@ int main(int argc,char **argv){
             if(steering_log&&(mode==18||last_logged_selection_mode)){
                 const auto state=panel_steering.debounce();
                 std::fprintf(steering_log.get(),
-                    "ACM_STEER tick=%llu panel=%u dir=%d adc_in=%d adc_out=%d guest=%u,%u screen=%u selected=%u cursor=%u mode=%u phase=%u choice=%d held=%d repeat=%d centered=%d opposite=%d\n",
+                    "ACM_STEER tick=%llu panel=%u dir=%d adc_in=%d adc_out=%d guest=%u,%u screen=%u selected=%u cursor=%u mode=%u phase=%u choice=%d held=%d repeat=%d centered=%d opposite=%d live=%d tx=%u\n",
                     (unsigned long long)(frame+1),panel,direction,input_adc,steering,
                     unsigned(ram[0x1000]),unsigned(ram[0x1020]),screen,
                     unsigned(ram[0x1460]),cursor,mode,unsigned(ram[0x10a9]),
-                    state.choice,state.held,state.repeat,state.centered,state.opposite);
+                    state.choice,state.held,state.repeat,state.centered,state.opposite,steering_menu,unsigned(ram[0x1464]));
             }
             last_logged_selection_mode=mode==18;
         }else steering=daytona_panel_steering::legacy(steering,direction);

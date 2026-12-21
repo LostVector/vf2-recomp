@@ -106,6 +106,26 @@ object groups. Clean retraining can change its checksum. The Expert
 reference timed MIDI fingerprint is a38490af313d5261 with
 DAYTONA_VERIFY_MIDI=1.
 
+## Offline cabinet selector gate
+
+Run [check-daytona-release.py](check-daytona-release.py) on the exact ARM release
+binary before staging it. Supply the owned Daytona ROM, the release
+`daytona.env`, the ARM loader and the colon-separated ARM runtime and stock
+library paths. The harness uses QEMU user mode with a synthetic evdev device
+and writes its logs, NVRAM and checkpoints to a fresh PC directory.
+
+~~~sh
+python3 tools/acm/check-daytona-release.py build/daytona/selector-gate \
+  --binary build/daytona/arm-bin/daytona-acm-tgp --rom roms/daytona.zip \
+  --loader "$ACM_RUNTIME/ld-linux-armhf.so.3" \
+  --libraries "$ACM_RUNTIME:$ACM_STOCK_LIBS" --daytona-env "$DAYTONA_ENV"
+~~~
+
+The gate tests early and late credits from attract mode. It checks guest
+cursor movement in both directions, confirms all three courses with both
+transmissions through guest checkpoints, and verifies the held-entry and
+48/24-tick repeat cases. Use a fresh output directory for each candidate.
+
 ## RAM deployment
 
 Stage the [qualified launchers](daytona-release/) as executable files in

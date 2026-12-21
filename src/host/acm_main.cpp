@@ -14,6 +14,7 @@
 #include "guest_pc_profile.h"
 #include "acm_slot_checkpoint.h"
 #include "acm_pause_screen.h"
+#include "acm_pause_native.h"
 #include "acm_save_pair.h"
 #include "acm_usb_save.h"
 #ifndef MODEL2_ORIGINAL
@@ -2529,6 +2530,24 @@ int main(int argc,char **argv){
                     compositor pause_display;
                     if(!pause_display.init())return 1;
                     std::array<uint32_t,acm_pause_screen::width*acm_pause_screen::height> pixels;
+                    // Cabinet-styled screens from the installed menu art; the
+                    // plain screen stays as the fallback (ACM_PAUSE_STYLE=plain).
+                    acm_pause_native native;
+                    const bool sideways=rotate==90||rotate==270;
+                    const int native_w=sideways?egl.height:egl.width,native_h=sideways?egl.width:egl.height;
+                    const char *style=std::getenv("ACM_PAUSE_STYLE"),*lang=std::getenv("ACM_PAUSE_LANG");
+#ifdef MODEL2_ORIGINAL
+                    const char *title_id="051";
+#else
+                    const char *title_id="050";
+#endif
+                    const bool use_native=!(style&&!std::strcmp(style,"plain"))&&
+                        native.open(native_w,native_h,title_id,lang&&*lang>='0'&&*lang<='3'?*lang-'0':1);
+                    std::vector<uint32_t> native_frame;
+                    if(use_native){
+                        menu.selected=1; // Stock opens on Save.
+                        for(unsigned n=0;n<2;++n)if(menu.slots[n])native.slot_thumbnail(n,stem(n)+".png");
+                    }
                     unsigned prior_buttons=~0u;
                     bool repaint=true;
                     while(!stopping){
@@ -2553,6 +2572,14 @@ int main(int argc,char **argv){
                             }
                             if(saved)menu.slots[menu.slot]=true;
                             menu.message=saved?"GAME SAVED":"SAVE FAILED";
+                            if(!saved)std::fprintf(stderr,"Pause slot save failed: dir='%s' slot=%u\n",
+                                save_dir.c_str(),menu.slot);
+                            if(saved&&use_native){
+                                // Show that it worked: back to the System Menu.
+                                native.slot_thumbnail(menu.slot,stem(menu.slot)+".png");
+                                menu.mode=acm_pause_screen::action::none;
+                                menu.message={};
+                            }
                         }
                         if(action==acm_pause_screen::action::load)
                             pause_exit=74+int(menu.slot);
@@ -2565,15 +2592,25 @@ int main(int argc,char **argv){
                             continue;
                         }
                         repaint=false;
+                        if(use_native){
+                            // Full panel, not the 4:3 game viewport.
+                            native.draw(menu,native_frame);
+                            pause_display.begin(egl.width,egl.height,rotate);
+                            glViewport(0,0,egl.width,egl.height);glDisable(GL_SCISSOR_TEST);
+                            pause_display.image(pause_display.upload(0,0,native_frame.data(),native_w,native_h),
+                                0,0,496,384,true,false,true);
+                            pause_display.end();
+                        }else{
 #ifdef MODEL2_ORIGINAL
-                        menu.draw(pixels,"DAYTONA USA");
+                            menu.draw(pixels,"DAYTONA USA");
 #else
-                        menu.draw(pixels,"VIRTUA FIGHTER 2");
+                            menu.draw(pixels,"VIRTUA FIGHTER 2");
 #endif
-                        pause_display.begin(egl.width,egl.height,rotate);
-                        pause_display.image(pause_display.upload(0,0,pixels.data(),menu.width,menu.height),
-                            0,0,496,384,true);
-                        pause_display.end();
+                            pause_display.begin(egl.width,egl.height,rotate);
+                            pause_display.image(pause_display.upload(0,0,pixels.data(),menu.width,menu.height),
+                                0,0,496,384,true);
+                            pause_display.end();
+                        }
                         if(!egl.swap())return 1;
                         if(first_menu_frame){
                             pause_receipt("open",machine.frame_number());

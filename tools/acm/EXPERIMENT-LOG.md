@@ -378,3 +378,8 @@ The 209170 ms entry is uptime, not an elapsed write interval. The cabinet BusyBo
 - **In-game Load:** the supervisor restarted VF2 with slot 0. The resume aborted after about 5 s (rc 134, SIGABRT) before "Resumed checkpoint", three times, then the stock menu returned. The live save carries the detached sound board and the arm A environment, which the offline slot gate did not exercise.
 - **Input:** the user felt dropped inputs while playing Wolf. One cause found in code: after the menu closed, all panel input was ignored until every key was released. Fixed in ee97588 so that only keys held at the close are masked. Whether drops also happen without using the menu is still unknown.
 - **Next:** reproduce the abort with the cabinet save in QEMU and extend the slot gate to the live configuration. Gate the re-arm fix with a held-input replay.
+
+## 2026-12-21: cabinet retest of in-game Load (stick package save-ui-native a743bd7)
+
+- **Installed:** VF2 8ae35a3c and Daytona 7c1ca362 (release recipes from save-ui-native a743bd7), plus the b797374 launcher, supervisor and overlay scripts, lcd-guardian bc6cf05e and lcd-pace.so 7895216f. Offline gates passed first: slot save, Load exit 74, guardian re-arm, exact resume, held-key re-arm replay, and closed-menu replays for both games.
+- **Result:** the user reports that in-game Load now works on the cabinet. Pending: confirmation of input after the menu closes, whether drops occur without the menu, and Daytona save/load.

@@ -14,6 +14,7 @@ public:
     action mode=action::none;
     unsigned selected=0, slot=0;
     std::string_view message;
+    bool confirming() const {return confirm;}
 
     action update(unsigned input) {
         const unsigned press=neutral ? input&~previous : 0;

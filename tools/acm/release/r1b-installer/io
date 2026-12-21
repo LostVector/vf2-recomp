@@ -1,0 +1,27 @@
+#!/bin/sh
+bb=/bin/busybox
+case "$1" in
+setup)
+    "$bb" mkdir -p /proc /sys /dev /tmp /boot &&
+        "$bb" mount -t proc proc /proc &&
+        "$bb" mount -t sysfs sysfs /sys &&
+        "$bb" mount -t devtmpfs devtmpfs /dev || exit 1
+    count=0
+    until [ -b /dev/nandc ] && [ -b /dev/sda1 ]; do
+        [ "$count" -lt 30 ] || exit 1
+        "$bb" sleep 1
+        count=$((count+1))
+    done
+    "$bb" mount -t vfat -o rw,noatime /dev/sda1 /boot
+    ;;
+read) "$bb" cat /dev/nandc >"$2" ;;
+write) "$bb" cat "$2" >/dev/nandc ;;
+sync) "$bb" sync ;;
+unmount) "$bb" umount /boot ;;
+reboot) "$bb" reboot ;;
+hold)
+    /ramtest/lcd-stage hold "$2" "$3" || :
+    while :; do "$bb" sleep 60; done
+    ;;
+*) exit 1 ;;
+esac

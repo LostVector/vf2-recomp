@@ -1,0 +1,63 @@
+#!/bin/sh
+bb=/bin/busybox
+io=/ramtest/io
+out=/boot/vf2-r1b-install
+before=$out/nandc-backup-r1b
+after=$out/nandc-readback-r1b
+prior=/data/prior.img
+candidate=/data/nandc.img
+
+hold() {
+    "$io" hold "$@"
+    exit 1
+}
+record() {
+    printf '%s\n' "$1" >>"$out/receipt.txt" && "$io" sync
+}
+verify_pair() {
+    local folder=$1 reference=$2 first=0 second=0
+    "$io" read "$folder/nandc-first.img" &&
+        "$bb" cmp "$folder/nandc-first.img" "$reference" || first=1
+    "$io" read "$folder/nandc-second.img" &&
+        "$bb" cmp "$folder/nandc-second.img" "$reference" || second=1
+    [ "$first" -eq 0 ] && [ "$second" -eq 0 ]
+}
+finish() {
+    record "$1" || hold 87 'RECEIPT FAILED'
+    "$io" unmount || hold 88 'STICK SYNC FAILED'
+    "$io" reboot || hold 89 'REBOOT FAILED'
+    exit 0
+}
+
+"$io" setup || hold 81 'MOUNT OR DEVICE FAILED'
+"$bb" mkdir "$out" || hold 82 'OUTPUT ALREADY EXISTS'
+"$bb" mkdir "$before" "$after" || hold 83 'OUTPUT SETUP FAILED'
+if ! verify_pair "$before" "$prior" || ! record backup-verified ||
+    ! "$bb" cmp "$before/nandc-first.img" "$prior" ||
+    ! "$bb" cmp "$before/nandc-second.img" "$prior"; then
+    record backup-failed || :
+    hold 84 'BACKUP FAILED - NO WRITE'
+fi
+
+if "$io" write "$candidate" && "$io" sync; then
+    if verify_pair "$after" "$candidate"; then
+        finish install-verified
+    fi
+fi
+record rollback-started || :
+# Both live snapshots matched the embedded reference before any writes.
+# Fall back to the reference if the stick becomes unreadable.
+rollback=$prior
+if "$bb" cmp "$before/nandc-first.img" "$prior"; then
+    rollback=$before/nandc-first.img
+fi
+if ! "$io" write "$rollback" || ! "$io" sync; then
+    record rollback-write-failed || :
+    hold 85 'ROLLBACK WRITE FAILED'
+fi
+if ! "$bb" mkdir "$out/rollback-readback" ||
+    ! verify_pair "$out/rollback-readback" "$prior"; then
+    record rollback-verification-failed || :
+    hold 86 'ROLLBACK VERIFY FAILED'
+fi
+finish rollback-verified

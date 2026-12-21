@@ -1,0 +1,276 @@
+#!/bin/ash
+
+# Early-exit nandc init with an optional boot-status screen.
+#
+# Probe USB class 08 every 200 ms. No device observed by uptime 5 means
+# stock boot; a class-08 interface buys time until uptime 33 for sda1.
+
+# Boot-status screen: a small static /bootstatus daemon is started as early as
+# the framebuffer is available and killed just before either switch_root. It
+# draws the USB-found state, the live countdown and the boot target on /dev/fb0.
+# The loop only writes /bootstatus.state when the phase changes (wait ->
+# disk/usb/stock), so the USB fallback timing is unchanged. If the daemon or
+# the framebuffer fails, boot proceeds exactly as without it.
+#
+# Evidence from the December 7, 2026 NAND boot, with kernel timestamps:
+#   2.28 s  internal 4-port hub 1-1 (14cd:8601) appears
+#   2.54 s  stick 1-1.2 (05dc:a731) appears, interface 1-1.2:1.0 class 08
+#   5.13 s  usb-storage binds (scsi0)
+#   6.14 s  /dev/sda1 is ready
+#   No other USB devices exist; the cabinet controls are not USB.
+# So a stick always shows its class-08 interface well before 5 s. If 5 s pass
+# with no such interface, there is no stick; if one exists, keep waiting for
+# sda1 up to the 30-attempt limit.
+
+USB_FALLBACK_UPTIME=5
+USB_EXTERNAL_GRACE=8
+USB_STORAGE_UPTIME=33
+USB_EXTERNAL_AT=none
+USB_BUS_FALLBACK=0
+USB_SEEN=0
+
+BOOTSTATUS=/bootstatus
+BOOTSTATUS_STATE=/bootstatus.state
+BOOTSTATUS_PID=
+BOOTSTATUS_PHASE=
+BOOTSTATUS_DEADLINE=
+
+usb_mass_storage() {
+    for f in /sys/bus/usb/devices/*/bInterfaceClass; do
+        [ -f "$f" ] || continue
+        class=
+        read class < "$f" 2>/dev/null
+        [ "$class" = "08" ] && return 0
+    done
+    return 1
+}
+
+usb_external_device() {
+    for node in /sys/bus/usb/devices/1-1.*/bDeviceClass; do
+        [ -f "$node" ] || continue
+        read device_class 2>/dev/null < "$node" || continue
+        case "$device_class" in
+            09) ;;
+            [0-9a-fA-F][0-9a-fA-F]) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+sysfs_is_mounted() {
+    while read sys_src sys_target sys_type _
+    do
+        [ "$sys_target" = /sys ] && [ "$sys_type" = sysfs ] && return 0
+    done < /proc/mounts
+    return 1
+}
+
+usb_external_kmsg() {
+    while IFS= read -r usb_message
+    do
+        case "$usb_message" in
+          *'usb 1-1.'[0-9]*': new '*'-speed USB device number '*)
+            usb_port=${usb_message#*usb }
+            usb_port=${usb_port%%:*}
+            case "$usb_port" in
+                1-1.[0-9]|1-1.[0-9][0-9])
+                    if read usb_class 2>/dev/null < "/sys/bus/usb/devices/$usb_port/bDeviceClass" &&
+                       [ "$usb_class" = 09 ]; then
+                        continue
+                    fi
+                    printf '%s\n' "$usb_message"
+                    return 0
+                    ;;
+            esac
+            ;;
+        esac
+    done
+    return 1
+}
+
+# The framebuffer screen is optional.  The daemon is started once before the
+# USB polling loop and killed just before switch_root; the loop only writes the
+# small state file when the phase changes, so the 5 s fallback keeps its timing.
+status_set() {
+    [ -n "$BOOTSTATUS_PID" ] || return 0
+    [ "$1" = "$BOOTSTATUS_PHASE" ] && [ "$2" = "$BOOTSTATUS_DEADLINE" ] && return 0
+    BOOTSTATUS_PHASE=$1
+    BOOTSTATUS_DEADLINE=$2
+    echo "$1 $2" 2>/dev/null > "$BOOTSTATUS_STATE" || true
+}
+
+status_start() {
+    [ -x "$BOOTSTATUS" ] || return 0
+    [ -n "$BOOTSTATUS_PID" ] && return 0
+    # The daemon opens /dev/fb0 itself.  When the kernel has already mounted
+    # devtmpfs this succeeds before our own mount below; otherwise the call is
+    # a no-op and status_start runs again after the mount.
+    [ -e /dev/fb0 ] || return 0
+    # Reinitialize panel routing so this BSP re-requests its PWM handle.
+    disp=/sys/class/disp/disp/attr
+    echo 0 2>/dev/null > "$disp/lcd_para" || true
+    echo 1 2>/dev/null > /sys/class/lcd/reload_lcd_panel_func || true
+    echo 0 2>/dev/null > "$disp/lcd" || true
+    echo 1 2>/dev/null > "$disp/lcd" || true
+    echo "wait $USB_FALLBACK_UPTIME" 2>/dev/null > "$BOOTSTATUS_STATE" || return 0
+    BOOTSTATUS_PHASE=wait
+    BOOTSTATUS_DEADLINE=$USB_FALLBACK_UPTIME
+    "$BOOTSTATUS" "$BOOTSTATUS_STATE" >/dev/null 2>&1 &
+    BOOTSTATUS_PID=$!
+}
+
+status_stop() {
+    if [ -n "$BOOTSTATUS_PID" ]
+    then
+        kill "$BOOTSTATUS_PID" 2>/dev/null
+        wait "$BOOTSTATUS_PID" 2>/dev/null || true
+        BOOTSTATUS_PID=
+    fi
+    return 0
+}
+
+boot_internal() {
+    echo "No USB found, booting internal"
+    if [ "$USB_SEEN" -eq 1 ]
+    then
+        status_set stock-disk 0
+    else
+        status_set stock 0
+    fi
+    mkdir -p /tmp/nandd
+    mount /dev/nandd   /tmp/nandd
+    mount --move /sys  /tmp/nandd/sys
+    mount --move /proc /tmp/nandd/proc
+    sleep 3
+    status_stop
+    exec switch_root   /tmp/nandd /sbin/init
+}
+
+do_mount() {
+    if mount -o ro "${1}"           /boot_root; then return 0; fi
+    return 1
+}
+
+do_root() {
+    mkdir -p /boot_root /new_root /overlay_root /sys /proc || return 1
+    mount -t proc  -o nodev,noexec,nosuid proc  /proc  	|| return 1
+    if ! sysfs_is_mounted; then
+        mount -t sysfs -o nodev,noexec,nosuid sysfs /sys || true
+    fi
+
+    mount -t devtmpfs none /dev
+    status_start
+    read usb_now _ 2>/dev/null < /proc/uptime || usb_now=unavailable
+
+    while :
+    do
+        read usb_now _ 2>/dev/null < /proc/uptime || usb_now=unavailable
+        if [ "$USB_EXTERNAL_AT" = none ] && usb_external_device
+        then
+            USB_EXTERNAL_AT=$usb_now
+            echo "bootstatus: external non-hub USB device at uptime $USB_EXTERNAL_AT" 2>/dev/null > /dev/kmsg || true
+            status_set wait "$USB_EXTERNAL_GRACE"
+        fi
+        if [ "$USB_SEEN" -eq 0 ] && usb_mass_storage
+        then
+            USB_SEEN=1
+            status_set disk "$USB_STORAGE_UPTIME"
+        fi
+        if [ -e /dev/sda1 ] && do_mount /dev/sda1
+        then
+            echo "USB root device found... mounting"
+            status_set usb 0
+            break
+        fi
+        usb_seconds=${usb_now%%.*}
+        case "$usb_seconds" in
+            ''|*[!0-9]*)
+                echo "USB deadline clock unavailable, booting internal"
+                boot_internal
+                ;;
+        esac
+        if [ "$USB_SEEN" -eq 1 ]
+        then
+            if [ "$usb_seconds" -ge "$USB_STORAGE_UPTIME" ]; then
+                echo "USB storage timed out at uptime $usb_now, booting internal"
+                boot_internal
+            fi
+        elif [ "$USB_EXTERNAL_AT" != none ]
+        then
+            if [ "$usb_seconds" -ge "$USB_EXTERNAL_GRACE" ]; then
+                echo "External USB device has no storage interface at uptime $usb_now, booting internal"
+                boot_internal
+            fi
+        elif [ "$usb_seconds" -ge "$USB_FALLBACK_UPTIME" ]
+        then
+            if [ "$USB_BUS_FALLBACK" -eq 0 ]; then
+                USB_BUS_FALLBACK=1
+                if usb_event=$(dmesg | usb_external_kmsg); then
+                    USB_EXTERNAL_AT=$usb_now
+                    echo "bootstatus: USB kmsg fallback at uptime $usb_now: $usb_event" 2>/dev/null > /dev/kmsg || true
+                    status_set wait "$USB_EXTERNAL_GRACE"
+                    continue
+                fi
+            fi
+            echo "No mass-storage interface seen by uptime $usb_now, booting internal"
+            boot_internal
+        fi
+        /usb-poll-delay
+    done
+
+    # update the squashfs
+    if test -e /boot_root/boot/batocera.update
+    then
+      mount -o remount,rw /boot_root || return 1
+      mv /boot_root/boot/batocera.update /boot_root/boot/batocera || return 1
+      # remove the overlay when updating
+      if test -e /boot_root/boot/overlay
+      then
+	  mv /boot_root/boot/overlay /boot_root/boot/overlay.old      || return 1
+      fi
+      mount -o remount,ro /boot_root || return 1
+    fi
+
+    # create an overlay on memory
+    mount -t tmpfs -o size=256M tmpfs /overlay_root || return 1
+    mkdir /overlay_root/base /overlay_root/overlay /overlay_root/work /overlay_root/saved || return 1
+
+    # fill the overlay with the stored one
+    if test -f /boot_root/boot/overlay
+    then
+	# the mount can fail if the fs was open in write and not correctly closed
+	if mount -o ro /boot_root/boot/overlay /overlay_root/saved
+	then
+	    cp -pr /overlay_root/saved/* /overlay_root/overlay || return 1
+	    umount /overlay_root/saved                         || return 1
+	fi
+    fi
+
+    # mount the squashfs
+    mount /boot_root/boot/batocera /overlay_root/base || return 1
+
+    # mount the future root in read write
+    if ! mount -t overlayfs overlayfs -o rw,lowerdir=/overlay_root/base,upperdir=/overlay_root/overlay /new_root
+    then
+        mount /boot_root/boot/batocera /new_root || return 1
+    fi
+
+    status_stop
+
+    # moving current mounts
+    mount --move /boot_root    /new_root/boot    || return 1
+    mount --move /overlay_root /new_root/overlay || return 1
+    mount --move /sys  	       /new_root/sys  	 || return 1
+    mount --move /proc 	       /new_root/proc 	 || return 1
+    mount --move /dev  	       /new_root/dev  	 || return 1
+
+    # switch to the new root
+    exec switch_root /new_root /sbin/init || return 1
+}
+
+if ! do_root
+then
+    status_stop
+    echo "oooutch !"
+    /bin/ash
+fi

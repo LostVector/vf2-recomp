@@ -1,11 +1,41 @@
-# Proposed pause overlay for VF2 and Daytona
+# Save and restore on the Astro City Mini
 
-**Open and close.** Hold Coin plus both left-column action buttons for one second, with Start and both right-column buttons released. Recognize the chord in either button order and consume its presses and releases. Require a full release before the overlay accepts input. Keep Start+Coin for quit and Coin+right-column for volume. Test both chord orders against a quick Coin tap and normal presses in both rows, especially on Daytona's course selector.
+VF2 and Daytona share an original pause screen drawn with their existing
+compositor. Stock launcher assets are unnecessary for the pause screen.
 
-**Menu.** Show Resume, Save 1, Save 2, and Exit in that order. Default to Resume, move with the stick, confirm with the left action button, and allow the right action button to dismiss. Make the two save rows show Empty or a thumbnail. Confirm overwrites and use the normal return-to-stock path for Exit. Use the stock Source Han Sans JP Bold font from /usr/astro/datas/SourceHanSansJP-Bold.otf on nandd. Sample the panel, highlight, and text colors from the stock pause assets on nandd. Render in the game's existing EGL context and honor its LCD rotation.
+Press **COIN + START**
+together to pause. Release both buttons before navigating. The stick moves
+the selection, the left action column confirms and the middle column goes
+back. Continue, Save Game, Load Game, Restart and Return to Menu are available.
+The pause screen confirms overwrites, loads, restarts and returns to the menu.
+Loading an empty slot stays inside the pause screen.
 
-**Capture and publish.** Finish the current guest frame, stop accepting guest input, drain queued work, and take the thumbnail from the completed game frame before drawing the overlay. Downsample to 160 by 120 and encode one PNG. Stage the checkpoint and thumbnail on USB and flush both. Publish the PNG and the checkpoint using same-filesystem renames. The checkpoint includes the compressed sound board. Preserve the previous slot during staging. The stock menu reads 0000 or 0001 under the game's USB-backed savedata directory. Define recovery for interrupted publication and reject mixed generations. A save error leaves the overlay up with Resume available.
+For the stick art, use **“COIN + START: pause menu”** on both title cards.
+Replace the earlier two-second exit hint when the matching builds ship.
 
-**Sound.** Stop submitting game ticks and disable the VF2 worker's refill ticks once pause is requested. Let the worker complete queued MIDI batches at the frame boundary, then park it, including the SCSP and the 68k. Silence PCM by draining or dropping only the device queue. During Resume prepare PCM and wake the worker without restarting its board. Save the sound-board state after the worker drains and parks. Bound drain and device waits and keep the paused display responsive.
+The pause boundary stops guest ticks. The detached sound worker reaches a
+quiescent point after its queued ticks, and ALSA drops its device queue.
+Continuing prepares ALSA and re-anchors the frame clock. The last drawn game
+frame is presented and sampled before the pause overlay draws. The stock
+menu receives a landscape 160 × 120 thumbnail.
 
-**Memory gate.** Target at most 2 MiB incremental resident memory for textures, the 75 KiB RGBA thumbnail, sound serialization and capture scratch. Reuse the presented image and streamed checkpoint writer. On the cabinet collect in-game MemAvailable, game VmRSS and VmPeak before pausing, after the menu opens, and during save, for Daytona mid-race and VF2 during a match. If the stock kernel omits MemAvailable, record MemFree, free file pages and reclaimable slab separately. Budget against the lower headroom observed, with a proposed 8 MiB reserve. Historical game RSS and stock menu reboot RSS do not substitute for that measurement. Verify save time, audio on resume, and fresh stock boot with and without USB before release.
+The runtime writes a synced PNG and checkpoint under the title's verified
+USB savedata directory. It publishes the PNG before the BIN and preserves a
+recovery copy of any old PNG until the transaction completes. While the game
+or stock menu is stopped, recovery restores the previous pair if the new BIN
+was never published. The stock menu's SaveData 1 and 2 pass through the
+existing dispatcher and launcher as resume slots 0 and 1.
+
+Load and Restart request a supervised relaunch after the existing guards
+restore the cabinet state. A rejected checkpoint takes the supported
+New Game fallback once. These operations use the same detached sound state
+as cold slot launch.
+
+The two title binaries, launcher, supervisor and shared shell helpers must
+ship together. Qualify both titles on ARM before changing the stick. Check
+both slot round trips, interrupted publication, both rows of panel input,
+and the old quick Coin, START and volume behavior. On the cabinet record
+peak and current RSS before pause, on first paint, during save/load and
+after close. Compare fixed simulation cadence and presentation timing
+with the closed-menu baseline. The offline renderer fixture cannot measure
+Mali allocations, the real LCD, or speaker behavior.

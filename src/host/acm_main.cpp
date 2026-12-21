@@ -1,3 +1,4 @@
+#include "vf2_mali_worker.h"
 // Small native fbdev/EGL frontend for the Astro City Mini. The board and the
 // game's native code are unchanged; desktop SDL3/RmlUi are not needed here.
 #include "../machine/model2a.h"
@@ -12,6 +13,9 @@
 #include "arm_cpu_samples.h"
 #include "guest_pc_profile.h"
 #include "acm_slot_checkpoint.h"
+#include "acm_pause_screen.h"
+#include "acm_save_pair.h"
+#include "acm_usb_save.h"
 #ifndef MODEL2_ORIGINAL
 #include "acm_frame_deadline.h"
 #endif
@@ -278,6 +282,10 @@ public:
             }
         }
         fds.push_back({fd});}}}
+    bool pause_enabled=false, menu_poll=false, pause_request=false;
+    // Keys still held when the pause menu closed; each is ignored until released.
+    bool rearm_held[KEY_MAX+1]={};
+    unsigned menu_buttons=0;
     ~controls(){for(const auto &device:fds)if(device.fd>=0)close(device.fd);}
     void poll(uint8_t ports[4]
 #ifdef MODEL2_ORIGINAL
@@ -309,7 +317,7 @@ public:
                 if(event.type!=EV_KEY||event.code>KEY_MAX)continue;
                 (stick?device.down:keys)[event.code]=event.value!=0;
                 pressed[event.code]|=event.value==1;
-                if(stick){
+                if(stick&&!menu_poll&&!rearm_held[event.code]){
                     if(event.code==KEY_F2)volume.select(event.value);
                     if(event.code==KEY_C||event.code==KEY_Z)volume.button(event.code==KEY_C,event.value);
                 }
@@ -323,9 +331,35 @@ public:
             }
             for(unsigned key=0;key<=KEY_MAX;++key)keys[key]|=device.down[key];
         }
-        if(stick)step_panel_volume(volume.steps);
+        if(menu_poll){
+            // Retain the physical snapshot from the menu's closing poll.
+            std::copy_n(keys,KEY_MAX+1,rearm_held);
+        }else{
+            for(unsigned key=0;key<=KEY_MAX;++key)
+                if(rearm_held[key]){
+                    if(keys[key])keys[key]=pressed[key]=false;
+                    else rearm_held[key]=false;
+                }
+        }
         auto active=[&](int key){return keys[key]||pressed[key];};
         for(int i=0;i<4;i++)ports[i]=255;
+        if(pause_enabled){
+            menu_buttons=(active(KEY_UP)?acm_pause_screen::up:0)|(active(KEY_DOWN)?acm_pause_screen::down:0)|
+                (active(KEY_LEFT)?acm_pause_screen::left:0)|(active(KEY_RIGHT)?acm_pause_screen::right:0)|
+                ((active(KEY_A)||active(KEY_X))?acm_pause_screen::ok:0)|
+                ((active(KEY_B)||active(KEY_Y))?acm_pause_screen::back:0)|
+                ((active(KEY_F1)||active(KEY_F2)||active(KEY_C)||active(KEY_Z))?acm_pause_screen::opener:0);
+            if(active(KEY_POWER)){stop_cause=game_stop::power;stopping=1;return;}
+            if(active(KEY_ESC)){stop_cause=game_stop::escape;stopping=1;return;}
+            if(menu_poll)return;
+            if(active(KEY_F1)&&active(KEY_F2)){
+                std::copy_n(keys,KEY_MAX+1,rearm_held);
+                pause_request=true;
+                volume={};
+                return;
+            }
+        }
+        if(stick)step_panel_volume(volume.steps);
         auto set=[&](int port,uint8_t bit,bool held){if(held)ports[port]&=~bit;};
         set(0,1,(stick?volume.credit:active(KEY_F2))||active(KEY_5));set(0,0x10,active(KEY_F1)||active(KEY_ENTER));
 #ifdef MODEL2_ORIGINAL
@@ -386,7 +420,7 @@ public:
             return;
         }
 #endif
-        if(active(KEY_F1)&&active(KEY_F2)){
+        if(!pause_enabled&&active(KEY_F1)&&active(KEY_F2)){
             const auto now=std::chrono::steady_clock::now();
             if(quit_hold_start==std::chrono::steady_clock::time_point{})quit_hold_start=now;
             if(now-quit_hold_start>=std::chrono::seconds(2)){stop_cause=game_stop::chord;stopping=1;}
@@ -411,6 +445,167 @@ class audio {
     // Detached mode: the sound worker owns the device and writes to it itself,
     // on its own core. A separate writer thread here lived on the render cores,
     // where a heavy combat frame starved it into dropped blocks.
+    const bool forward_mode=false
+#ifndef MODEL2_ORIGINAL
+        ||std::getenv("VF2_PCM_FORWARD_WRAP")!=nullptr
+#endif
+        ;
+    const bool boundary_stop=forward_mode;
+    uint64_t forward_corrections=0, recovery_requests=0, recovery_failures=0;
+    snd_pcm_uframes_t playback_start=0;
+    std::vector<int16_t> recovery_silence;
+    const bool pcm_measure=forward_mode;
+    int64_t prior_pcm_at=0, prior_pcm_delay=0;
+    uint64_t prior_pcm_submitted=0;
+    unsigned pointer_glitches=0;
+    bool pointer_anomaly=false;
+    std::array<unsigned,257> pcm_delay_ms{};
+
+    static int64_t pcm_clock_ns()
+    {
+        const auto now=acm_audio_telemetry::clock::now().time_since_epoch();
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+    }
+
+    int configure_software_parameters()
+    {
+        snd_pcm_sw_params_t *sw;
+        snd_pcm_sw_params_alloca(&sw);
+        int status=snd_pcm_sw_params_current(pcm,sw);
+        snd_pcm_uframes_t boundary=0;
+        if(status>=0)status=snd_pcm_sw_params_get_boundary(sw,&boundary);
+        if(status>=0&&boundary_stop){
+            status=snd_pcm_sw_params_set_stop_threshold(pcm,sw,boundary);
+            if(status>=0)status=snd_pcm_sw_params_set_silence_threshold(pcm,sw,0);
+            if(status>=0)status=snd_pcm_sw_params_set_silence_size(pcm,sw,forward_mode?0:boundary);
+            if(status>=0)status=snd_pcm_sw_params(pcm,sw);
+            if(status>=0)status=snd_pcm_sw_params_current(pcm,sw);
+        }
+        snd_pcm_uframes_t start=0,stop=0,silence_threshold=0,silence_size=0,avail_min=0;
+        if(status>=0)status=snd_pcm_sw_params_get_start_threshold(sw,&start);
+        if(status>=0)status=snd_pcm_sw_params_get_stop_threshold(sw,&stop);
+        if(status>=0)status=snd_pcm_sw_params_get_silence_threshold(sw,&silence_threshold);
+        if(status>=0)status=snd_pcm_sw_params_get_silence_size(sw,&silence_size);
+        if(status>=0)status=snd_pcm_sw_params_get_avail_min(sw,&avail_min);
+        if(status>=0){
+            std::fprintf(stderr,"PCM_SW boundary=%lu start=%lu stop=%lu silence_threshold=%lu silence_size=%lu avail_min=%lu\n",
+                         (unsigned long)boundary,(unsigned long)start,(unsigned long)stop,
+                         (unsigned long)silence_threshold,(unsigned long)silence_size,(unsigned long)avail_min);
+            playback_start=start;
+            if(boundary_stop&&(!boundary||stop!=boundary||silence_threshold||silence_size!=(forward_mode?0:boundary)))
+                return -EINVAL;
+        }
+        return status;
+    }
+
+    bool reprepare_with_silence(int64_t at, const char *reason)
+    {
+        ++recovery_requests;
+        ++recovery_epoch;
+        prior_pcm_at=0;
+        pointer_anomaly=false;
+        const int drop_status=snd_pcm_drop(pcm);
+        int status=drop_status<0?drop_status:snd_pcm_prepare(pcm);
+        size_t written=0;
+        while(status>=0&&written<playback_start){
+            const auto result=snd_pcm_writei(pcm,recovery_silence.data()+written*2,playback_start-written);
+            if(result<=0){status=result<0?static_cast<int>(result):-EIO;break;}
+            written+=result;
+        }
+        if(status>=0&&snd_pcm_state(pcm)==SND_PCM_STATE_PREPARED)
+            status=snd_pcm_start(pcm);
+        if(status<0){++recovery_failures;++errors;}
+        std::fprintf(stderr,"PCM_FORWARD_RECOVERY ns=%lld reason=%s silence_frames=%zu rc=%d elapsed_ms=%.3f\n",
+                     (long long)at,reason,written,status,(pcm_clock_ns()-at)/1e6);
+        return status>=0;
+    }
+
+    bool observe_pcm(int rc,snd_pcm_sframes_t avail,snd_pcm_sframes_t delay,int64_t at)
+    {
+        if(!pcm_measure||rc<0||!playback_rate||!playback_buffer||
+           snd_pcm_state(pcm)!=SND_PCM_STATE_RUNNING){
+            prior_pcm_at=0;
+            pointer_anomaly=false;
+            return true;
+        }
+        const auto record_delay=[&](snd_pcm_sframes_t sample){
+            if(sample<0)return;
+            const size_t bin=std::min<int64_t>(pcm_delay_ms.size()-1,sample*1000ll/playback_rate);
+            ++pcm_delay_ms[bin];
+        };
+        const int64_t elapsed=at-prior_pcm_at;
+        const int64_t written=static_cast<int64_t>(submitted-prior_pcm_submitted);
+        const int64_t advanced=prior_pcm_delay+written-delay;
+        const int64_t expected=elapsed/1000*playback_rate/1000000;
+        // ALSA may update by one period at a time. A forward jump greater
+        // than elapsed playback plus a period, a backwards jump, or avail
+        // beyond capacity is observable, but does not by itself prove cause.
+        const bool comparable=prior_pcm_at&&elapsed>0&&elapsed<1000000000;
+        const bool overrun=avail>static_cast<snd_pcm_sframes_t>(playback_buffer)||delay<0;
+        const bool backwards=comparable&&advanced < -2;
+        const bool jumped=comparable&&advanced>expected+static_cast<int64_t>(playback_period)+2;
+        if((overrun||backwards||jumped)&&!pointer_anomaly){
+            ++pointer_glitches;
+            std::fprintf(stderr,
+                "PCM_POINTER_GLITCH ns=%lld count=%u avail=%ld delay=%ld buffer=%lu before_delay=%lld written=%lld advanced=%lld expected=%lld comparable=%d beyond_buffer=%d backwards=%d jumped=%d\n",
+                (long long)at,pointer_glitches,(long)avail,(long)delay,(unsigned long)playback_buffer,
+                (long long)prior_pcm_delay,(long long)written,(long long)advanced,(long long)expected,
+                comparable,overrun,backwards,jumped);
+        }
+        pointer_anomaly=overrun||backwards||jumped;
+        if(forward_mode&&comparable&&jumped&&
+           std::abs(advanced-expected-static_cast<int64_t>(playback_buffer))<=static_cast<int64_t>(playback_period)){
+            const auto forwarded=snd_pcm_forward(pcm,playback_buffer);
+            snd_pcm_sframes_t new_avail=-1,new_delay=-1;
+            const int verify=snd_pcm_avail_delay(pcm,&new_avail,&new_delay);
+            const auto checked=pcm_clock_ns();
+            const auto elapsed_frames=(checked-prior_pcm_at)/1000*playback_rate/1000000;
+            const auto expected_delay=prior_pcm_delay+written-elapsed_frames;
+            std::fprintf(stderr,
+                "PCM_FORWARD ns=%lld before_delay=%lld after_jump=%ld after_delay=%ld expected_delay=%lld elapsed_ms=%.3f frames=%ld verify=%d\n",
+                (long long)at,(long long)prior_pcm_delay,(long)delay,(long)new_delay,(long long)expected_delay,
+                (checked-prior_pcm_at)/1e6,(long)forwarded,verify);
+            if(forwarded!=static_cast<snd_pcm_sframes_t>(playback_buffer)||verify<0||
+               new_delay<static_cast<snd_pcm_sframes_t>(playback_period))
+                return reprepare_with_silence(checked,"forward-verification");
+            ++forward_corrections;
+            ++recovery_epoch;
+            delay=new_delay;
+            at=checked;
+            pointer_anomaly=false;
+        }else if(forward_mode&&(pointer_anomaly||delay<static_cast<snd_pcm_sframes_t>(playback_period))){
+            return reprepare_with_silence(at,pointer_anomaly?"non-ring-anomaly":"low-delay");
+        }
+        record_delay(delay);
+        prior_pcm_at=at;
+        prior_pcm_delay=delay;
+        prior_pcm_submitted=submitted;
+        return true;
+    }
+
+    void report_pcm() const
+    {
+        if(!pcm_measure)return;
+        unsigned count=0;
+        for(auto bin:pcm_delay_ms)count+=bin;
+        const auto percentile=[&](unsigned percent){
+            if(!count)return -1;
+            const unsigned target=(count-1)*percent/100;
+            unsigned seen=0;
+            for(size_t i=0;i<pcm_delay_ms.size();++i){
+                seen+=pcm_delay_ms[i];
+                if(seen>target)return int(i);
+            }
+            return -1;
+        };
+        std::fprintf(stderr,"PCM_DELAY samples=%u p50_ms=%d p95_ms=%d p99_ms=%d pointer_glitches=%u\n",
+                     count,percentile(50),percentile(95),percentile(99),pointer_glitches);
+        if(forward_mode&&direct)
+            std::fprintf(stderr,"PCM_FORWARD_COUNTS corrected=%llu manual_recoveries=%llu failures=%llu\n",
+                         (unsigned long long)forward_corrections,(unsigned long long)recovery_requests,
+                         (unsigned long long)recovery_failures);
+    }
+
     bool direct=false;
     unsigned long dropped=0,played=0,enqueued=0;
     uint64_t played_samples=0;
@@ -455,10 +650,13 @@ class audio {
 public:
     // The device's own view, for the detached sound board's report.
     uint64_t submitted=0,underruns=0,errors=0;
+    bool pause_output(){prior_pcm_at=0;pointer_anomaly=false;return !pcm||snd_pcm_drop(pcm)>=0;}
+    bool resume_output(){return !pcm||snd_pcm_prepare(pcm)>=0;}
     ~audio(){
         {std::lock_guard<std::mutex> held(lock);quit=true;}
         wake.notify_all();
         if(writer.joinable())writer.join();
+        if(forward_mode&&direct)report_pcm();
         if(pcm)snd_pcm_close(pcm);
         std::fprintf(stderr,"Audio: %lu blocks enqueued, %lu to the device (%llu samples), %lu dropped\n",
             enqueued,played,(unsigned long long)played_samples,dropped);
@@ -508,7 +706,15 @@ public:
         }
         const char *name=getenv("VF2_PCM");if(!name)name="default";
         int e=snd_pcm_open(&pcm,name,SND_PCM_STREAM_PLAYBACK,0);
-        if(e>=0)e=snd_pcm_set_params(pcm,SND_PCM_FORMAT_S16_LE,SND_PCM_ACCESS_RW_INTERLEAVED,2,44100,1,100000);
+        unsigned buffer_us=100000;
+#ifndef MODEL2_ORIGINAL
+        if(direct) {
+            if(const char *ms=std::getenv("VF2_SOUND_BUFFER_MS"))
+                buffer_us=1000u*std::clamp(std::atoi(ms),80,220);
+        }
+#endif
+        if(e>=0)e=snd_pcm_set_params(pcm,SND_PCM_FORMAT_S16_LE,SND_PCM_ACCESS_RW_INTERLEAVED,2,44100,1,buffer_us);
+        if(e>=0&&direct&&forward_mode)e=configure_software_parameters();
         if(e<0){std::fprintf(stderr,"ALSA: %s\n",snd_strerror(e));if(pcm)snd_pcm_close(pcm);pcm=nullptr;return false;}
         restore_stock_pcm_gain();
         snd_pcm_hw_params_t *hp=nullptr;snd_pcm_hw_params_malloc(&hp);
@@ -524,6 +730,15 @@ public:
                 rate,period,buffer,periods);
         }
         snd_pcm_hw_params_free(hp);
+        if(forward_mode&&direct){
+            if(!playback_start||!playback_buffer||playback_start>playback_buffer||!playback_period||!playback_rate){
+                std::fprintf(stderr,"PCM forward: invalid negotiated start/buffer geometry\n");
+                snd_pcm_close(pcm);
+                pcm=nullptr;
+                return false;
+            }
+            recovery_silence.assign(playback_start*2,0);
+        }
         if(!direct)writer=std::thread([this]{drain();});
         return true;
     }
@@ -547,10 +762,16 @@ public:
     {
         if(!pcm||block.empty())return;
         size_t at=0,frames=block.size()/2;
+        if(forward_mode){
+            snd_pcm_sframes_t avail=-1,delay=-1;
+            const int status=snd_pcm_avail_delay(pcm,&avail,&delay);
+            if(!observe_pcm(status,avail,delay,pcm_clock_ns()))return;
+        }
         while(at<frames){
             snd_pcm_sframes_t n=snd_pcm_writei(pcm,block.data()+at*2,frames-at);
             if(n<0){
                 ++recovery_epoch;
+                prior_pcm_at=0;
                 if(n==-EPIPE)++underruns;
                 if(recover(n,queued)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
                 continue;
@@ -694,6 +915,29 @@ public:
         }
         ready.notify_one();
         return true;
+    }
+
+    bool pause() {
+        std::unique_lock lock(mutex);
+        pause_requested=true;
+        ready.notify_all();
+        if(!ready.wait_for(lock,std::chrono::seconds(2),[&]{return parked||failed;})||failed){
+            pause_requested=false;
+            ready.notify_all();
+            return false;
+        }
+        if(speaker.pause_output())return true;
+        pause_requested=false;
+        ready.notify_all();
+        return false;
+    }
+
+    bool resume() {
+        std::lock_guard lock(mutex);
+        const bool ok=speaker.resume_output();
+        pause_requested=false;
+        ready.notify_all();
+        return ok;
     }
 
     bool finish(bool drain)
@@ -954,7 +1198,14 @@ private:
             unsigned queued=0;
             {
                 std::unique_lock lock(mutex);
-                ready.wait(lock, [&] { return closing || failed || !queue.empty(); });
+                ready.wait(lock, [&] { return closing || failed || pause_requested || !queue.empty(); });
+                if(!closing&&!failed&&pause_requested&&queue.empty()){
+                    parked=true;
+                    ready.notify_all();
+                    ready.wait(lock,[&]{return closing||failed||!pause_requested;});
+                    parked=false;
+                    continue;
+                }
                 if (failed || queue.empty()) return;
                 queued=queue.size();
                 next = std::move(queue.front());
@@ -972,6 +1223,7 @@ private:
             if (!machine.run_sound_frame(next.events)) {
                 std::lock_guard lock(mutex);
                 failed = true;
+                ready.notify_all();
                 space_ready.notify_all();
                 std::fprintf(stderr, "Detached sound rejected MIDI at tick %llu\n", (unsigned long long)processed+1);
                 return;
@@ -1009,7 +1261,7 @@ private:
     std::mutex mutex;
     std::condition_variable ready;
     std::deque<task> queue;
-    bool failed = false, closing = false;
+    bool failed = false, closing = false, pause_requested=false, parked=false;
     uint64_t processed = 0, midi_bytes = 0, generated = 0, cycles_at_start = 0, pc_total = 0, rejected = 0, starved = 0;
     size_t throttle_skip = 0, throttle_mod = 0;
     std::vector<uint64_t> pc_hits;
@@ -1212,8 +1464,10 @@ int main(int argc,char **argv){
     if(!detached_audio.empty()&&!load_state_path.empty()&&!slot_resume)
         std::fprintf(stderr,"Detached audio: worker board starts from power-on; the checkpoint carries no sound state\n");
     std::signal(SIGINT,stop);std::signal(SIGTERM,stop);
-    vf2_egl_context egl;if(!egl.open(headless)){std::fprintf(stderr,"EGL initialization failed: %x\n",eglGetError());return 1;}
+    vf2_egl_context egl;if(!vf2_mali::initialize([&]{return egl.open(headless);})){std::fprintf(stderr,"EGL initialization failed: %x\n",eglGetError());return 1;}
     const bool queued_gpu=std::getenv("VF2_GPU_QUEUE")&&!simulation_only;
+    const bool post_swap_fence=queued_gpu&&!headless&&
+        !std::getenv("VF2_DE_ACTIVE")&&std::getenv("VF2_POST_SWAP_FENCE");
     const int simulation_core=std::getenv("VF2_SIM_CPU")?std::atoi(std::getenv("VF2_SIM_CPU")):-1;
     // Pinning the simulation to a core the render threads cannot use isolates it
     // (sim p95 17.18 vs 17.65) but costs the render pipeline a core, which is
@@ -1408,6 +1662,21 @@ int main(int argc,char **argv){
     const auto &native=machine.native_stats();std::fprintf(stderr,"i960 native: %zu functions, %zu instructions, %zu bytes\n",native.functions,native.instructions,native.code_bytes);
     std::fprintf(stderr,"TGP: %s\n",machine.tgp().precompiled()?"precompiled instruction handlers":"interpreter");
     controls input;audio sound;if(!mute&&!headless)sound.open();
+    input.pause_enabled=std::getenv("ACM_PAUSE_MENU")&&detached&&!headless&&!simulation_only&&!graphics_only;
+    const char *pause_directory=std::getenv("ACM_PAUSE_SAVEDIR");
+    const std::string save_dir=pause_directory?pause_directory:"";
+    int pause_exit=0;
+    auto pause_receipt=[](const char *phase,uint64_t frame){
+        long mapped=0,resident=0;
+        if(auto *status=std::fopen("/proc/self/statm","r")){
+            if(std::fscanf(status,"%ld %ld",&mapped,&resident)!=2)resident=0;
+            std::fclose(status);
+        }
+        rusage usage{};
+        getrusage(RUSAGE_SELF,&usage);
+        std::fprintf(stderr,"ACM_PAUSE %s frame=%llu rss_kib=%ld peak_kib=%ld\n",phase,
+            (unsigned long long)frame,resident*sysconf(_SC_PAGESIZE)/1024,usage.ru_maxrss);
+    };
     input_script script;std::string error;if(!scriptpath.empty()&&!script.load(scriptpath,error)){std::fprintf(stderr,"%s\n",error.c_str());return 1;}
     using clock=std::chrono::steady_clock;
     auto milliseconds=[](clock::time_point start){return std::chrono::duration<double,std::milli>(clock::now()-start).count();};
@@ -1563,6 +1832,7 @@ int main(int argc,char **argv){
     const bool repeat_enabled=std::getenv("VF2_SKIP_REPEAT_FRAMES")!=nullptr;
     const bool repeat_trace=std::getenv("VF2_TRACE_REPEAT")!=nullptr;
     const bool trace_input_time=std::getenv("VF2_TRACE_INPUT_TIME")!=nullptr;
+    const bool trace_panel_ports=std::getenv("VF2_TRACE_PANEL_PORTS")!=nullptr;
     const bool z80_slice_stats=std::getenv("VF2_Z80_SLICE_STATS")!=nullptr;
 #if defined(VF2_SCHED_DIAGNOSTICS)
     const bool sched_tick_stats=std::getenv("VF2_SCHED_PER_TICK")!=nullptr;
@@ -1716,6 +1986,8 @@ int main(int argc,char **argv){
 #endif
         script.apply(frame,scripted);
         machine.m_in0=held[0]&scripted[0];machine.m_in1=held[1]&scripted[1];machine.m_in2=held[2]&scripted[2];machine.m_sw=held[3]&scripted[3];
+        if(trace_panel_ports)std::fprintf(stderr,"ACM_PANEL frame=%llu ports=%02x,%02x,%02x,%02x\n",
+            (unsigned long long)frame,machine.m_in0,machine.m_in1,machine.m_in2,machine.m_sw);
 #ifdef MODEL2_ORIGINAL
         const int direction=bool(machine.m_in2&1)-bool(machine.m_in2&2);
         if(cabinet_steering){
@@ -1860,7 +2132,7 @@ int main(int argc,char **argv){
             if(trace_input_time)std::fprintf(stderr,"INPUTCALL tick %llu game %llu ns %lld\n",
                 (unsigned long long)(f+1),(unsigned long long)machine.frame_number(),
                 (long long)since(clock::now(),began));
-            if(!stopping&&(!frames||f+1<frames)){
+            if(!stopping&&!input.pause_request&&(!frames||f+1<frames)){
                 if(early_tiles){
                     tile_capture=model2a::vblank_tiles::unavailable;
                     tile_renderer_idle.store(false,std::memory_order_relaxed);
@@ -1915,7 +2187,7 @@ int main(int argc,char **argv){
         // a picture after a skip, and every tick still takes inputs.
         const bool skip_for_deadline=adaptive_draw&&drew_previous&&
             draw_start+draw_estimate+std::chrono::microseconds(500)>next_tick+tick_period;
-        const bool skip_draw=!(capture_tick||frame_capture)&&(skip_for_deadline||
+        const bool skip_draw=!(capture_tick||frame_capture||input.pause_request)&&(skip_for_deadline||
             (reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count));
 #else
         const auto draw_start=clock::now();
@@ -1924,10 +2196,10 @@ int main(int argc,char **argv){
         const auto stock_period=stock_fixed_pacing&&vf2_display_pace_period_ns?
             std::chrono::nanoseconds(vf2_display_pace_period_ns()):acm_frame_deadline::period;
         const auto deadline=next_tick+stock_period;
-        const bool can_skip=auto_skip&&have_presented_inputs&&!capture_tick&&!frame_capture;
+        const bool can_skip=auto_skip&&have_presented_inputs&&!capture_tick&&!frame_capture&&!input.pause_request;
         const bool deadline_skip=frame_deadline.skip(draw_start,deadline,can_skip,stock_period);
         const bool skip_draw=deadline_skip||
-            (reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count&&!(capture_tick||frame_capture));
+            (!input.pause_request&&reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count&&!(capture_tick||frame_capture));
         if(stock_fixed_pacing)
             frame_deadline.simulated(std::chrono::nanoseconds(simulation_ns),draw_start-deadline);
 #endif
@@ -2203,9 +2475,130 @@ int main(int argc,char **argv){
         timing.mark(render_timing::composite);
         if(timing.serialized)glFinish();
         timing.mark(render_timing::gpu_composite);
-        if(queued_gpu){if(!gpu_queue.end_frame(gpu_slot,f,frame_input_ns))return 1;}
-        else if(g_sync_gpu)glFinish();
+        if(queued_gpu){
+            if(post_swap_fence){
+                // Leave the window commands pending for EGL's next flip page.
+                if(!gpu_queue.drain(gpu_slot,5,f))return 1;
+            }else if(!gpu_queue.end_frame(gpu_slot,f,frame_input_ns))return 1;
+        }else if(g_sync_gpu)glFinish();
         timing.mark(render_timing::flush);
+        if(input.pause_request&&!stopping){
+            // Capture the frame which is about to be presented, before the
+            // overlay paints. Read back only on the pause edge.
+            pause_receipt("before",machine.frame_number());
+            constexpr int thumb_w=160, thumb_h=120;
+            std::array<uint32_t,thumb_w*thumb_h> thumbnail{};
+            const int logical_w=rotate%180?egl.height:egl.width;
+            const int logical_h=rotate%180?egl.width:egl.height;
+            const int view_w=std::min(logical_w,logical_h*4/3);
+            const int view_h=std::min(logical_h,logical_w*3/4);
+            {
+                std::vector<uint8_t> rgba(size_t(egl.width)*egl.height*4);
+                glReadPixels(0,0,egl.width,egl.height,GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());
+                for(int y=0;y<thumb_h;++y){
+                    const int ly=(logical_h-view_h)/2+y*view_h/thumb_h;
+                    for(int x=0;x<thumb_w;++x){
+                        const int lx=(logical_w-view_w)/2+x*view_w/thumb_w;
+                        const int px=rotate==90?ly:rotate==270?egl.width-1-ly:rotate==180?egl.width-1-lx:lx;
+                        const int py=rotate==90?lx:rotate==270?egl.height-1-lx:rotate==180?ly:egl.height-1-ly;
+                        const auto *rgb=&rgba[(size_t(py)*egl.width+px)*4];
+                        thumbnail[size_t(y)*thumb_w+x]=0xff000000u|(uint32_t(rgb[0])<<16)|(uint32_t(rgb[1])<<8)|rgb[2];
+                    }
+                }
+            }
+            if(queued_gpu&&!gpu_queue.drain(gpu_slot,4,f))return 1;
+            const auto pause_swap_start=clock::now();
+            if(!egl.swap())return 1;
+            ++presented;
+            const auto pause_swapped=clock::now();
+            audio_telemetry.end(pause_swapped,simulation_ns,audio_activity|acm_audio_telemetry::readback);
+            if(frame_trace_path){
+                auto elapsed=[&](auto time){return since(time,began);};
+                frame_trace.push_back({wait_ns,simulation_ns,elapsed(pause_swapped),
+                    elapsed(next_tick),elapsed(pause_swap_start),0,true,{}});
+            }
+            if(detached->pause()){
+                acm_pause_screen menu;
+                auto stem=[&](unsigned n){return save_dir+"/000"+char('0'+n);};
+                for(unsigned n=0;n<2&&!save_dir.empty();++n)
+                    menu.slots[n]=acm_save_pair::recover(save_dir,stem(n))&&
+                        acm_save_pair::exists(stem(n)+".bin");
+                input.menu_poll=true;
+                bool first_menu_frame=true;
+                {
+                    compositor pause_display;
+                    if(!pause_display.init())return 1;
+                    std::array<uint32_t,acm_pause_screen::width*acm_pause_screen::height> pixels;
+                    unsigned prior_buttons=~0u;
+                    bool repaint=true;
+                    while(!stopping){
+                        uint8_t unused[4];
+                        input.poll(unused);
+                        const auto action=menu.update(input.menu_buttons);
+                        if(action==acm_pause_screen::action::resume)break;
+                        if(action==acm_pause_screen::action::save){
+                            const bool saved=!save_dir.empty()&&!stopping&&acm_usb_save::publish(save_dir,[&]{
+                                return acm_save_pair::publish(save_dir,stem(menu.slot),
+                                    [&](const std::string &path){return write_png(path.c_str(),thumbnail.data(),thumb_w,thumb_h);},
+                                    [&](const std::string &path){
+                                        std::string error;
+                                        const bool ok=acm_slot_checkpoint::save(machine,detached->sound_board(),path,error);
+                                        if(!ok)std::fprintf(stderr,"Pause slot save: %s\n",error.c_str());
+                                        return ok;
+                                    });
+                            });
+                            if(acm_usb_save::on_stick(save_dir)&&!acm_usb_save::write_window::read_only()){
+                                std::fputs("Pause slot save: USB read-only verification failed\n",stderr);
+                                return 1;
+                            }
+                            if(saved)menu.slots[menu.slot]=true;
+                            menu.message=saved?"GAME SAVED":"SAVE FAILED";
+                        }
+                        if(action==acm_pause_screen::action::load)
+                            pause_exit=74+int(menu.slot);
+                        if(action==acm_pause_screen::action::reset)pause_exit=76;
+                        if(action==acm_pause_screen::action::exit||pause_exit){stopping=1;break;}
+                        repaint|=prior_buttons!=input.menu_buttons;
+                        prior_buttons=input.menu_buttons;
+                        if(!repaint){
+                            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                            continue;
+                        }
+                        repaint=false;
+#ifdef MODEL2_ORIGINAL
+                        menu.draw(pixels,"DAYTONA USA");
+#else
+                        menu.draw(pixels,"VIRTUA FIGHTER 2");
+#endif
+                        pause_display.begin(egl.width,egl.height,rotate);
+                        pause_display.image(pause_display.upload(0,0,pixels.data(),menu.width,menu.height),
+                            0,0,496,384,true);
+                        pause_display.end();
+                        if(!egl.swap())return 1;
+                        if(first_menu_frame){
+                            pause_receipt("open",machine.frame_number());
+                            first_menu_frame=false;
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    }
+                }
+                pause_receipt("closed",machine.frame_number());
+                input.menu_poll=false;
+                if(!stopping&&!detached->resume())return 1;
+            }else {
+                std::fprintf(stderr,"Pause: detached sound could not park\n");
+            }
+            input.pause_request=false;
+            const auto now=clock::now();
+            next_tick=now;
+#ifndef MODEL2_ORIGINAL
+            stock_clock_began+=now-frame_start;
+            window_began=now;
+            frame_deadline={};
+#endif
+            have_presented_inputs=false;
+            continue;
+        }
         if(capture_tick||frame_capture){
             std::vector<uint32_t> px(size_t(egl.width)*egl.height);std::vector<uint8_t> bytes(px.size()*4);
             audio_activity|=acm_audio_telemetry::readback;
@@ -2218,6 +2611,7 @@ int main(int argc,char **argv){
         if(!present_at_tick){
             if(frame_trace_path)swap_start_ns=since(clock::now(),began);
             if(!egl.swap()){std::fprintf(stderr,"EGL swap failed: %x\n",eglGetError());return 1;}
+            if(post_swap_fence&&!gpu_queue.end_frame(gpu_slot,f,frame_input_ns))return 1;
             ++presented;
             mark(4);swapped=phase;timing.mark(render_timing::swap);
             if(sim_gap_trace)gap_row.sw=since(swapped,gap_origin);
@@ -2302,6 +2696,7 @@ int main(int argc,char **argv){
             // The sleep is charged to the pace stage by the mark(5) below.
             if(frame_trace_path)swap_start_ns=since(clock::now(),began);
             if(!egl.swap()){std::fprintf(stderr,"EGL swap failed: %x\n",eglGetError());return 1;}
+            if(post_swap_fence&&!gpu_queue.end_frame(gpu_slot,f,frame_input_ns))return 1;
             ++presented;swapped=clock::now();timing.mark(render_timing::swap);
             if(sim_gap_trace)gap_row.sw=since(swapped,gap_origin);
         }
@@ -2540,5 +2935,5 @@ if(frames&&machine.sound_scsp_updates())std::fprintf(stderr,"Sound board: 68000 
         std::fprintf(stderr,"Draw cadence: %llu presented, %llu skipped; %.2f presented fps\n",
         (unsigned long long)presented,(unsigned long long)(f-presented),presented/elapsed);
     std::fprintf(stderr,"%llu frames, %.3fs, %.2f fps, peak RSS %ld KiB, capture %s\n",(unsigned long long)f,elapsed,f/elapsed,usage.ru_maxrss,captured?"saved":"none");
-    return 0;
+    return pause_exit;
 }

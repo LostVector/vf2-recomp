@@ -51,7 +51,8 @@ class renderer final:public gpu2d {
     std::array<uint16_t,3072> last_mask{};
     uint64_t version=~0ull;
     struct vertex {float x,y,u,v,mx,my,opaque,priority,masked,win;};
-    std::vector<vertex> vertices;
+    std::vector<vertex> vertices,draw_vertices;
+    const bool client_vertices=std::getenv("VF2_TILE_CLIENT_VERTICES")!=nullptr;
     const bool clip_empty_tiles=std::getenv("VF2_CLIP_EMPTY_TILES")!=nullptr;
     // A bit per decoded 8x8 cell that contains a pixel of the requested priority.
     uint64_t occupied[4][2][64]={};
@@ -349,7 +350,8 @@ void main(){
         glLinkProgram(program);glDeleteShader(a);glDeleteShader(b);GLint ok;glGetProgramiv(program,GL_LINK_STATUS,&ok);if(!ok)return false;
         glUseProgram(program);glUniform1i(glGetUniformLocation(program,"uMap"),0);glUniform1i(glGetUniformLocation(program,"uPalette"),1);glUniform1i(glGetUniformLocation(program,"uMask"),2);
         flip_loc=glGetUniformLocation(program,"uFlipY");
-        glGenFramebuffers(1,&fbo);glGenBuffers(1,&vbo);glGenTextures(map_textures()*(rotate_maps?2:1),maps);glGenTextures(1,&palette);glGenTextures(1,&mask);
+        if(client_vertices)std::fprintf(stderr,"VF2 tile vertices: client arrays\n");
+        glGenFramebuffers(1,&fbo);if(!client_vertices)glGenBuffers(1,&vbo);glGenTextures(map_textures()*(rotate_maps?2:1),maps);glGenTextures(1,&palette);glGenTextures(1,&mask);
         if(paired_maps)glUniform1i(glGetUniformLocation(program,"uSecondMap"),4);
         if(quadrant_maps){
             glUniform1i(glGetUniformLocation(program,"uThirdMap"),5);
@@ -467,7 +469,11 @@ void main(){
             glActiveTexture(GL_TEXTURE2);glBindTexture(GL_TEXTURE_2D,mask);
             glTexSubImage2D(GL_TEXTURE_2D,0,0,0,64,768,GL_LUMINANCE,GL_UNSIGNED_BYTE,mask_pixels.data());
         }
-        glBindBuffer(GL_ARRAY_BUFFER,vbo);glBufferData(GL_ARRAY_BUFFER,vertices.size()*sizeof(vertex),vertices.data(),GL_STREAM_DRAW);glBindBuffer(GL_ARRAY_BUFFER,0);
+        if(!client_vertices){
+            glBindBuffer(GL_ARRAY_BUFFER,vbo);
+            glBufferData(GL_ARRAY_BUFFER,vertices.size()*sizeof(vertex),vertices.data(),GL_STREAM_DRAW);
+            glBindBuffer(GL_ARRAY_BUFFER,0);
+        }
         const bool ok=glGetError()==GL_NO_ERROR;
         if(ok&&staged_bank!=active_bank){
             bank_ready[staged_bank]=true;
@@ -475,6 +481,7 @@ void main(){
             previous_changes.swap(staged_changes);
             if(trace_map_uploads)++map_bank_switches;
         }
+        if(ok&&client_vertices)draw_vertices.swap(vertices);
         version=ok?staged_version:~0ull;
         staged=false;
         return ok;
@@ -500,11 +507,22 @@ void main(){
             glActiveTexture(GL_TEXTURE3+index);glBindTexture(GL_TEXTURE_2D,maps[bank_offset+index]);
         }
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,maps[bank_offset]);glActiveTexture(GL_TEXTURE1);glBindTexture(GL_TEXTURE_2D,palette);glActiveTexture(GL_TEXTURE2);glBindTexture(GL_TEXTURE_2D,mask);
-        glBindBuffer(GL_ARRAY_BUFFER,vbo);
-        const unsigned sizes[]={2,2,2,4},offsets[]={0,2,4,6};
-        for(unsigned i=0;i<4;i++){glEnableVertexAttribArray(i);glVertexAttribPointer(i,sizes[i],GL_FLOAT,GL_FALSE,sizeof(vertex),reinterpret_cast<void*>(uintptr_t(offsets[i]*sizeof(float))));}
-        if(counts[pass])glDrawArrays(GL_TRIANGLES,starts[pass],counts[pass]);
-        for(unsigned i=0;i<4;i++)glDisableVertexAttribArray(i);glBindBuffer(GL_ARRAY_BUFFER,0);
+        if(counts[pass]||!client_vertices){
+            // Staging can reuse its own vector while the uploaded snapshot is painted.
+            glBindBuffer(GL_ARRAY_BUFFER,client_vertices?0:vbo);
+            const auto *client_data=reinterpret_cast<const unsigned char *>(draw_vertices.data());
+            const unsigned sizes[]={2,2,2,4},offsets[]={0,2,4,6};
+            for(unsigned i=0;i<4;i++){
+                const size_t offset=offsets[i]*sizeof(float);
+                const void *attribute=client_vertices?client_data+offset:
+                    reinterpret_cast<const void *>(uintptr_t(offset));
+                glEnableVertexAttribArray(i);
+                glVertexAttribPointer(i,sizes[i],GL_FLOAT,GL_FALSE,sizeof(vertex),attribute);
+            }
+            if(counts[pass])glDrawArrays(GL_TRIANGLES,starts[pass],counts[pass]);
+            for(unsigned i=0;i<4;i++)glDisableVertexAttribArray(i);
+            glBindBuffer(GL_ARRAY_BUFFER,0);
+        }
         if(target)glBindFramebuffer(GL_FRAMEBUFFER,prior);return glGetError()==GL_NO_ERROR;
     }
     bool paint_canvas(uintptr_t target)override{

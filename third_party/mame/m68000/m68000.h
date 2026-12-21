@@ -52,13 +52,9 @@ public:
 
 	// the core's own state, for traces and checks
 	u32 pc() const { return m_ipc; }
-	template<class IO> void checkpoint_state(IO &io)
+	template<class IO> void checkpoint_state(IO &io, const void *ram_tag=nullptr, const void *scsp_tag=nullptr)
 	{
-#ifdef MODEL2_ORIGINAL
-		execution_state(io, nullptr);
-#else
-		execution_state(io, m_program.sound_ram_tag);
-#endif
+		execution_state(io, ram_tag, scsp_tag);
 		io.pod(m_da); io.pod(m_ipc); io.pod(m_pc); io.pod(m_au); io.pod(m_at); io.pod(m_aob); io.pod(m_dt); io.pod(m_int_vector);
 		io.pod(m_sp); io.pod(m_icount); io.pod(m_bcount); io.pod(m_count_before_instruction_step); io.pod(m_t); io.pod(m_movems);
 		io.pod(m_isr); io.pod(m_sr); io.pod(m_new_sr); io.pod(m_dbin); io.pod(m_dbout); io.pod(m_edb);

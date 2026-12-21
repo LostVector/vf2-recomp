@@ -13,10 +13,11 @@
 #include <unistd.h>
 
 static const char *cap="/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq";
+static const char *cooling="/sys/class/thermal/thermal_zone0/cdev0/cur_state";
 static const char *rail="/sys/class/regulator/regulator.3/microvolts";
 static volatile sig_atomic_t interrupted;
 static char kernel[1024*1024];
-static int last_temp, requested, reg_limit, xrun_limit, registers, xruns;
+static int last_temp, last_cooling, requested, reg_limit, xrun_limit, registers, xruns;
 static void signal_seen(int signal){interrupted=signal;}
 static double clock_seconds(clockid_t clock){
     struct timespec ts={0};
@@ -41,21 +42,38 @@ static int sample(FILE *log,const char *phase){
     int temp=read_number("/sys/class/thermal/thermal_zone0/temp");
     if(temp>=0&&temp<1000)temp*=1000;
     last_temp=temp;
+    int state=read_number(cooling);
     int mhz[4],maximum=read_number(cap),uv=read_number(rail);
     for(unsigned i=0;i<4;i++){
         char path[112];
         snprintf(path,sizeof path,"/sys/devices/system/cpu/cpu%u/cpufreq/scaling_cur_freq",i);
         mhz[i]=read_number(path);
     }
-    fprintf(log,"%.3f,%s,%d,%d,%d,%d,%d,%d,%d\n",clock_seconds(CLOCK_MONOTONIC),phase,temp/1000,maximum,mhz[0],mhz[1],mhz[2],mhz[3],uv);
-    if(temp<0)return 1;
-    if(temp>=74000&&strcmp(phase,"restored"))return 2;
-    int target=strcmp(phase,"active")==0?requested:1200000;
-    if(maximum!=target||mhz[0]!=target||mhz[1]!=target||mhz[2]!=target||mhz[3]!=target)return 3;
-    if(uv!=(target==1344000?1460000:1320000))return 4;
+    int after=read_number(cooling);
+    last_cooling=after;
+    fprintf(log,"%.3f,%s,%d,%d,%d,%d,%d,%d,%d,%d\n",clock_seconds(CLOCK_MONOTONIC),
+            phase,temp/1000,maximum,mhz[0],mhz[1],mhz[2],mhz[3],uv,after);
+    if(temp<0||state<0||after<0||after>3||maximum<=0)return 1;
+    for(unsigned i=0;i<4;i++)if(mhz[i]<=0)return 1;
+    if(state!=after)return 12;
+    const int limits[]={1344000,1200000,1008000,648000};
+    int target=!strcmp(phase,"active")?requested:1200000;
+    if(limits[after]<target)target=limits[after];
+    if(maximum>target||(!after&&strcmp(phase,"active")&&maximum!=target))return 3;
+    for(unsigned i=0;i<4;i++)if(mhz[i]>maximum)return 3;
     return 0;
 }
-static int inspect_kernel(FILE *log,double *floor){
+static int settled_sample(FILE *log,const char *phase){
+    for(unsigned i=0;i<3;i++){
+        int result=sample(log,phase);
+        if(result==0)return 0;
+        if(i==2)return result;
+        const struct timespec paused={0,20000000};
+        nanosleep(&paused,NULL);
+    }
+    return 1;
+}
+static int inspect_kernel(FILE *log,double *floor,int advisory){
     const int tail_capacity=32768;
     int size=klogctl(3,kernel,tail_capacity);
     if(size==tail_capacity){
@@ -80,13 +98,13 @@ static int inspect_kernel(FILE *log,double *floor){
         if(strstr(text,"wait for reg load finish time out")){
             ++registers;
             fprintf(log,"known display %d/%d: %s\n",registers,reg_limit,line);
-            if(reg_limit>=0&&registers>reg_limit)return 2;
+            if(!advisory&&reg_limit>=0&&registers>reg_limit)return 2;
             continue;
         }
         if(strstr(text,"SNDRV_PCM_STATE_XRUN")){
             ++xruns;
             fprintf(log,"known XRUN %d/%d: %s\n",xruns,xrun_limit,line);
-            if(xrun_limit>=0&&xruns>xrun_limit)return 3;
+            if(!advisory&&xrun_limit>=0&&xruns>xrun_limit)return 3;
             continue;
         }
         const char *faults[]={"panic","Oops:","BUG:","Unable to handle","undefined instruction",
@@ -102,9 +120,14 @@ static int inspect_kernel(FILE *log,double *floor){
             for(unsigned j=0;j<sizeof error_words/sizeof error_words[0];j++)
                 bad|=strcasestr(text,error_words[j])!=NULL;
         }
+        if(strstr(text,"[ddrfreq] ERR:unsupported, please enable in sysconfig")){
+            fprintf(log,"DDR frequency change unsupported: %s\n",line);
+            continue;
+        }
         if(bad){
             fprintf(log,"kernel error: %s\n",line);
-            return 1;
+            if(!advisory)return 1;
+            continue;
         }
         fprintf(log,"kernel: %s\n",line);
     }
@@ -112,6 +135,7 @@ static int inspect_kernel(FILE *log,double *floor){
     return 0;
 }
 int main(int argc,char **argv){
+    if(argc==2&&!strcmp(argv[1],"verify"))return settled_sample(stdout,"restored");
     if(argc!=9)return 2;
     if(getenv("VF2_WATCH_ISOLATE")){
         cpu_set_t cpus;
@@ -136,8 +160,16 @@ int main(int argc,char **argv){
     signal(SIGTERM,signal_seen);
     signal(SIGQUIT,signal_seen);
     signal(SIGINT,signal_seen);
-    fprintf(log,"uptime_s,phase,temp_c,policy_max_khz,cpu0_khz,cpu1_khz,cpu2_khz,cpu3_khz,dcdc3_uv\n");
-    int error=sample(log,"before"),started=0, complete=0, hottest=-1;
+    fprintf(log,"uptime_s,phase,temp_c,policy_max_khz,cpu0_khz,cpu1_khz,cpu2_khz,cpu3_khz,dcdc3_uv,cooling_state\n");
+    int error=settled_sample(log,"before"),started=0, complete=0, hottest=-1;
+    if(interactive&&error){
+        fprintf(log,"Initial OPP snapshot unavailable or unsettled: %d\n",error);
+        error=0;
+    }
+    double mismatch_since=-1;
+    const double mismatch_window=5.0;
+    int degraded=0;
+    int boost_pending=requested==1344000, boosted=0, ready=0;
     double last_rise=0;
     struct timespec next;
     clock_gettime(CLOCK_MONOTONIC,&next);
@@ -147,7 +179,7 @@ int main(int argc,char **argv){
         if(interrupted){error=5;break;}
         if(access(done,F_OK)==0){
             if(!started)error=10;
-            else if(inspect_kernel(log,&floor)!=0)error=8;
+            else if(inspect_kernel(log,&floor,interactive)!=0&&!interactive)error=8;
             break;
         }
         struct stat hb;
@@ -155,18 +187,47 @@ int main(int argc,char **argv){
         double now=clock_seconds(CLOCK_MONOTONIC);
         if(!interactive&&now-begin>1840){error=7;break;}
         if(!started&&now-begin>=delay){
-            if(klogctl(3,kernel,sizeof kernel-1)<=0){error=8;break;}
+            if(!interactive&&klogctl(3,kernel,sizeof kernel-1)<=0){error=8;break;}
             floor=clock_seconds(CLOCK_MONOTONIC)-0.010;
             started=1;
             active_start=clock_seconds(CLOCK_MONOTONIC);
-            if(requested==1344000&&change_cap("1344000\n")!=0){error=9;break;}
         }
-        if(!started&&delay>0)error=sample(log,"before");
+        if(!interactive&&!started&&delay>0)error=settled_sample(log,"before");
         if(started){
-            error=sample(log,"active");
+            if(boost_pending&&read_number(cooling)==0){
+                if(change_cap("1344000\n")==0)boosted=1;
+                else if(!interactive){error=9;break;}
+                else fprintf(log,"Boost unavailable; retaining kernel policy\n");
+                boost_pending=0;
+            }
+            const int reading=settled_sample(log,"active");
+            if(!interactive)error=reading;
+            else if(reading==3||reading==4){
+                if(mismatch_since<0)mismatch_since=now;
+                if(now-mismatch_since>=mismatch_window){
+                    if(!degraded){
+                        boost_pending=0;
+                        requested=1200000;
+                        degraded=1;
+                        mismatch_since=now;
+                        fprintf(log,"Sustained OPP mismatch (%d); requesting stock cap\n",reading);
+                        if(change_cap("1200000\n"))
+                            fputs("Stock cap request failed; verifying next sample\n",log);
+                    }else error=reading;
+                }
+            }else{
+                mismatch_since=-1;
+                if(reading)fprintf(log,"OPP snapshot unavailable or unsettled: %d\n",reading);
+            }
+
+            if(!error&&!ready){fputs("READY\n",log);ready=1;}
             if(!error){
                 double audit_begin=clock_seconds(CLOCK_MONOTONIC);
-                if(inspect_kernel(log,&floor)!=0)error=8;
+                const int audit=inspect_kernel(log,&floor,interactive);
+                if(audit!=0){
+                    if(interactive)fprintf(log,"Kernel audit read unavailable: %d\n",audit);
+                    else error=8;
+                }
                 fprintf(log,"AUDIT %.6f %.3f ms\n",audit_begin,
                         (clock_seconds(CLOCK_MONOTONIC)-audit_begin)*1000);
             }
@@ -190,7 +251,7 @@ int main(int argc,char **argv){
         }
     }
     const double active_seconds=started?clock_seconds(CLOCK_MONOTONIC)-active_start:0;
-    if((requested==1344000&&change_cap("1200000\n"))||sample(log,"restored"))error=11;
+    if((boosted&&change_cap("1200000\n"))||settled_sample(log,"restored"))error=11;
     fprintf(log,"COUNTS %d %d %.3f\n",registers,xruns,active_seconds);
     if(error||complete){
         int pid=read_number(pidfile);

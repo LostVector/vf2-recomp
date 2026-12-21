@@ -90,6 +90,13 @@ Mali/ALSA from the saved rootfs, then build inside the container:
 sh tools/acm/build-frontend-arm.sh
 ```
 
+The ACM frontend build needs the target architecture's zstd headers and static
+library for sound checkpoints. On Debian use libzstd-dev for native builds or
+libzstd-dev:armhf in the ARM cross-build environment. If the archive is outside
+the compiler search path, pass its path as `ACM_CHECKPOINT_LIBS` to Make and add
+the headers to the compiler include path. The frontend links zstd statically.
+
+
 The frontend uses the supplied glibc 2.36 ARM loader/runtime from
 `build/acm/runtime` (Linux minimum 3.2). It does not replace the stock
 glibc 2.29. The runtime loader explicitly searches the RAM package and

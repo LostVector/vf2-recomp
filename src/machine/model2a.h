@@ -576,6 +576,11 @@ public:
     };
     void run_frame_capturing_midi(std::vector<timed_midi_byte> &events);
     bool run_sound_frame(std::span<const timed_midi_byte> events);
+    bool save_sound_checkpoint(std::vector<uint8_t> &out);
+    bool load_sound_checkpoint(const uint8_t *data, size_t size);
+    static constexpr size_t SLOT_PENS_BYTES = 8192 * sizeof(uint32_t) + sizeof(bool);
+    void append_slot_pens(std::vector<uint8_t> &out);
+    bool load_slot_pens(const uint8_t *data);
 	size_t sound_bytes_waiting() const { return m_snd_queue.size(); }
 	// The link to the sound board a byte at a time (for the host): each byte the UART sends reaches
 	// the sound board's MIDI input when its stop bit would be read there, and the UART's status
@@ -626,6 +631,7 @@ private:
 	// written since (each page's save number when last written). The RAMs the recompiled code writes directly,
 	// and buffer RAM (the TGP's too), are copied whole.
 	template <class IO> void state(IO &io);
+	template <class IO> void sound_checkpoint_state(IO &io);
 	bool state_sane() const;
 	// (Cheats' random fighters in a save state, while they're on: the ROM's bytes they change as a match goes, and what
 	// they know of them; a load puts back the fighters the state had, made again if they're others now)

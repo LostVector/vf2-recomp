@@ -153,6 +153,54 @@ struct model2a::original_sound_board : m68000_bus, ymfm::ymfm_interface
 	void ymfm_set_busy_end(uint32_t clocks) override { busy_end = fm_clock + clocks; }
 	bool ymfm_is_busy() override { return fm_clock < busy_end; }
 
+	bool at_frame_boundary() const
+	{
+		return pcm1.at_frame_boundary() && pcm2.at_frame_boundary() &&
+			(!fm_deferred || fm_deferred->events.empty());
+	}
+
+	template<class IO> void checkpoint_state(IO &io)
+	{
+		io.pod(ram); io.pod(uart_command); io.pod(uart_errors); io.pod(rx_data);
+		io.pod(uart_needs_mode); io.pod(rx_ready); io.pod(fm_clock);
+		io.pod(busy_end); io.pod(output_samples); io.pod(pcm_write_sample);
+		io.pod(fm_output.index); io.pod(fm_output.remainder);
+		io.pod(pcm_output.index); io.pod(pcm_output.remainder);
+		for (auto &timer : fm_timers) io.pod(timer);
+		bool deferred = bool(fm_deferred), pcm_deferred = defer_pcm;
+		io.pod(deferred); io.pod(pcm_deferred);
+		if (!io.check(deferred == bool(fm_deferred) && pcm_deferred == defer_pcm)) return;
+		pcm1.checkpoint_state(io);
+		pcm2.checkpoint_state(io);
+		const auto chip_state = [&](ymfm::ym3438 &chip) {
+			std::vector<uint8_t> bytes;
+			ymfm::ymfm_saved_state writer(bytes, true);
+			chip.r131_snapshot(writer, true);
+			const size_t size = bytes.size();
+			io.vec(bytes);
+			if constexpr (IO::loading) {
+				if (!io.check(bytes.size() == size)) return;
+				ymfm::ymfm_saved_state reader(bytes, false);
+				chip.r131_snapshot(reader, true);
+			}
+		};
+		chip_state(ym);
+		if (fm_deferred) {
+			io.pod(fm_deferred->address);
+			chip_state(fm_deferred->chip);
+		}
+		for (auto *mix : {&fm, &pcm}) {
+			io.pod(mix->generated); io.pod(mix->consumed);
+			io.bytes(mix->latest.data(), sizeof(stereo));
+			uint32_t pending = mix->queue.size();
+			io.pod(pending);
+			if (!io.check(pending <= 8192 && mix->generated >= mix->consumed &&
+				mix->generated - mix->consumed == pending)) return;
+			if constexpr (IO::loading) mix->queue.resize(pending);
+			for (auto &sample : mix->queue) io.bytes(sample.data(), sizeof(stereo));
+		}
+	}
+
 private:
 	void map_ram()
 	{

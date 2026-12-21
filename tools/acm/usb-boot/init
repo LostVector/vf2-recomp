@@ -45,6 +45,7 @@ choose_boot_mode() {
         echo standalone-marker
     elif [ -f /boot/vf2/stock/astro ] &&
          [ -f /boot/vf2/runtime/vf2-acm ] &&
+         [ -f /boot/vf2/runtime/run-overlay-game ] &&
          [ -f /boot/vf2/runtime/ld-linux-armhf.so.3 ] &&
          [ -e /dev/nandd ]; then
         echo stock
@@ -80,6 +81,8 @@ first_stick_marker() {
         {
             echo "==== vf2 init start uptime=$(uptime_s) ===="
             echo "mode=$boot_mode"
+            echo "---- kernel log ----"
+            $BB dmesg 2>/dev/null || echo "kernel log unavailable"
             echo "--- /proc/mounts ---"
             $BB cat /proc/mounts 2>/dev/null || :
         } >>/boot/vf2-boot.log 2>/dev/null
@@ -393,28 +396,22 @@ stock_mode() {
     [ $rc -eq 0 ] || fail "dispatcher bind failed rc=$rc"
     [ -x /newroot/usr/astro/astro ] || fail "/usr/astro/astro is not executable"
 
-    # Title list: stock file at boot plus the VF2 line. No copy is shipped.
-    # The stock file ends with an empty line; drop empty lines so the new
-    # entry is a normal record with no blank line before it.
-    {
-        $BB grep -v '^[[:space:]]*$' /nandd/usr/astro/datas/title.dat
-        echo "38,50,VF2"
-    } >/newroot/usr/astro/datas/title.dat
-    rc=$?
-    log "generate title.dat rc=$rc"
-    [ $rc -eq 0 ] || fail "title.dat generate failed"
-    $BB tail -n 1 /newroot/usr/astro/datas/title.dat 2>/dev/null \
-        | $BB grep -qx '38,50,VF2'
-    rc=$?
-    log "verify title.dat tail rc=$rc"
-    [ $rc -eq 0 ] || fail "title.dat tail is not 38,50,VF2"
-    if $BB grep -q '^[[:space:]]*$' /newroot/usr/astro/datas/title.dat; then
-        log "verify title.dat blank lines rc=1"
-        fail "title.dat still has blank lines"
+    # Never overwrite a stock title or its art slot.
+    stock_titles=/nandd/usr/astro/datas/title.dat
+    if $BB grep -Eq '^(38|39),|^[^,]+,(50|51),' "$stock_titles"; then
+        fail "overlay slot conflicts with stock title.dat"
     fi
-    log "verify title.dat blank lines rc=0 lines=$($BB wc -l </newroot/usr/astro/datas/title.dat 2>/dev/null)"
+    for f in $($BB find /nandd/usr/astro/images -type f); do
+        case "$f" in *_050*.png|*_051*.png|*/title_50.png|*/title_51.png)
+            fail "overlay art slot conflicts: $f" ;;
+        esac
+    done
+    {
+        $BB grep -v '^[[:space:]]*$' "$stock_titles"
+        printf '%s\n' '38,50,VF2' '39,51,DAYTONA'
+    } >/newroot/usr/astro/datas/title.dat || fail "title.dat generation failed"
+    log "generate title.dat rc=0 entries=38,50,VF2;39,51,DAYTONA"
 
-    # ID 50 placeholder art, copied into the overlay upper only.
     art_count=0
     (
         cd /boot/vf2/stock/images || exit 1
@@ -429,36 +426,21 @@ stock_mode() {
     art_count=$($BB wc -l </run/vf2-art.tmp 2>/dev/null)
     art_count=${art_count:-0}
     $BB rm -f /run/vf2-art.tmp
-    log "install ID 50 art rc=$rc files=$art_count"
-    [ $rc -eq 0 ] && [ "$art_count" -ge 20 ] || fail "art install failed rc=$rc files=$art_count"
+    log "install placeholder art rc=$rc files=$art_count"
+    [ $rc -eq 0 ] && [ "$art_count" -eq 40 ] || fail "art install failed rc=$rc files=$art_count"
 
-    # Compose the genre badge into our text-only ID 50 row. The stick ships the
-    # title text alone; the 40x40 badge is copied out of the unit's own
-    # lang/N/title_01.png here, while the overlay is still writable. This has to
-    # happen in init: the stock read-only-rootfs hook (S29) remounts the overlay
-    # read-only before gameapp runs, so a compose from the supervisor fails with
-    # EROFS. Cosmetic, so a failure is logged but does not trigger the fallback.
-    comp_ok=0
-    comp_bad=0
-    for lang in 0 1 2 3; do
-        t50=/newroot/usr/astro/images/lang/$lang/title_50.png
-        s01=/newroot/usr/astro/images/lang/$lang/title_01.png
-        if [ -f "$t50" ] && [ -f "$s01" ]; then
-            $home/compose-icon "$t50" "$s01" "$t50" 3 2 40 40 \
-                >/run/vf2-art-compose.log 2>&1
-            rc=$?
-            log "compose title_50 lang=$lang rc=$rc"
-            if [ $rc -eq 0 ]; then
-                comp_ok=$((comp_ok + 1))
-            else
-                comp_bad=$((comp_bad + 1))
-            fi
-        else
-            log "compose title_50 lang=$lang skipped (image missing)"
-            comp_bad=$((comp_bad + 1))
-        fi
+    for id in 50 51; do
+        case "$id" in
+            50) badge=01 ;;
+            51) badge=43 ;; # Rad Mobile's stock racing badge.
+        esac
+        for lang in 0 1 2 3; do
+            title=/newroot/usr/astro/images/lang/$lang/title_$id.png
+            stock=/newroot/usr/astro/images/lang/$lang/title_$badge.png
+            $home/compose-icon "$title" "$stock" "$title" 3 2 40 40
+            log "compose title_$id lang=$lang rc=$?"
+        done
     done
-    log "compose title_50 ok=$comp_ok bad=$comp_bad"
 
     # Keep the /dev/root line (checkroot.sh reads it to learn the root mount
     # options) but add noauto so `mount -a` cannot stack the NAND root over the
@@ -499,11 +481,18 @@ stock_mode() {
                /newroot/usr/astro/vf2/compose-icon \
                /newroot/usr/astro/vf2/evlog \
                /newroot/usr/astro/vf2/vf2-mqreset \
-               /newroot/usr/astro/vf2/vf2-supervisor 2>/dev/null
+               /newroot/usr/astro/vf2/vf2-supervisor \
+               /newroot/usr/astro/vf2/run-overlay-game \
+               /newroot/usr/astro/vf2/daytona-acm \
+               /newroot/usr/astro/vf2/clock-watch \
+               /newroot/usr/astro/vf2/lcd-guardian \
+               /newroot/usr/astro/vf2/mbus-guardian 2>/dev/null
     log "install runtime /usr/astro/vf2 rc=$rc"
     [ $rc -eq 0 ] || fail "runtime install failed rc=$rc"
     for f in ld-linux-armhf.so.3 vf2-acm compose-icon evlog vf2-mqreset \
-             vf2-supervisor env.sh asound.conf; do
+             vf2-supervisor env.sh asound.conf run-overlay-game overlay-games.sh \
+             daytona-acm daytona.env atlas-bank.txt clock-watch lcd-guardian \
+             mbus-guardian lcd-pace.so sim-affinity.so profile.sh; do
         [ -f "/newroot/usr/astro/vf2/$f" ] || fail "runtime file $f missing"
     done
     [ -x /newroot/usr/astro/vf2/vf2-supervisor ] || fail "vf2-supervisor not executable"

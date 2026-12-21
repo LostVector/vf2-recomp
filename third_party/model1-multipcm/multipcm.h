@@ -36,6 +36,44 @@ public:
         if (cur_slot_ < uint32_t(kVoices)) slots_[cur_slot_].effect = effect;
     }
 
+    bool at_frame_boundary() const { return deferred_count_ == 0; }
+    template<class IO> void checkpoint_state(IO &io)
+    {
+        io.pod(bank_); io.pod(cur_slot_); io.pod(address_);
+        io.bytes(&music_, sizeof music_);
+        io.bytes(&effects_, sizeof effects_);
+        for (auto &slot : slots_) {
+            io.pod(slot.regs); io.pod(slot.playing);
+            auto &sample = slot.sample;
+            io.pod(sample.start); io.pod(sample.loop); io.pod(sample.end);
+            io.pod(sample.attack_reg); io.pod(sample.decay1_reg); io.pod(sample.decay2_reg);
+            io.pod(sample.decay_level); io.pod(sample.release_reg); io.pod(sample.key_rate_scale);
+            io.pod(sample.lfo_vibrato_reg); io.pod(sample.lfo_amplitude_reg); io.pod(sample.format);
+            io.pod(slot.offset); io.pod(slot.octave); io.pod(slot.pitch); io.pod(slot.step);
+            io.pod(slot.reverse); io.pod(slot.pan); io.pod(slot.dsp_send);
+            io.pod(slot.total_level); io.pod(slot.dest_total_level);
+            io.pod(slot.total_level_step); io.pod(slot.prev_sample);
+            auto &env = slot.env;
+            io.pod(env.volume); io.pod(env.state); io.pod(env.reverb);
+            io.pod(env.attack_rate); io.pod(env.decay1_rate); io.pod(env.decay2_rate);
+            io.pod(env.release_rate); io.pod(env.decay_level);
+            io.pod(slot.lfo_frequency); io.pod(slot.vibrato); io.pod(slot.tremolo);
+            io.pod(slot.pitch_lfo.phase); io.pod(slot.pitch_lfo.phase_step);
+            io.pod(slot.amplitude_lfo.phase); io.pod(slot.amplitude_lfo.phase_step);
+            io.pod(slot.effect);
+            if constexpr (IO::loading) {
+                if (!io.check(slot.lfo_frequency < 8 && slot.vibrato < 8 && slot.tremolo < 8 &&
+                              slot.pan < 16 && uint8_t(env.state) <= uint8_t(State::Release)))
+                    return;
+                slot.pitch_lfo.table = pitch_table_;
+                slot.pitch_lfo.scale = pitch_scale_tables_[slot.vibrato];
+                slot.amplitude_lfo.table = amplitude_table_;
+                slot.amplitude_lfo.scale = amplitude_scale_tables_[slot.tremolo];
+                refresh_direct_span(slot);
+            }
+        }
+    }
+
 private:
     struct Sample {
         uint32_t start = 0, loop = 0, end = 0;

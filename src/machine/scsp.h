@@ -51,6 +51,8 @@ public:
 	void timer_fired(int timer);
 	// Brings the stream up to now (sound_stream::update)
 	void update();
+	void save_checkpoint(std::vector<uint8_t> &out);
+	bool load_checkpoint(const uint8_t *data, size_t size);
 	// Start the stream at the current time. A loaded state carries the board's clock
 	// but not its sample history; without this the first update would generate every
 	// sample since power-on in one block.
@@ -83,6 +85,7 @@ public:
 	const SCSPDSP &dsp() const { return m_DSP; }
 
 private:
+	template<class IO> void checkpoint_state(IO &io);
 	enum SCSP_STATE { SCSP_ATTACK, SCSP_DECAY1, SCSP_DECAY2, SCSP_RELEASE };
 
 	struct SCSP_EG_t

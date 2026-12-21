@@ -341,6 +341,8 @@ $(BIN)/gpu3dcmp-gles2: $(OBJ)/tools/gpu3dcmp-gles2.o $(call objs,src/host/stb_im
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS) -lEGL -lGLESv2
 
 ACM_LIBS ?= -lEGL -lGLESv2 -lasound
+# Link the checkpoint codec statically so the stock runtime needs no new .so.
+ACM_CHECKPOINT_LIBS ?= -Wl,-Bstatic -lzstd -Wl,-Bdynamic
 .PHONY: daytona-acm daytona-acm-tgp daytona-acm-tgp-stats daytona-tgp-dump daytona-checkpoint
 daytona-acm daytona-acm-tgp daytona-acm-tgp-stats daytona-tgp-dump daytona-checkpoint:
 	$(MAKE) OBJ=$(OBJ)-daytona MODEL2_ORIGINAL=1 $(BIN)/$@
@@ -358,15 +360,15 @@ $(OBJ)/src/core/mb86233_daytona_aot.o: src/core/mb86233_aot.cpp $(addprefix $(DA
 
 $(BIN)/daytona-acm: $(DAYTONA_FRONTEND_OBJS) $(SLJIT_OBJ)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS) $(ACM_LIBS)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS) $(ACM_LIBS) $(ACM_CHECKPOINT_LIBS)
 
 $(BIN)/daytona-acm-tgp: $(subst $(OBJ)/src/core/mb86233.o,$(OBJ)/src/core/mb86233_daytona_aot.o,$(DAYTONA_FRONTEND_OBJS)) $(SLJIT_OBJ)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS) $(ACM_LIBS)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS) $(ACM_LIBS) $(ACM_CHECKPOINT_LIBS)
 
 $(BIN)/daytona-acm-tgp-stats: $(subst $(OBJ)/src/core/mb86233.o,$(OBJ)/src/core/mb86233_daytona_aot.o,$(DAYTONA_FRONTEND_OBJS)) $(SLJIT_OBJ)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS) $(ACM_LIBS)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS) $(ACM_LIBS) $(ACM_CHECKPOINT_LIBS)
 
 $(BIN)/daytona-tgp-dump: $(call objs,tools/acm/checkpoint.cpp $(MACHINE) $(HOST) $(CORE) $(GEN_NONE) $(M68000) $(MODEL1_AUDIO)) $(SLJIT_OBJ)
 	@mkdir -p $(dir $@)
@@ -386,14 +388,14 @@ $(BIN)/vf2checkpoint: $(call objs,tools/acm/checkpoint.cpp $(MACHINE) $(HOST) $(
 
 $(BIN)/vf2-acm: $(call objs,src/host/acm_main.cpp src/host/stb_image_impl.cpp $(MACHINE) $(HOST) $(CORE) $(GEN_NONE) $(M68000) src/gpu/gpu3d_gles2.cpp src/gpu/gpu2d_gles2.cpp) $(SLJIT_OBJ)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS) $(ACM_LIBS)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS) $(ACM_LIBS) $(ACM_CHECKPOINT_LIBS)
 
 # Same DSP semantics, specialized for the player's uploaded microcode.
 $(OBJ)/src/core/mb86233_aot.o: override CXXFLAGS += -Ibuild/gen -ffp-contract=off
 $(OBJ)/src/core/mb86233_aot.o: build/gen/vf2_tgp.inc build/gen/vf2_tgp_blocks.inc build/gen/vf2_tgp_matrix_timing.inc
 $(BIN)/vf2-acm-tgp $(BIN)/vf2-acm-tgp-lto $(BIN)/vf2-acm-tgp-stats: $(call objs,src/host/acm_main.cpp src/host/stb_image_impl.cpp $(MACHINE) $(HOST) $(filter-out src/core/mb86233.cpp,$(CORE)) src/core/mb86233_aot.cpp $(GEN_NONE) $(M68000) src/gpu/gpu3d_gles2.cpp src/gpu/gpu2d_gles2.cpp) $(SLJIT_OBJ)
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS) $(ACM_LIBS)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDLIBS) $(ACM_LIBS) $(ACM_CHECKPOINT_LIBS)
 
 $(BIN)/vf2checkpoint-tgp $(BIN)/vf2checkpoint-tgp-lto: $(call objs,tools/acm/checkpoint.cpp $(MACHINE) $(HOST) $(filter-out src/core/mb86233.cpp,$(CORE)) src/core/mb86233_aot.cpp $(GEN_NONE) $(M68000)) $(SLJIT_OBJ)
 	@mkdir -p $(dir $@)

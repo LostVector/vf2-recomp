@@ -251,7 +251,7 @@ private:
 	uint8_t m_ssg_inverted;                // non-zero if the output should be inverted (bit 0)
 	uint8_t m_key_state;                   // current key state: on or off (bit 0)
 	uint8_t m_keyon_live;                  // live key on state (bit 0 = direct, bit 1 = rhythm, bit 2 = CSM)
-	opdata_cache m_cache;                  // cached values for performance
+	opdata_cache m_cache{};                  // cached values for performance
 	RegisterType &m_regs;                  // direct reference to registers
 	fm_engine_base<RegisterType> &m_owner; // reference to the owning engine
 };
@@ -462,7 +462,6 @@ public:
         return true;
     }
 
-#ifdef DAYTONA_R131_AUDIT
     void r131_snapshot(ymfm_saved_state &state,bool include_cache) {
         const auto modified=m_modified_channels;
         save_restore(state);
@@ -473,6 +472,8 @@ public:
         if(!include_cache)return;
         for(auto &op:m_operator){
             auto &c=op->debug_cache();
+            // The pointer belongs to this instance's fixed OPN sine table.
+            if (!state.saving()) c.waveform = m_regs.checkpoint_waveform();
             state.save_restore(c.phase_step);
             state.save_restore(c.total_level);
             state.save_restore(c.block_freq);
@@ -486,7 +487,6 @@ public:
             state.save_restore(c.eg_shift);
         }
     }
-#endif
 
 	// A timer-only OPN shadow does not clock operators. Supply its virtual
 	// sample count before a mode write loads the free-running Timer B phase.

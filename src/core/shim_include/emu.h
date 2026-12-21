@@ -229,6 +229,17 @@ protected:
 	}
 	template <typename T> void save_item(T &, const char *) {}
 	template <typename T> void save_pointer(T *, const char *, size_t) {}
+	template<class IO> void execution_state(IO &io, const void *delay_tag)
+	{
+		io.pod(m_cycles_running); io.pod(m_total_base); io.pod(m_access_to_be_redone);
+		bool delayed = m_access_before_delay_tag != nullptr;
+		io.pod(delayed);
+		if constexpr (IO::loading) {
+			io.check(!delayed || delay_tag);
+			m_access_before_delay_tag = delayed ? delay_tag : nullptr;
+		}
+	}
+
 	void set_icountptr(int &icount) { m_icountptr = &icount; }
 	void debugger_instruction_hook(offs_t pc) { if (on_instruction) on_instruction(pc); }
 	void standard_irq_callback(int line, offs_t pc) { if (on_irq_ack) on_irq_ack(line, pc); }

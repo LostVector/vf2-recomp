@@ -1,0 +1,431 @@
+#!/bin/ash
+# Run the staged VF2 candidate under its independent clock and register guards.
+set -eu
+base=${ACM_OVERLAY_RUNTIME:-/usr/astro/vf2}
+st=${ACM_OVERLAY_STATE:-/tmp/vf2}
+roms=${ACM_OVERLAY_ROMS:-/mnt/vf2/roms}
+bb=${ACM_OVERLAY_BUSYBOX:-/bin/busybox}
+markers=${ACM_OVERLAY_MARKERS:-/mnt/vf2/vf2}
+receipts="$st/receipts"
+bw_proof=${ACM_OVERLAY_BW_PROOF:-$st/bw-verified}
+libs="$base:${ACM_OVERLAY_STOCK_LIBS:-/usr/lib:/lib}"
+. "$base/overlay-games.sh"
+
+verify() {
+    "$base/lcd-guardian" verify && "$base/mbus-guardian" verify &&
+        [ "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq)" = 1200000 ]
+}
+if [ "${1:-}" = verify ]; then verify; exit $?; fi
+overlay_game "${1:-}" || exit 64
+shift
+case "${ACM_DE_RETRY:-0}:${ACM_RESUME_SLOT:-}" in
+    0:0|0:1)
+        savedir="/mnt/vf2/vf2/savedata/$overlay_name"
+        checkpoint="$savedir/000${ACM_RESUME_SLOT}.bin"
+        if [ "$(readlink "/usr/astro/savedata/$overlay_name")" = "$savedir" ] &&
+                [ -s "$checkpoint" ]; then
+            set -- --resume-slot "$checkpoint" "$@"
+        else
+            echo "$overlay_name slot $ACM_RESUME_SLOT has no visible USB checkpoint, starting New Game" >&2
+        fi
+        ;;
+esac
+presentation=57.52
+interval=0
+[ -r "$roms/$overlay_rom" ] || { echo "Missing ROM: $roms/$overlay_rom" >&2; exit 64; }
+"$bb" mkdir -p "$st"
+for arg in "$@"; do
+    if [ "$arg" = --release-rom ]; then
+        case "${ACM_OVERLAY_RAM_TRIAL:-0}:$roms:$overlay_name" in
+            1:/tmp/vf2-r337.*/roms:VF2) ;;
+            *) exit 64 ;;
+        esac
+    fi
+done
+
+# Coordinate with the existing Daytona arm without changing its launchers.
+lock="$st/clock.lock"
+"$bb" mkdir "$lock" || exit 66
+job=
+game_status=
+game_pid=
+exit_signal=0
+exit_cause=startup-failure
+watch_rc=0
+qos_rc=0
+game=
+watch=
+qos=
+bw=
+bw_receipts=
+de_guard=
+de_receipts=
+arm=control
+requested_arm=control
+ab_index=
+ab_logs=
+protect_guardian() {
+    if ! printf '%s\n' -1000 2>/dev/null > "/proc/$2/oom_score_adj"; then
+        printf 'VF2: could not protect %s (PID %s) from the OOM killer\n' "$1" "$2" >&2
+    fi
+}
+
+mbus_armed_at=
+
+cleanup_failure() {
+    printf '%s cleanup failed: %s (rc=%s)\n' "$overlay_name" "$1" "$2" >&2
+    result=67
+}
+
+# Attach existing device observations only after an audio event. Timestamps
+# are monotonic seconds (LCD guardian reports nanoseconds).
+audio_context() {
+    [ -s "$job/audio.log" ] || return 0
+    out=$st/audio-dropouts.log
+    {
+        printf '%s audio dropout telemetry\n' "$overlay_name"
+        cat "$job/audio.log"
+        if [ -r "$job/thermal" ]; then
+            "$bb" awk '
+                FNR == NR { if ($1=="ACM_AUDIO") event[++n]=$2+0; next }
+                /^AUDIT / {
+                    for (i=1;i<=n;i++)
+                        if ($2<=event[i]+1 && $2+$3/1000>=event[i]-1)
+                            printf "ACM_AUDIO_CONTEXT %.6f clock %s\n",event[i],$0
+                    next
+                }
+                {
+                    split($0,fields,",")
+                    if (fields[2]!="active") next
+                    for (i=1;i<=n;i++) {
+                        d=fields[1]-event[i]
+                        if (d<0) d=-d
+                        if (!(i in distance) || d<distance[i]) {
+                            distance[i]=d
+                            nearest[i]=$0
+                        }
+                    }
+                }
+                END {
+                    for (i=1;i<=n;i++)
+                        if (i in nearest)
+                            printf "ACM_AUDIO_CONTEXT %.6f thermal offset_ms=%.0f %s\n",event[i],distance[i]*1000,nearest[i]
+                }
+            ' "$job/audio.log" "$job/thermal"
+        fi
+        if [ -r "$job/lcd.log" ]; then
+            "$bb" awk '
+                FNR == NR { if ($1=="ACM_AUDIO") event[++n]=$2+0; next }
+                $1=="APPLY" || $1=="RESTORE" {
+                    t=$4/1000000000
+                    for (i=1;i<=n;i++)
+                        if (t>=event[i]-1 && t<=event[i]+1)
+                            printf "ACM_AUDIO_CONTEXT %.6f lcd %s\n",event[i],$0
+                }
+            ' "$job/audio.log" "$job/lcd.log"
+        fi
+        if [ -n "$mbus_armed_at" ]; then
+            "$bb" awk -v t="$mbus_armed_at" '
+                $1=="ACM_AUDIO" && t>=$2-1 && t<=$2+1 {
+                    printf "ACM_AUDIO_CONTEXT %.6f mbus armed=%s\n",$2,t
+                }
+            ' "$job/audio.log"
+        fi
+        "$bb" dmesg | "$bb" awk '
+            FNR == NR { if ($1=="ACM_AUDIO") event[++n]=$2+0; next }
+            /XRUN|wait for reg load|Mali|LCD/ && /^\[/ {
+                line=$0
+                sub(/^\[[[:space:]]*/, "",line)
+                t=line+0
+                for (i=1;i<=n;i++)
+                    if (t>=event[i]-1 && t<=event[i]+1)
+                        printf "ACM_AUDIO_CONTEXT %.6f kernel %s\n",event[i],$0
+            }
+        ' "$job/audio.log" -
+    } >"$out"
+}
+
+cleanup() {
+    result=$?
+    launcher_status=$result
+    if [ -n "$job" ]; then receipt_id="${job##*/}-arm=$arm"; fi
+    printf '%s launcher status before cleanup: %s\n' "$overlay_name" "$result" >&2
+    trap - EXIT
+    trap '' HUP INT TERM
+    if [ -n "$game" ]; then
+        kill -TERM "$game" 2>/dev/null || :
+        "$bb" sleep 1
+        kill -KILL "$game" 2>/dev/null || :
+        game_status=0
+        wait "$game" 2>/dev/null || game_status=$?
+    fi
+    if [ -n "$de_guard" ]; then
+        kill -TERM "$de_guard" 2>/dev/null || :
+        wait "$de_guard" || :
+        "$base/de-scale-guardian" restore "$job/de.snapshot" >>"$job/de-scale.log" 2>&1 ||
+            cleanup_failure de-restore "$?"
+        "$bb" cp "$job/de-scale.log" "$de_receipts/$receipt_id-de-scale.log" ||
+            cleanup_failure de-log "$?"
+    fi
+    if [ -n "$watch" ]; then
+        : > "$job/done"
+        wait "$watch" || { watch_rc=$?; cleanup_failure clock-watch "$watch_rc"; }
+    fi
+    if [ -n "$bw" ]; then
+        kill -TERM "$bw" 2>/dev/null || :
+        wait "$bw" || :
+        if [ -s "$job/bw.snapshot" ]; then
+            "$base/bw-watch" restore "$job/bw.snapshot" >"$job/bw-restore.log" 2>&1 ||
+                cleanup_failure bw-restore "$?"
+        fi
+        if "$bb" grep -q '^# restore=verified cfg=00000000 saved=00000000$' "$job/bw.csv" &&
+            "$bb" grep -q '^# parent_restore=verified$' "$job/bw-restore.log"; then
+            printf 'verified\n' >"$bw_proof"
+        fi
+        for receipt in bw.csv bw-frames.csv bw-restore.log; do
+            if [ -s "$job/$receipt" ]; then
+                "$bb" cp "$job/$receipt" "$bw_receipts/$receipt_id-$receipt" ||
+                    cleanup_failure bw-log "$?"
+            fi
+        done
+    fi
+    if [ -n "$qos" ]; then wait "$qos" || { qos_rc=$?; cleanup_failure mbus-guardian "$qos_rc"; }; fi
+    if [ -n "$job" ]; then
+        # The LCD guardian is a child of the game and restores after game death.
+        for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            if "$base/lcd-guardian" verify && "$base/mbus-guardian" verify; then break; fi
+            "$bb" sleep 0.2
+        done
+        "$base/lcd-guardian" verify || cleanup_failure lcd-verify "$?"
+        "$base/mbus-guardian" verify || cleanup_failure mbus-verify "$?"
+    fi
+    temperature=unknown
+    if [ -n "$job" ]; then
+        if [ -s "$job/exit" ]; then
+            read -r exit_cause exit_signal < "$job/exit" || :
+        fi
+        if [ -f "$job/thermal" ]; then
+            temperature=$("$bb" awk -F, '$2=="active" && $3 ~ /^[0-9]+$/ {v=$3} END {print v==""?"unknown":v}' "$job/thermal")
+        fi
+        audio_context || :
+        if [ -n "$ab_logs" ]; then
+            for receipt in thermal mbus.log lcd.log audio.log exit; do
+                if [ -f "$job/$receipt" ]; then
+                    "$bb" cp "$job/$receipt" "$ab_logs/$receipt_id-$receipt" ||
+                        cleanup_failure ab-log "$?"
+                fi
+            done
+        fi
+        for receipt in thermal mbus.log lcd.log; do
+            if [ -f "$job/$receipt" ]; then
+                "$bb" cp "$job/$receipt" "$st/$overlay_name-$receipt" || :
+                printf '%s %s tail:\n' "$overlay_name" "$receipt" >&2
+                "$bb" tail -n 4 "$job/$receipt" >&2 || :
+            fi
+        done
+        "$bb" rm -f "$job/thermal" "$job/mbus.log" "$job/lcd.log" "$job/lease" "$job/done" "$job/pid" "$job/go" "$job/exit" "$job/audio.log" "$job/bw.csv" "$job/bw-frames.csv" "$job/bw.snapshot" "$job/bw-restore.log" "$job/de.snapshot" "$job/de-scale.log" "$job/de.active"
+        "$bb" rmdir "$job" || cleanup_failure job-rmdir "$?"
+    fi
+    verify || cleanup_failure stock-verify "$?"
+    "$bb" rmdir "$lock" || cleanup_failure lock-rmdir "$?"
+    if [ "${game_status:-0}" -gt 128 ]; then
+        exit_signal=$((game_status - 128))
+        exit_cause=crash
+        if [ "$exit_signal" -eq 9 ] && [ -n "$game_pid" ] &&
+            "$bb" dmesg | "$bb" grep -Ei "kill(ed)? process $game_pid([[:space:]]|$)" >&2; then
+            exit_cause=oom
+        fi
+    elif [ "${game_status:-0}" -ne 0 ]; then
+        exit_cause=game-error
+    fi
+    if [ "$watch_rc" -ne 0 ]; then
+        exit_cause=clock-watch-abort
+        if [ "$temperature" != unknown ] && [ "$temperature" -ge 74 ]; then exit_cause=thermal-cutoff; fi
+    elif [ "$qos_rc" -ne 0 ] || [ "$launcher_status" -eq 68 ]; then
+        exit_cause=guardian-abort
+    elif [ "$result" -eq 67 ]; then
+        exit_cause=cleanup-failure
+    fi
+    if [ -e "$st/overlay-power" ]; then exit_cause=power-switch; fi
+    line="$overlay_name exit rc=$result signal=$exit_signal cause=$exit_cause temperature_c=$temperature game_rc=${game_status:-unknown} watch_rc=$watch_rc mbus_rc=$qos_rc arm=$arm requested_arm=$requested_arm ab_index=${ab_index:-none}"
+    printf '%s\n' "$line" >&2
+    printf '%s\n' "$line" >"$st/overlay-exit" || :
+    if [ -n "$ab_logs" ]; then
+        printf '%s\n' "$line" >"$ab_logs/$receipt_id-session.log" || :
+    fi
+    if [ "$result" -eq 76 ] && [ -n "$de_guard" ] &&
+        [ ! -e "$st/overlay-power" ] && [ "${ACM_DE_RETRY:-0}" = 0 ]; then
+        ACM_DE_RETRY=1 ACM_DE_RETRY_INDEX="$ab_index" exec "$0" "$overlay_name" "$@"
+    fi
+    exit "$result"
+}
+trap 'cleanup "$@"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+"$base/mbus-guardian" verify
+"$base/lcd-guardian" verify
+job=$("$bb" mktemp -d "$st/clock-job.XXXXXX")
+echo "$overlay_name run directory $job" >&2
+: > "$job/lease"
+if [ "$overlay_name" = VF2 ]; then export VF2_WATCH_ISOLATE=1; else unset VF2_WATCH_ISOLATE; fi
+VF2_WATCH_SESSION=1 "$base/clock-watch" "$job/thermal" "$job/lease" "$job/done" "$job/pid" 0 1344000 -1 -1 &
+watch=$!
+protect_guardian clock-watch "$watch"
+bw_flag=$markers/VF2_BW_WATCH
+if [ "$overlay_name" = VF2 ] && [ -r "$bw_flag" ]; then
+    bw_requested=
+    read -r bw_requested <"$bw_flag" || :
+    bw_requested=${bw_requested%"$(printf '\r')"}
+    if [ "$bw_requested" = 1 ] && [ -f "$base/bw-watch" ] &&
+        "$bb" chmod 0755 "$base/bw-watch" && "$bb" mkdir -p "$receipts"; then
+        bw_receipts="$receipts"
+    fi
+fi
+de_flag=$markers/VF2_DE_SCALE
+ab_flag=$markers/VF2_AB
+ab_mode=
+de_requested=
+if [ "$overlay_name" = VF2 ] && [ -r "$ab_flag" ]; then
+    read -r ab_mode <"$ab_flag" || :
+    ab_mode=${ab_mode%"$(printf '\r')"}
+fi
+if [ "$ab_mode" = de-scale ] && "$bb" mkdir -p "$receipts"; then
+    ab_logs="$receipts"
+    counter=$st/de-scale-launch-count
+    if [ "${ACM_DE_RETRY:-0}" = 0 ]; then
+        ab_index=0
+        if [ -e "$counter" ]; then
+            read -r ab_index <"$counter" || :
+            case "$ab_index" in
+                ''|*[!0-9]*|0[0-9]*|??????????*) echo "Invalid A/B launch counter; use control" >&2; ab_index=;;
+            esac
+        fi
+        if [ -n "$ab_index" ]; then
+            next=$((ab_index + 1))
+            if printf '%s\n' "$next" >"$counter.new" && "$bb" mv -f "$counter.new" "$counter"; then
+                de_requested=$((ab_index % 2))
+            else
+                echo "Could not advance A/B launch counter; use control" >&2
+                ab_index=
+            fi
+        fi
+    else
+        ab_index=${ACM_DE_RETRY_INDEX:-}
+        requested_arm=test
+    fi
+elif [ "$ab_mode" != de-scale ] && [ "$overlay_name" = VF2 ] && [ "${ACM_DE_RETRY:-0}" = 0 ] && [ -r "$de_flag" ]; then
+    read -r de_requested <"$de_flag" || :
+    de_requested=${de_requested%"$(printf '\r')"}
+fi
+if [ "$de_requested" = 1 ]; then
+    requested_arm=test
+    if [ -f "$base/de-scale-guardian" ] && "$bb" chmod 0755 "$base/de-scale-guardian" &&
+        "$bb" mkdir -p "$receipts"; then
+        de_receipts="$receipts"
+    fi
+fi
+active=
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if "$bb" grep -q ',active,[0-9]*,1344000,1344000,1344000,1344000,1344000,[^,]*,0$' "$job/thermal" 2>/dev/null; then active=1; break; fi
+    "$bb" sleep 0.2
+done
+[ -n "$active" ] || exit 68
+
+(
+    while [ ! -e "$job/go" ]; do "$bb" sleep 0.1; done
+    export ACM_EXIT_RECEIPT="$job/exit" ACM_AUDIO_RECEIPT="$job/audio.log"
+    export ACM_STICK_CONTROLS=1 ALSA_CONFIG_PATH="$base/asound.conf" HOME=/tmp
+    if [ "$overlay_name" = DAYTONA ]; then
+        . "$base/daytona.env"
+        export DAYTONA_STOCK_OVERLAY=1 DAYTONA_ATLAS_PRELOAD="${DAYTONA_ATLAS_PRELOAD:-1}"
+        export DAYTONA_ATLAS_BANK="$base/atlas-bank.txt"
+        exec "$base/ld-linux-armhf.so.3" --library-path "$libs" \
+            "$base/daytona-acm" "$roms/$overlay_rom" --rotate 270 --no-sound-board \
+            --detached-audio speaker --nvram "$st/daytona.nv" "$@"
+    fi
+    . "$base/env.sh"
+    export VF2_STOCK_HOST=1 ALSA_CONFIG_PATH="$base/asound.conf" HOME=/tmp
+    . "$base/profile.sh"
+    export VF2_AB_ARM=control
+    if [ -f "$job/de.active" ]; then
+        export VF2_DE_ACTIVE=1 VF2_AB_ARM=test
+    else
+        unset VF2_DE_ACTIVE
+    fi
+    if [ -n "$bw_receipts" ]; then
+        export VF2_BW_WATCH=1 VF2_BW_FRAME_LOG="$job/bw-frames.csv"
+    fi
+    unset R270_PRESENT_CSV R270_IOCTL_CSV VF2_SIM_CPU
+    export LD_PRELOAD="$base/sim-affinity.so"
+    if [ "$interval" = 0 ]; then
+        export LD_PRELOAD="$LD_PRELOAD:$base/lcd-pace.so"
+        export R274_GUARDIAN="$base/lcd-guardian" R274_LEASE="$job/lease" R274_RECEIPT="$job/lcd.log"
+        export R270_EDGE_MONITOR=1 R270_EXPECTED_PRESENTS=0
+    fi
+    exec "$base/ld-linux-armhf.so.3" --library-path "$libs" \
+        "$base/vf2-acm" "$roms/$overlay_rom" --rotate 270 --no-sound-board --detached-audio speaker "$@"
+) &
+game=$!
+game_pid=$game
+printf '%s\n' "$game" > "$job/pid"
+if [ "$overlay_name" = VF2 ]; then
+    "$base/mbus-guardian" on-session "$game" "$job/lease" "$job/mbus.log" &
+    qos=$!
+    protect_guardian mbus-guardian "$qos"
+    armed=
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if "$bb" grep -q '^APPLY 00000001$' "$job/mbus.log" 2>/dev/null; then armed=1; break; fi
+        "$bb" sleep 0.2
+    done
+    [ -n "$armed" ] || exit 68
+    read -r mbus_armed_at _ </proc/uptime
+fi
+if [ -n "$de_receipts" ]; then
+    "$base/de-scale-guardian" watch "$job/de.snapshot" "$game" >>"$job/de-scale.log" 2>&1 &
+    de_guard=$!
+    protect_guardian de-scale-guardian "$de_guard"
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if "$bb" grep -q '^READY$' "$job/de-scale.log" || ! kill -0 "$de_guard" 2>/dev/null; then break; fi
+        "$bb" sleep 0.1
+    done
+    if "$bb" grep -q '^READY$' "$job/de-scale.log" &&
+        VF2_DE_ACTIVE=1 "$base/ld-linux-armhf.so.3" --library-path "$libs" \
+            "$base/vf2-acm" --probe --rotate 270 >>"$job/de-scale.log" 2>&1 &&
+        "$base/de-scale-guardian" check >>"$job/de-scale.log" 2>&1; then
+        : > "$job/de.active"
+        arm=test
+    else
+        kill -TERM "$de_guard" 2>/dev/null || :
+        wait "$de_guard" || :
+        "$base/de-scale-guardian" restore "$job/de.snapshot" >>"$job/de-scale.log" 2>&1 || exit 67
+        printf '%s\n' 'Fallback to stock EGL window' >>"$job/de-scale.log"
+    fi
+fi
+if [ -n "$bw_receipts" ]; then
+    (
+        if [ -s "$bw_proof" ]; then export VF2_BW_RESIDUAL=1; else unset VF2_BW_RESIDUAL; fi
+        exec "$base/bw-watch" watch "$game" "$job/bw.snapshot"
+    ) >"$job/bw.csv" 2>&1 &
+    bw=$!
+    protect_guardian bw-watch "$bw"
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if "$bb" grep -q '^# ready$' "$job/bw.csv" || ! kill -0 "$bw" 2>/dev/null; then break; fi
+        "$bb" sleep 0.1
+    done
+fi
+if [ "$overlay_name" = VF2 ]; then
+    printf 'VF2 start arm=%s requested_arm=%s ab_index=%s\n' "$arm" "$requested_arm" "${ab_index:-none}" >&2
+fi
+: > "$job/go"
+while kill -0 "$game" 2>/dev/null && kill -0 "$watch" 2>/dev/null && { [ -z "$qos" ] || kill -0 "$qos" 2>/dev/null; }; do
+    : > "$job/lease"
+    "$bb" sleep 1
+done
+if kill -0 "$game" 2>/dev/null; then exit 68; fi
+status=0
+wait "$game" || status=$?
+game_status=$status
+game=
+exit "$status"

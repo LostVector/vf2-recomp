@@ -11,7 +11,11 @@
 #include "vf2_netplay.h"
 #include "arm_cpu_samples.h"
 #include "guest_pc_profile.h"
-#include "acm_checkpoint.h"
+#include "acm_slot_checkpoint.h"
+#ifndef MODEL2_ORIGINAL
+#include "acm_frame_deadline.h"
+#endif
+#include "acm_audio_telemetry.h"
 #include "gpu3d_snapshot.h"
 #include "../gpu/geometry_frame.h"
 #include "../gpu/render_size.h"
@@ -48,7 +52,10 @@
 
 namespace {
 volatile std::sig_atomic_t stopping=0;
-void stop(int){stopping=1;}
+volatile std::sig_atomic_t stop_signal=0;
+enum class game_stop { normal, chord, escape, power };
+game_stop stop_cause=game_stop::normal;
+void stop(int sig){stop_signal=sig;stopping=1;}
 // Frame-loop probes: read once, not per frame.
 const bool g_check_trace=std::getenv("VF2_CHECK_TRACE")!=nullptr;
 const bool g_check_regions=std::getenv("VF2_CHECK_REGIONS")!=nullptr;
@@ -102,7 +109,18 @@ GLuint compile(GLenum type,const char *source){
     if(!ok){char log[2048];glGetShaderInfoLog(s,sizeof(log),nullptr,log);std::fprintf(stderr,"Compositor shader: %s\n",log);glDeleteShader(s);return 0;}return s;
 }
 class compositor {
-    GLuint program=0,vbo=0,textures[2][4]={};
+    GLuint program=0,vbo=0,canvas_vbo=0,textures[2][4]={};
+#ifdef MODEL2_ORIGINAL
+    const bool static_canvas=std::getenv("DAYTONA_STATIC_COMPOSITE")!=nullptr;
+#else
+    const bool static_canvas=std::getenv("VF2_STATIC_COMPOSITE")!=nullptr;
+#endif
+    static constexpr float canvas_vertices[]={-1,1,0,1, 1,1,1,1, -1,-1,0,0, 1,-1,1,0};
+    static void bind_vertices(GLuint buffer){
+        glBindBuffer(GL_ARRAY_BUFFER,buffer);
+        glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,4*sizeof(float),nullptr);
+        glVertexAttribPointer(1,2,GL_FLOAT,GL_FALSE,4*sizeof(float),(void*)(2*sizeof(float)));
+    }
     GLint swizzle=-1,rotation=-1;
     // The composed picture is drawn across the 640x480 panel viewport while the
     // source art is 496x384, a 1.29x step. Nearest-neighbour magnification
@@ -111,7 +129,7 @@ class compositor {
     const bool linear_upscale=std::getenv("VF2_NEAREST_UPSCALE")==nullptr;
     int sizes[2][4][2]={};
 public:
-    ~compositor(){glDeleteTextures(8,&textures[0][0]);glDeleteBuffers(1,&vbo);glDeleteProgram(program);}
+    ~compositor(){glDeleteTextures(8,&textures[0][0]);glDeleteBuffers(1,&vbo);glDeleteBuffers(1,&canvas_vbo);glDeleteProgram(program);}
     bool init(){
         const char *vs="attribute vec2 aPosition;attribute vec2 aUV;uniform vec2 uRotation;varying mediump vec2 uv;void main(){vec2 p=vec2(aPosition.x*uRotation.x-aPosition.y*uRotation.y,aPosition.x*uRotation.y+aPosition.y*uRotation.x);gl_Position=vec4(p,0.,1.);uv=aUV;}";
         const char *fs="precision mediump float;varying mediump vec2 uv;uniform sampler2D uImage;uniform float uSwizzle;void main(){vec4 c=texture2D(uImage,uv);gl_FragColor=uSwizzle>.5?c.bgra:c;}";
@@ -119,7 +137,14 @@ public:
         program=glCreateProgram();glAttachShader(program,a);glAttachShader(program,b);glBindAttribLocation(program,0,"aPosition");glBindAttribLocation(program,1,"aUV");glLinkProgram(program);glDeleteShader(a);glDeleteShader(b);
         GLint ok;glGetProgramiv(program,GL_LINK_STATUS,&ok);if(!ok)return false;
         swizzle=glGetUniformLocation(program,"uSwizzle");rotation=glGetUniformLocation(program,"uRotation");
-        glGenBuffers(1,&vbo);glGenTextures(8,&textures[0][0]);return true;
+        glGenBuffers(1,&vbo);glGenTextures(8,&textures[0][0]);
+        if(static_canvas){
+            glGenBuffers(1,&canvas_vbo);
+            if(!canvas_vbo)return false;
+            glBindBuffer(GL_ARRAY_BUFFER,canvas_vbo);
+            glBufferData(GL_ARRAY_BUFFER,sizeof(canvas_vertices),canvas_vertices,GL_STATIC_DRAW);
+        }
+        return true;
     }
     void begin(int w,int h,int angle){
         glBindFramebuffer(GL_FRAMEBUFFER,0);glDisable(GL_SCISSOR_TEST);glViewport(0,0,w,h);glClearColor(0,0,0,1);glClear(GL_COLOR_BUFFER_BIT);
@@ -129,8 +154,8 @@ public:
         glUseProgram(program);glUniform1i(glGetUniformLocation(program,"uImage"),0);
         float c=angle==0?1.f:angle==180?-1.f:0.f,s=angle==90?1.f:angle==270?-1.f:0.f;glUniform2f(rotation,c,s);
         glDisable(GL_DEPTH_TEST);glDisable(GL_CULL_FACE);glEnable(GL_BLEND);glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
-        glBindBuffer(GL_ARRAY_BUFFER,vbo);glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
-        glVertexAttribPointer(0,2,GL_FLOAT,GL_FALSE,4*sizeof(float),nullptr);glVertexAttribPointer(1,2,GL_FLOAT,GL_FALSE,4*sizeof(float),(void*)(2*sizeof(float)));
+        glEnableVertexAttribArray(0);glEnableVertexAttribArray(1);
+        bind_vertices(vbo);
     }
     // One texture set per frame slot so the next frame can upload its CPU
     // layers while the previous frame's composition still samples them.
@@ -148,13 +173,15 @@ public:
         // target's, not the 496x384 arcade canvas image() maps to. Drawing it
         // across the whole viewport makes a 640x480 target 1:1 on the panel
         // (the viewport is the 640x480 picture area, rotated).
-        float vertices[]={-1.f,1.f,0.f,1.f, 1.f,1.f,1.f,1.f, -1.f,-1.f,0.f,0.f, 1.f,-1.f,1.f,0.f};
         glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,texture);glUniform1f(swizzle,0.f);
         if(opaque){
             if(linear_upscale)glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
             glDisable(GL_BLEND);
         }
-        glBufferData(GL_ARRAY_BUFFER,sizeof(vertices),vertices,GL_STREAM_DRAW);glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        if(canvas_vbo)bind_vertices(canvas_vbo);
+        else glBufferData(GL_ARRAY_BUFFER,sizeof(canvas_vertices),canvas_vertices,GL_STREAM_DRAW);
+        glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+        if(canvas_vbo)bind_vertices(vbo);
         if(opaque){
             glEnable(GL_BLEND);
             if(linear_upscale)glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
@@ -179,46 +206,192 @@ public:
     }
     void end(){glDisable(GL_SCISSOR_TEST);glDisable(GL_BLEND);glDisableVertexAttribArray(0);glDisableVertexAttribArray(1);glBindBuffer(GL_ARRAY_BUFFER,0);}
 };
-class controls {
-#ifndef MODEL2_ORIGINAL
-    std::chrono::steady_clock::time_point quit_hold_start{};
+#include "acm_volume_chord.h"
+#include "acm_stock_gain.h"
+#ifdef MODEL2_ORIGINAL
+#include "daytona_panel_steering.h"
+#include "daytona_panel_pedals.h"
 #endif
-    std::vector<int> fds;
+
+static void step_panel_volume(int steps){
+    if(!steps)return;
+    snd_ctl_t *ctl=nullptr;
+    if(snd_ctl_open(&ctl,"default",0)<0)return;
+    snd_ctl_elem_id_t *id;
+    snd_ctl_elem_info_t *info;
+    snd_ctl_elem_value_t *value;
+    snd_ctl_elem_id_alloca(&id);
+    snd_ctl_elem_info_alloca(&info);
+    snd_ctl_elem_value_alloca(&value);
+    snd_ctl_elem_id_set_interface(id,SND_CTL_ELEM_IFACE_MIXER);
+    snd_ctl_elem_id_set_name(id,"Lineout volume control");
+    snd_ctl_elem_info_set_id(info,id);
+    snd_ctl_elem_value_set_id(value,id);
+    if(snd_ctl_elem_info(ctl,info)>=0&&snd_ctl_elem_info_get_type(info)==SND_CTL_ELEM_TYPE_INTEGER&&
+       snd_ctl_elem_read(ctl,value)>=0){
+        const long low=snd_ctl_elem_info_get_min(info),high=snd_ctl_elem_info_get_max(info);
+        for(unsigned i=0;i<snd_ctl_elem_info_get_count(info);++i){
+            const long current=snd_ctl_elem_value_get_integer(value,i);
+            const long next=std::clamp(current+steps*std::max(1L,(high-low+5)/10),low,high);
+            snd_ctl_elem_value_set_integer(value,i,next);
+        }
+        if(snd_ctl_elem_write(ctl,value)<0)std::fprintf(stderr,"Could not adjust panel volume\n");
+    }
+    snd_ctl_close(ctl);
+}
+
+class controls {
+    std::chrono::steady_clock::time_point quit_hold_start{};
+    struct device {
+        int fd;
+        bool down[KEY_MAX+1]{};
+        bool dropped=false;
+    };
+    std::vector<device> fds;
     bool keys[KEY_MAX+1]={};
+    acm_volume_chord volume;
+    unsigned camera=0;
+    int pending_camera=-1;
+    bool camera_pulse=false;
+#ifdef MODEL2_ORIGINAL
+    unsigned gear=1;
+    bool race_start_pending=false;
+#endif
+    const bool stick=std::getenv("ACM_STICK_CONTROLS")!=nullptr;
 public:
-    controls(){for(int n=0;n<32;n++){char p[64];std::snprintf(p,sizeof(p),"/dev/input/event%d",n);int fd=open(p,O_RDONLY|O_NONBLOCK);if(fd>=0){char name[128]={};ioctl(fd,EVIOCGNAME(sizeof(name)),name);std::fprintf(stderr,"Input %s: %s\n",p,name);fds.push_back(fd);}}}
-    ~controls(){for(int fd:fds)close(fd);}
-    void poll(uint8_t ports[4]){
+    controls(){for(int n=0;n<32;n++){char p[64];std::snprintf(p,sizeof(p),"/dev/input/event%d",n);int fd=open(p,O_RDONLY|O_NONBLOCK);if(fd>=0){char name[128]={};ioctl(fd,EVIOCGNAME(sizeof(name)),name);std::fprintf(stderr,"Input %s: %s\n",p,name);
+        if(stick){
+            unsigned char bits[(KEY_MAX+8)/8]{};
+            if(ioctl(fd,EVIOCGKEY(sizeof(bits)),bits)>=0)
+                for(unsigned k=0;k<=KEY_MAX;++k)if((bits[k/8]>>(k%8))&1)
+                    std::fprintf(stderr,"ACM_INPUT %s initial-key=%u\n",p,k);
+            unsigned char axes[(ABS_MAX+8)/8]{};
+            if(ioctl(fd,EVIOCGBIT(EV_ABS,sizeof(axes)),axes)>=0)
+                for(unsigned a=0;a<=ABS_MAX;++a)if((axes[a/8]>>(a%8))&1){
+                    input_absinfo info{};
+                    if(ioctl(fd,EVIOCGABS(a),&info)>=0)
+                        std::fprintf(stderr,"ACM_INPUT %s initial-abs=%u value=%d min=%d max=%d\n",p,a,info.value,info.minimum,info.maximum);
+                }
+            // The stock cabinet's non-panel devices are also enumerated.
+            if(!std::strcmp(name,"axp22-supplyer")||!std::strcmp(name,"sunxi-ths")||!std::strcmp(name,"headset")){
+                close(fd);continue;
+            }
+        }
+        fds.push_back({fd});}}}
+    ~controls(){for(const auto &device:fds)if(device.fd>=0)close(device.fd);}
+    void poll(uint8_t ports[4]
+#ifdef MODEL2_ORIGINAL
+              , bool racing=false, bool manual=false
+#endif
+    ){
         bool pressed[KEY_MAX+1]={};
-        for(int fd:fds){input_event e;while(read(fd,&e,sizeof(e))==sizeof(e))if(e.type==EV_KEY&&e.code<=KEY_MAX){keys[e.code]=e.value!=0;pressed[e.code]|=e.value==1;}}
+        volume.begin_poll();
+        if(stick)std::fill(std::begin(keys),std::end(keys),false);
+        for(auto &device:fds){
+            if(device.fd<0)continue;
+            input_event event{};
+            ssize_t count;
+            while((count=read(device.fd,&event,sizeof(event)))==sizeof(event)){
+                if(stick&&event.type==EV_SYN&&event.code==SYN_DROPPED){
+                    device.dropped=true;
+                    volume={};
+                }
+                if(stick&&device.dropped){
+                    if(event.type==EV_SYN&&event.code==SYN_REPORT){
+                        unsigned char bits[(KEY_MAX+8)/8]{};
+                        ioctl(device.fd,EVIOCGKEY(sizeof(bits)),bits);
+                        for(unsigned key=0;key<=KEY_MAX;++key)
+                            device.down[key]=(bits[key/8]>>(key%8))&1;
+                        device.dropped=false;
+                    }
+                    continue;
+                }
+                if(event.type!=EV_KEY||event.code>KEY_MAX)continue;
+                (stick?device.down:keys)[event.code]=event.value!=0;
+                pressed[event.code]|=event.value==1;
+                if(stick){
+                    if(event.code==KEY_F2)volume.select(event.value);
+                    if(event.code==KEY_C||event.code==KEY_Z)volume.button(event.code==KEY_C,event.value);
+                }
+            }
+            if(!stick)continue;
+            if(count==0||(count<0&&errno==ENODEV)){
+                close(device.fd);
+                device.fd=-1;
+                std::fill(std::begin(device.down),std::end(device.down),false);
+                volume={};
+            }
+            for(unsigned key=0;key<=KEY_MAX;++key)keys[key]|=device.down[key];
+        }
+        if(stick)step_panel_volume(volume.steps);
         auto active=[&](int key){return keys[key]||pressed[key];};
         for(int i=0;i<4;i++)ports[i]=255;
         auto set=[&](int port,uint8_t bit,bool held){if(held)ports[port]&=~bit;};
-        set(0,1,active(KEY_F2)||active(KEY_5));set(0,0x10,active(KEY_F1)||active(KEY_ENTER));
+        set(0,1,(stick?volume.credit:active(KEY_F2))||active(KEY_5));set(0,0x10,active(KEY_F1)||active(KEY_ENTER));
 #ifdef MODEL2_ORIGINAL
+        static const bool stock_overlay=std::getenv("DAYTONA_STOCK_OVERLAY")!=nullptr;
         set(0,0x04,active(KEY_F3));set(0,0x08,active(KEY_F4));
-        set(0,0x20,active(KEY_C)||active(KEY_Z));set(0,0x40,active(KEY_D));
-        set(0,0x80,active(KEY_E));set(1,1,active(KEY_F));
+        if(stick){
+            const bool coin=active(KEY_F2)||active(KEY_5);
+            const bool shift_up=pressed[KEY_C]&&!volume.suppress(true);
+            const bool shift_down=pressed[KEY_Z]&&!volume.suppress(false);
+            bool change_view=shift_up||shift_down;
+            if(stock_overlay){
+                // Commit on release so Coin can join a Start-first quit chord.
+                change_view=racing&&!coin&&race_start_pending&&!keys[KEY_F1];
+                if(!racing||coin||!keys[KEY_F1])race_start_pending=false;
+                if(racing&&!coin&&pressed[KEY_F1]){
+                    race_start_pending=keys[KEY_F1];
+                    change_view|=!keys[KEY_F1];
+                }
+                if(!racing||!manual)gear=1;
+                if(racing&&manual){
+                    if(!coin)
+                        gear=std::clamp(int(gear)+int(shift_up)-int(shift_down),1,4);
+                    set(3,1<<gear,true);
+                }
+                if(!racing||coin)pending_camera=-1;
+            }
+            if(change_view){
+                camera=(camera+1)%4;
+                pending_camera=int(camera);
+            }
+            if(!camera_pulse&&pending_camera>=0){
+                static constexpr uint8_t camera_bits[]={0x20,0x40,0x80,0x01};
+                set(pending_camera==3?1:0,camera_bits[pending_camera],true);
+                pending_camera=-1;
+                camera_pulse=true;
+            }else camera_pulse=false;
+            set(0,0x40,active(KEY_D));set(0,0x80,active(KEY_E));set(1,1,active(KEY_F));
+        }else{
+            set(0,0x20,active(KEY_C)||active(KEY_Z));set(0,0x40,active(KEY_D));
+            set(0,0x80,active(KEY_E));set(1,1,active(KEY_F));
+        }
         set(2,1,active(KEY_LEFT));set(2,2,active(KEY_RIGHT));
         set(2,4,active(KEY_A)||active(KEY_X)||active(KEY_UP));
         set(2,8,active(KEY_B)||active(KEY_Y)||active(KEY_DOWN));
-        for(int gear=0;gear<=4;++gear)set(3,1<<gear,active(gear?KEY_1+gear-1:KEY_0));
+        if(!stick||!stock_overlay)
+            for(int gear_key=0;gear_key<=4;++gear_key)
+                set(3,1<<gear_key,active(gear_key?KEY_1+gear_key-1:KEY_0));
 #else
-        set(1,1,active(KEY_A)||active(KEY_X));set(1,2,active(KEY_B)||active(KEY_Y));set(1,4,active(KEY_C)||active(KEY_Z));
+        set(1,4,active(KEY_A)||active(KEY_X)); // Guard
+        set(1,1,active(KEY_B)||active(KEY_Y)); // Punch
+        set(1,2,(active(KEY_C)&&(!stick||!volume.suppress(true)))||
+            (active(KEY_Z)&&(!stick||!volume.suppress(false)))); // Kick
         set(1,0x10,active(KEY_DOWN));set(1,0x20,active(KEY_UP));set(1,0x40,active(KEY_RIGHT));set(1,0x80,active(KEY_LEFT));
 #endif
 #ifdef MODEL2_ORIGINAL
-        if(active(KEY_ESC)||active(KEY_POWER))stopping=1;
-#else
-        const bool quit_combo=active(KEY_F1)&&active(KEY_F2);
-        if(quit_combo){
-            if(quit_hold_start==std::chrono::steady_clock::time_point{})quit_hold_start=std::chrono::steady_clock::now();
-            else if(std::chrono::steady_clock::now()-quit_hold_start>=std::chrono::seconds(2))stopping=1;
-        }else quit_hold_start={};
-        // ESC stays as a development escape. The power switch belongs to the
-        // stock menu, so this frontend must not consume KEY_POWER.
-        if(active(KEY_ESC))stopping=1;
+        if(!stock_overlay){
+            if(active(KEY_ESC)||active(KEY_POWER)){stop_cause=active(KEY_POWER)?game_stop::power:game_stop::escape;stopping=1;}
+            return;
+        }
 #endif
+        if(active(KEY_F1)&&active(KEY_F2)){
+            const auto now=std::chrono::steady_clock::now();
+            if(quit_hold_start==std::chrono::steady_clock::time_point{})quit_hold_start=now;
+            if(now-quit_hold_start>=std::chrono::seconds(2)){stop_cause=game_stop::chord;stopping=1;}
+        }else quit_hold_start={};
+        if(active(KEY_ESC)){stop_cause=game_stop::escape;stopping=1;}
     }
 };
 #ifdef MODEL2_ORIGINAL
@@ -241,13 +414,29 @@ class audio {
     bool direct=false;
     unsigned long dropped=0,played=0,enqueued=0;
     uint64_t played_samples=0;
+    mutable long last_pcm_delay=-1;
+    mutable acm_audio_telemetry::clock::time_point pcm_delay_at{};
+
+    int recover(snd_pcm_sframes_t code, unsigned queued)
+    {
+        if(code!=-EPIPE&&code!=-ESTRPIPE)return snd_pcm_recover(pcm,code,1);
+        using clock=acm_audio_telemetry::clock;
+        const auto start=clock::now();
+        const auto frame=acm_audio_telemetry::current_frame();
+        const int result=snd_pcm_recover(pcm,code,1);
+        acm_audio_telemetry::record(start,clock::now(),frame,int(code),queued,
+                                    last_pcm_delay,pcm_delay_at,result);
+        return result;
+    }
     void drain(){
         for(;;){
             std::vector<int16_t> block;
+            unsigned queued=0;
             {
                 std::unique_lock<std::mutex> held(lock);
                 wake.wait(held,[&]{return quit||!queue.empty();});
                 if(quit)return;
+                queued=queue.size();
                 block=std::move(queue.front());queue.pop_front();
             }
             size_t at=0,frames=block.size()/2;
@@ -255,7 +444,7 @@ class audio {
                 snd_pcm_sframes_t n=snd_pcm_writei(pcm,block.data()+at*2,frames-at);
                 if(n<0){
                     if(n==-EPIPE)++underruns;
-                    if(snd_pcm_recover(pcm,n,1)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
+                    if(recover(n,queued)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
                     continue;
                 }
                 if(!n)break;at+=size_t(n);
@@ -278,12 +467,12 @@ public:
         // Match the stock gameapp's analog-codec initialization. Preserve a
         // nonzero setting; the RAM kernel commonly starts with this muted.
         snd_ctl_t *ctl=nullptr;
-        if(snd_ctl_open(&ctl,"default",0)>=0){
+        if(!std::getenv("ACM_STICK_CONTROLS")&&snd_ctl_open(&ctl,"default",0)>=0){
             snd_ctl_elem_id_t *id;snd_ctl_elem_info_t *info;snd_ctl_elem_value_t *value;
             snd_ctl_elem_id_alloca(&id);snd_ctl_elem_info_alloca(&info);snd_ctl_elem_value_alloca(&value);
             snd_ctl_elem_id_set_interface(id,SND_CTL_ELEM_IFACE_MIXER);snd_ctl_elem_id_set_name(id,"Lineout volume control");
             snd_ctl_elem_info_set_id(info,id);snd_ctl_elem_value_set_id(value,id);
-            if(snd_ctl_elem_info(ctl,info)>=0&&snd_ctl_elem_info_get_type(info)==SND_CTL_ELEM_TYPE_INTEGER&&snd_ctl_elem_read(ctl,value)>=0){
+            if(!std::getenv("ACM_STICK_CONTROLS")&&snd_ctl_elem_info(ctl,info)>=0&&snd_ctl_elem_info_get_type(info)==SND_CTL_ELEM_TYPE_INTEGER&&snd_ctl_elem_read(ctl,value)>=0){
                 // The RAM kernel starts with this muted (or low), and the stock
                 // gameapp that normally sets it is not running here. Raise it
                 // to the top of the range (VF2_LINEOUT overrides) instead of
@@ -321,6 +510,7 @@ public:
         int e=snd_pcm_open(&pcm,name,SND_PCM_STREAM_PLAYBACK,0);
         if(e>=0)e=snd_pcm_set_params(pcm,SND_PCM_FORMAT_S16_LE,SND_PCM_ACCESS_RW_INTERLEAVED,2,44100,1,100000);
         if(e<0){std::fprintf(stderr,"ALSA: %s\n",snd_strerror(e));if(pcm)snd_pcm_close(pcm);pcm=nullptr;return false;}
+        restore_stock_pcm_gain();
         snd_pcm_hw_params_t *hp=nullptr;snd_pcm_hw_params_malloc(&hp);
         if(hp&&snd_pcm_hw_params_current(pcm,hp)>=0){
             unsigned rate=0,periods=0;
@@ -347,11 +537,13 @@ public:
     snd_pcm_sframes_t queued_frames()const{
         snd_pcm_sframes_t delay=0;
         if(!pcm||snd_pcm_state(pcm)!=SND_PCM_STATE_RUNNING||snd_pcm_delay(pcm,&delay)<0)return -1;
+        last_pcm_delay=delay;
+        pcm_delay_at=acm_audio_telemetry::clock::now();
         return std::max<snd_pcm_sframes_t>(0,delay);
     }
     // A synchronous write from the caller's thread: in detached mode that is
     // the sound worker, which owns the core the device is serviced on.
-    void write_direct(const std::vector<int16_t> &block)
+    void write_direct(const std::vector<int16_t> &block,unsigned queued)
     {
         if(!pcm||block.empty())return;
         size_t at=0,frames=block.size()/2;
@@ -360,7 +552,7 @@ public:
             if(n<0){
                 ++recovery_epoch;
                 if(n==-EPIPE)++underruns;
-                if(snd_pcm_recover(pcm,n,1)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
+                if(recover(n,queued)<0){++errors;std::fprintf(stderr,"ALSA stopped: %s\n",snd_strerror(n));return;}
                 continue;
             }
             if(!n)break;at+=size_t(n);
@@ -412,6 +604,8 @@ public:
     }
 
     ~detached_sound() { finish(false); }
+
+    model2a &sound_board() { return machine; }
 
     bool start()
     {
@@ -757,10 +951,12 @@ private:
         for (;;) {
             task next;
             bool backlog=false;
+            unsigned queued=0;
             {
                 std::unique_lock lock(mutex);
                 ready.wait(lock, [&] { return closing || failed || !queue.empty(); });
                 if (failed || queue.empty()) return;
+                queued=queue.size();
                 next = std::move(queue.front());
                 queue.pop_front();
                 backlog=!queue.empty();
@@ -785,7 +981,7 @@ private:
                 clip_sound.push_back({r106_clip::ns(begin),r106_clip::ns(synthesized),sound_cpu()-cpu_start});
             const uint64_t samples = machine.m_audio_out.size()/2;
             const uint64_t underruns_before = speaker.underruns;
-            if (audible) speaker.write_direct(machine.m_audio_out);
+            if (audible) speaker.write_direct(machine.m_audio_out,queued);
             if (trace_underruns && speaker.underruns != underruns_before)
                 std::fprintf(stderr, "UNDERRUN tick %llu game %llu\n",
                     (unsigned long long)(processed+1), (unsigned long long)machine.frame_number());
@@ -871,8 +1067,22 @@ extern "C" void vf2_mark_simulation_thread_creation(int) __attribute__((weak));
 #endif
 
 int main(int argc,char **argv){
+    if(const char *receipt=std::getenv("ACM_EXIT_RECEIPT")){
+        static const char *const path=receipt;
+        std::atexit([]{
+            const char *cause=stop_signal?"signal":
+                stop_cause==game_stop::chord?"quit-chord":
+                stop_cause==game_stop::escape?"escape":
+                stop_cause==game_stop::power?"power-switch":"normal-exit";
+            std::fprintf(stderr,"ACM_GAME_EXIT cause=%s signal=%d\n",cause,int(stop_signal));
+            if(FILE *file=std::fopen(path,"w")){
+                std::fprintf(file,"%s %d\n",cause,int(stop_signal));
+                std::fclose(file);
+            }
+        });
+    }
     arm_cpu_samples cpu_samples;
-    std::string rom,capture,scriptpath,load_state_path,save_state_path,detached_audio;bool headless=false,mute=false,probe=false,uncapped=false,release_rom=false,release_state=false,no_sound_board=false,simulation_only=false,graphics_only=false;uint64_t frames=0,report_every=300;int rotate=0;unsigned draw_count=1,draw_period=1;
+    std::string rom,capture,scriptpath,load_state_path,save_state_path,detached_audio;bool slot_resume=false,slot_record=false;bool headless=false,mute=false,probe=false,uncapped=false,release_rom=false,release_state=false,no_sound_board=false,simulation_only=false,graphics_only=false;uint64_t frames=0,report_every=300;int rotate=0;unsigned draw_count=1,draw_period=1;
     std::vector<unsigned long long> capture_frames;
 #ifdef MODEL2_ORIGINAL
     std::string nvram_path;
@@ -894,6 +1104,8 @@ int main(int argc,char **argv){
         else if(a=="--release-state")release_state=true;
         else if(a=="--no-sound-board"){no_sound_board=true;mute=true;}
         else if(a=="--load-state")load_state_path=next();else if(a=="--save-state")save_state_path=next();
+        else if(a=="--resume-slot"){load_state_path=next();slot_resume=true;}
+        else if(a=="--record-slot"){save_state_path=next();slot_record=true;}
         else if(a=="--draw-cadence"){
             const std::string value=next();
             if(value.size()!=3||value[1]!='/'||value[0]<'1'||value[2]>'8'||value[0]>=value[2]){
@@ -939,6 +1151,11 @@ int main(int argc,char **argv){
     if((rom.empty()&&!probe)||(rotate!=0&&rotate!=90&&rotate!=180&&rotate!=270)){
         std::fprintf(stderr,"usage: daytona-acm daytona.zip [--nvram FILE] [--frames N] [--capture FILE] [--script FILE] [--rotate 0|90|180|270] [--adaptive-draw] [--uncapped] [--headless]\n       daytona-acm --probe [--headless]\n");return 2;
     }
+    if((slot_resume||slot_record)&&(detached_audio.empty()||!no_sound_board||release_state||std::getenv("VF2_SOUND_THROTTLE")||
+            (slot_resume&&load_state_path.empty())||(slot_record&&save_state_path.empty()))){
+        std::fprintf(stderr,"Slots require detached audio and a persistent checkpoint path\n");
+        return slot_resume?acm_checkpoint::rejected_slot:2;
+    }
     if(!load_state_path.empty()&&!save_state_path.empty()){
         std::fprintf(stderr,"Choose one checkpoint direction\n");return 2;
     }
@@ -980,8 +1197,9 @@ int main(int argc,char **argv){
     const bool canvas=(std::getenv("VF2_GPU_CANVAS")||vf2_render_target_size().w!=496||
         vf2_render_target_size().h!=384)&&!simulation_only;
     if(pipeline&&!no_sound_board&&!audio_experiment){std::fprintf(stderr,"Experimental pipeline requires --no-sound-board\n");return 2;}
-    if(!detached_audio.empty()&&(!pipeline||!snapshot_render||!no_sound_board||headless||
-            !save_state_path.empty()||
+    const bool slot_fixture=(slot_record||slot_resume)&&simulation_only&&headless&&detached_audio=="muted";
+    if(!detached_audio.empty()&&((!slot_fixture&&(!pipeline||!snapshot_render||headless))||!no_sound_board||
+            (!save_state_path.empty()&&!slot_record)||
             (detached_audio!="muted"&&detached_audio!="speaker"))){
         std::fprintf(stderr,"Detached audio requires snapshot pipelining with the main sound board held\n");
         return 2;
@@ -991,7 +1209,7 @@ int main(int argc,char **argv){
     // continuous with the game. Timing comparisons are still valid (that is
     // what the qualification runs measure); waveform identity against an
     // integrated board is not.
-    if(!detached_audio.empty()&&!load_state_path.empty())
+    if(!detached_audio.empty()&&!load_state_path.empty()&&!slot_resume)
         std::fprintf(stderr,"Detached audio: worker board starts from power-on; the checkpoint carries no sound state\n");
     std::signal(SIGINT,stop);std::signal(SIGTERM,stop);
     vf2_egl_context egl;if(!egl.open(headless)){std::fprintf(stderr,"EGL initialization failed: %x\n",eglGetError());return 1;}
@@ -1092,6 +1310,7 @@ int main(int argc,char **argv){
     const bool tgp_state_probe=std::getenv("VF2_TGP_STATE_PROBE")!=nullptr;
     // Probe only: a sampler window per frame instead of one per report block.
     const bool sample_each_frame=std::getenv("VF2_CPU_SAMPLE_EACH_FRAME")!=nullptr;
+    acm_audio_telemetry audio_telemetry(std::getenv("ACM_AUDIO_RECEIPT"));
     std::unique_ptr<detached_sound> detached;
 #ifdef MODEL2_ORIGINAL
     model2a machine(std::move(roms),coverage_path.empty());
@@ -1122,7 +1341,7 @@ int main(int argc,char **argv){
         // running and the OOM killer.
         romset::result sound_roms=machine.take_sound_regions();
         detached=std::make_unique<detached_sound>(std::move(sound_roms),detached_audio=="speaker",frame_trace_path,frames);
-        if(!detached->start())return 1;
+        if(!slot_resume&&!detached->start())return 1;
     }
     machine.release_unused_roms();machine.set_sound(!no_sound_board);
     // Match the desktop frontend: schedule UART byte arrivals rather than a
@@ -1151,7 +1370,15 @@ int main(int argc,char **argv){
     }
     if((!load_state_path.empty()||!save_state_path.empty())&&!no_sound_board&&!audio_experiment){std::fprintf(stderr,"Checkpoint tests require --no-sound-board\n");return 2;}
     if(!load_state_path.empty()){
-        std::string error;if(!acm_checkpoint::load(machine,load_state_path,error)){std::fprintf(stderr,"%s\n",error.c_str());return 1;}
+        std::string error;
+        const bool loaded=slot_resume?
+            acm_slot_checkpoint::load(machine,detached->sound_board(),load_state_path,error):
+            acm_checkpoint::load(machine,load_state_path,error);
+        if(!loaded){
+            std::fprintf(stderr,"%s\n",error.c_str());
+            return slot_resume?acm_checkpoint::rejected_slot:1;
+        }
+        if(slot_resume&&!detached->start())return 1;
         std::fprintf(stderr,"Sound board at load: 68000 %llu cycles\n",(unsigned long long)machine.sound_68k_cycles());
         if(std::getenv("VF2_CHECK_LOADHASH")){
             // Re-serialize the in-memory state: if this equals the checkpoint's
@@ -1170,8 +1397,11 @@ int main(int argc,char **argv){
         // not drawn, which lets deferred pictures and RAM-change handling differ
         // from a continuous run. Zero warm-up starts the loop on the frame after
         // the save so every frame goes through the normal drawn path.
-        int warm_up=3;
-        if(const char *v=std::getenv("VF2_CHECK_WARMUP"))warm_up=std::atoi(v);
+        int warm_up=0;
+        if(!slot_resume){
+            const char *value=std::getenv("VF2_CHECK_WARMUP");
+            warm_up=value?std::atoi(value):3;
+        }
         for(int i=0;i<warm_up;i++)machine.run_frame();
         std::fprintf(stderr,"Resumed checkpoint at game frame %llu (warm-up %d)\n",(unsigned long long)machine.frame_number(),warm_up);
     }
@@ -1234,10 +1464,15 @@ int main(int argc,char **argv){
     model2a::render_inputs presented_inputs{};
     bool have_presented_inputs=false,presented_canvas=false,presented_separate=false;
     uint64_t repeated_frames=0;
+#ifndef MODEL2_ORIGINAL
+    const bool compact_canvas_pass=std::getenv("VF2_COMPACT_CANVAS_PASS")!=nullptr;
+#else
+    constexpr bool compact_canvas_pass=false;
+#endif
     auto layers=[&](gpu3d_frame &frame){
         if(!canvas_ready)return;
         frame.layers=tile_gpu.get();
-        frame.underlay=[](void *p){auto *tiles=static_cast<gpu2d*>(p);return tiles->paint(0,0,true,true)&&tiles->paint(1,0,true,false);};
+        frame.underlay=[](void *p,bool clear_depth){auto *tiles=static_cast<gpu2d*>(p);return tiles->paint(0,0,true,true,clear_depth)&&tiles->paint(1,0,true,false);};
         frame.overlay=[](void *p){return static_cast<gpu2d*>(p)->paint(2,0,true,false);};
     };
     // Probe only (VF2_SIM_GAP): the serial window between the end of the
@@ -1275,8 +1510,20 @@ int main(int argc,char **argv){
         else ok=tile_gpu->submit(frame);
         tile_prepare_ms+=milliseconds(start);return ok;
     };
+#ifndef MODEL2_ORIGINAL
+    const bool stock_paced=std::getenv("VF2_STOCK_HOST")&&!headless&&!uncapped&&
+        !simulation_only&&!graphics_only;
+    const char *skip_setting=std::getenv("VF2_FRAMESKIP");
+    const bool auto_skip=stock_paced&&(!skip_setting||std::strcmp(skip_setting,"0")!=0);
+    const bool stock_fixed_pacing=auto_skip;
+    acm_frame_deadline frame_deadline;
+    if(stock_paced)std::fprintf(stderr,"VF2 pacing: %s\n",
+        auto_skip?"fixed 57.52 Hz with backlog-only frame skip":"legacy clock and draw cadence");
+#else
+    constexpr bool auto_skip=false;
+#endif
     const bool early_tiles=std::getenv("VF2_EARLY_TILE_STAGING")&&queued_gpu&&pipeline&&
-                           camera_packets&&!graphics_only&&!reduced_cadence;
+                           camera_packets&&!graphics_only&&!reduced_cadence&&!auto_skip;
     std::atomic<bool> tile_renderer_idle{false};
     auto tile_capture=model2a::vblank_tiles::unavailable;
     gpu2d_frame pending_tiles;
@@ -1360,6 +1607,9 @@ int main(int argc,char **argv){
     const uint64_t first_frame=f;
     auto since=[](auto end,auto start){return std::chrono::duration_cast<std::chrono::nanoseconds>(end-start).count();};
     double phase_ms[6]={};auto window_began=began;std::vector<uint32_t> capture_pixels;
+#ifndef MODEL2_ORIGINAL
+    auto stock_clock_began=began;
+#endif
 #ifdef MODEL2_ORIGINAL
     const bool verify_midi=std::getenv("DAYTONA_VERIFY_MIDI")!=nullptr;
     uint64_t midi_fingerprint=14695981039346656037ull;
@@ -1382,6 +1632,16 @@ int main(int argc,char **argv){
     }
     bool audio_capture_ok=true;
     int steering=0x80, accelerator=0x20, brake=0x20;
+    const bool cabinet_steering=std::getenv("DAYTONA_STOCK_OVERLAY")&&scriptpath.empty();
+    daytona_panel_steering panel_steering;
+    const unsigned selector_task_count=machine.peek32(0x02802444);
+    daytona_panel_pedals panel_pedals(std::chrono::duration<float>(tick_period).count());
+    const char *steering_receipt=std::getenv("ACM_STEER_RECEIPT");
+    std::unique_ptr<FILE,decltype(&std::fclose)> steering_log(
+        cabinet_steering&&steering_receipt?std::fopen(steering_receipt,"w"):nullptr,&std::fclose);
+    int last_logged_selection_mode=0;
+    unsigned last_logged_gear=0;
+    if(steering_log)std::setvbuf(steering_log.get(),nullptr,_IOLBF,0);
     if(!load_state_path.empty()){
         // The host filters the analog pedals and steering itself; the machine
         // now carries the filtered latch, so continue the filter from it rather
@@ -1444,19 +1704,53 @@ int main(int argc,char **argv){
             audio_capture_ok=false;
 #endif
         if(!mute&&!headless&&!detached)sound.write(machine.m_audio_out);machine.m_audio_out.clear();
-        uint8_t held[4],scripted[4];input.poll(held);script.apply(frame,scripted);
+        uint8_t held[4],scripted[4];
+#ifdef MODEL2_ORIGINAL
+        const auto &ram=machine.workram();
+        // Mode 22 is the player race after the load and countdown states.
+        const bool racing=ram[0x10a0]==22;
+        const bool manual=ram[0x1464]==1;
+        input.poll(held,racing,manual);
+#else
+        input.poll(held);
+#endif
+        script.apply(frame,scripted);
         machine.m_in0=held[0]&scripted[0];machine.m_in1=held[1]&scripted[1];machine.m_in2=held[2]&scripted[2];machine.m_sw=held[3]&scripted[3];
 #ifdef MODEL2_ORIGINAL
-        const auto pedal=[&](int value,unsigned bit){
-            return std::clamp(value+((machine.m_in2&bit)?-24:18),0x20,0xe0);
-        };
         const int direction=bool(machine.m_in2&1)-bool(machine.m_in2&2);
-        if(direction)steering=std::clamp(steering+direction*10,0x20,0xe0);
-        else steering+=std::clamp(0x80-steering,-16,16);
-        accelerator=pedal(accelerator,4);
-        brake=pedal(brake,8);
+        if(cabinet_steering){
+            const unsigned mode=ram[0x10a0], screen=ram[0x3002], cursor=ram[0x1468];
+            const int steering_menu=mode==18?daytona_panel_steering::live_selector(
+                ram,selector_task_count,[&](uint32_t address){return machine.peek32(address);}):0;
+            const unsigned panel=unsigned(~machine.m_in2)&3;
+            const int input_adc=steering;
+            // Keep the course wheel position through the pre-transmission animation.
+            // The transmission screen then starts from its own guest cursor.
+            if(mode!=18||steering_menu)
+                steering=panel_steering.apply(steering,direction,steering_menu,panel==3,cursor);
+            if(steering_log&&(mode==18||last_logged_selection_mode)){
+                const auto state=panel_steering.debounce();
+                std::fprintf(steering_log.get(),
+                    "ACM_STEER tick=%llu panel=%u dir=%d adc_in=%d adc_out=%d guest=%u,%u screen=%u selected=%u cursor=%u mode=%u phase=%u choice=%d held=%d repeat=%d centered=%d opposite=%d live=%d tx=%u\n",
+                    (unsigned long long)(frame+1),panel,direction,input_adc,steering,
+                    unsigned(ram[0x1000]),unsigned(ram[0x1020]),screen,
+                    unsigned(ram[0x1460]),cursor,mode,unsigned(ram[0x10a9]),
+                    state.choice,state.held,state.repeat,state.centered,state.opposite,steering_menu,unsigned(ram[0x1464]));
+            }
+            last_logged_selection_mode=mode==18;
+        }else steering=daytona_panel_steering::legacy(steering,direction);
+        panel_pedals.update(accelerator,brake,!(machine.m_in2&4),!(machine.m_in2&8),
+                            cabinet_steering&&racing);
         machine.m_driving_analog={uint8_t(steering),uint8_t(accelerator),uint8_t(brake)};
+        if(cabinet_steering&&racing&&!manual)machine.m_driving_gear=0;
         for(unsigned gear=0;gear<=4;++gear)if(!(machine.m_sw&(1<<gear)))machine.m_driving_gear=gear;
+        if(cabinet_steering&&!racing)machine.m_driving_gear=0;
+        if(steering_log&&machine.m_driving_gear!=last_logged_gear){
+            std::fprintf(steering_log.get(),"ACM_GEAR tick=%llu mode=%u manual=%u gear=%u sw=%02x\n",
+                (unsigned long long)(frame+1),unsigned(ram[0x10a0]),unsigned(manual),
+                unsigned(machine.m_driving_gear),unsigned(machine.m_sw));
+            last_logged_gear=machine.m_driving_gear;
+        }
 #endif
         last_input_frame=frame+1;
         last_input_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now().time_since_epoch()).count();
@@ -1473,6 +1767,8 @@ int main(int argc,char **argv){
         const int64_t frame_input_ns=(last_input_frame==f)?last_input_ns:0;
         auto phase=clock::now();
         const auto frame_start=phase;
+        audio_telemetry.begin(unsigned(f+1),frame_start);
+        unsigned audio_activity=0;
         if(sim_gap_trace){gap_row=sim_gap_row{};gap_row.tick=(long long)f+1;gap_row.fs=since(frame_start,gap_origin);}
         bool waited_for_worker=false;
         auto mark=[&](int i){auto now=clock::now();phase_ms[i]+=std::chrono::duration<double,std::milli>(now-phase).count();phase=now;};
@@ -1622,7 +1918,18 @@ int main(int argc,char **argv){
         const bool skip_draw=!(capture_tick||frame_capture)&&(skip_for_deadline||
             (reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count));
 #else
-        const bool skip_draw=reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count&&!(capture_tick||frame_capture);
+        const auto draw_start=clock::now();
+        // The stock LCD helper reports the measured panel period plus its
+        // scanout phase correction. Sample it once for this tick.
+        const auto stock_period=stock_fixed_pacing&&vf2_display_pace_period_ns?
+            std::chrono::nanoseconds(vf2_display_pace_period_ns()):acm_frame_deadline::period;
+        const auto deadline=next_tick+stock_period;
+        const bool can_skip=auto_skip&&have_presented_inputs&&!capture_tick&&!frame_capture;
+        const bool deadline_skip=frame_deadline.skip(draw_start,deadline,can_skip,stock_period);
+        const bool skip_draw=deadline_skip||
+            (reduced_cadence&&(f%draw_period)*draw_count%draw_period>=draw_count&&!(capture_tick||frame_capture));
+        if(stock_fixed_pacing)
+            frame_deadline.simulated(std::chrono::nanoseconds(simulation_ns),draw_start-deadline);
 #endif
         int r165_gate=-1,r165_course=-1,r165_mode=-1;
         std::chrono::nanoseconds r165_self{};
@@ -1832,6 +2139,7 @@ int main(int argc,char **argv){
                 if(timing.enabled)timing.fence(2,gpu_queue.pending_status());
                 if(!gpu_queue.drain(gpu_slot,1,f)){std::fprintf(stderr,"Queued renderer drain failed\n");return 1;}
                 timing.mark(render_timing::prior_gpu);
+                audio_activity|=acm_audio_telemetry::upload;
                 if(canvas_ready&&!tile_gpu->upload()){std::fprintf(stderr,"Queued renderer upload failed\n");return 1;}
                 timing.mark(render_timing::tile_upload);
             }
@@ -1852,13 +2160,17 @@ int main(int argc,char **argv){
         // staged tiles are still uploaded: the staging ring is one frame deep,
         // and paint() is what draws them, not upload().
         if(render_repeat&&canvas_ready&&queued_gpu){
+            audio_activity|=acm_audio_telemetry::upload;
             if(!gpu_queue.drain(gpu_slot,2,f)||!tile_gpu->upload())return 1;
         }
         if(render_repeat)canvas_drawn=true;
         if(separate&&canvas_ready&&!canvas_drawn){
+            audio_activity|=acm_audio_telemetry::upload;
             if(queued_gpu&&(!gpu_queue.drain(gpu_slot,3,f)||!tile_gpu->upload()))return 1;
             next_simulation();uintptr_t target=reinterpret_cast<uintptr_t>(gpu->target_handle(gpu_slot));
-            if(!tile_gpu->paint(0,target,true,true)||!tile_gpu->paint(1,target,true,false)||!tile_gpu->paint(2,target,true,false)){std::fprintf(stderr,"Tile canvas failed\n");return 1;}
+            const bool painted=compact_canvas_pass?tile_gpu->paint_canvas(target):
+                (tile_gpu->paint(0,target,true,true)&&tile_gpu->paint(1,target,true,false)&&tile_gpu->paint(2,target,true,false));
+            if(!painted){std::fprintf(stderr,"Tile canvas failed\n");return 1;}
             canvas_drawn=true;canvas_slot=gpu_slot;
         }
         mark(1);
@@ -1896,6 +2208,7 @@ int main(int argc,char **argv){
         timing.mark(render_timing::flush);
         if(capture_tick||frame_capture){
             std::vector<uint32_t> px(size_t(egl.width)*egl.height);std::vector<uint8_t> bytes(px.size()*4);
+            audio_activity|=acm_audio_telemetry::readback;
             glReadPixels(0,0,egl.width,egl.height,GL_RGBA,GL_UNSIGNED_BYTE,bytes.data());
             for(int y=0;y<egl.height;y++)for(int x=0;x<egl.width;x++){auto p=&bytes[(size_t(egl.height-1-y)*egl.width+x)*4];px[size_t(y)*egl.width+x]=0xff000000u|(uint32_t(p[0])<<16)|(uint32_t(p[1])<<8)|p[2];}
             if(capture_tick)capture_pixels=px;
@@ -1946,6 +2259,7 @@ int main(int argc,char **argv){
                 }
                 r165_self=clock::now()-now;
                 r165_total_warmed+=r165_cursor-first;
+                if(r165_cursor>first)audio_activity|=acm_audio_telemetry::preload;
                 if(r165_trace&&r165_cursor>first)
                     std::fprintf(stderr,"R165WARM %llu %zu %.6f\n",(unsigned long long)(f+1),
                                  r165_cursor-first,double(r165_self.count())/1e6);
@@ -1966,8 +2280,8 @@ int main(int argc,char **argv){
         bool resynced=false;
         if(!uncapped&&!headless){
 #ifndef MODEL2_ORIGINAL
-            const auto pace_period=vf2_display_pace_period_ns
-                ?std::chrono::nanoseconds(vf2_display_pace_period_ns()):tick_period;
+            const auto pace_period=stock_fixed_pacing?stock_period:
+                (vf2_display_pace_period_ns?std::chrono::nanoseconds(vf2_display_pace_period_ns()):tick_period);
             next_tick+=pace_period;
 #else
             next_tick+=tick_period;
@@ -1979,6 +2293,9 @@ int main(int argc,char **argv){
                 while(clock::now()<present_target){}
             }else std::this_thread::sleep_until(present_target);
             const auto now=clock::now();            if(frame_trace_path)sleep_end_ns=since(now,began);
+#ifndef MODEL2_ORIGINAL
+            if(!stock_fixed_pacing)
+#endif
             if(now-next_tick>std::chrono::milliseconds(100)){next_tick=now;resynced=true;}
         }
         if(present_at_tick&&!headless&&!simulation_only&&!skip_draw){
@@ -1988,6 +2305,23 @@ int main(int argc,char **argv){
             ++presented;swapped=clock::now();timing.mark(render_timing::swap);
             if(sim_gap_trace)gap_row.sw=since(swapped,gap_origin);
         }
+#ifndef MODEL2_ORIGINAL
+        if(stock_fixed_pacing&&f==first_frame){
+            // Shader/atlas startup belongs to the launch, before the first
+            // picture. Anchor once and preserve the clock during gameplay.
+            next_tick=clock::now();
+            stock_clock_began=next_tick-acm_frame_deadline::period;
+            window_began=stock_clock_began;
+            frame_deadline.reset_window();
+        }
+#endif
+#ifndef MODEL2_ORIGINAL
+        if(stock_fixed_pacing&&frame_deadline.stalled()){
+            next_tick=clock::now();
+            resynced=true;
+        }
+#endif
+        audio_telemetry.end(swapped,simulation_ns,audio_activity);
         if(r15_probe&&swapped!=clock::time_point{}){
             gpu_queue.note_swap(f,std::chrono::duration_cast<std::chrono::nanoseconds>(swapped.time_since_epoch()).count());
             std::fprintf(stderr,"R15 frame f=%llu cpu_us=%.1f\n",(unsigned long long)f,double(thread_cpu_ns()-probe_cpu_start)/1000.0);
@@ -2006,10 +2340,31 @@ int main(int argc,char **argv){
             std::fprintf(stderr,"SIMGAP %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld %lld\n",
                 gap_row.tick,gap_row.fs,gap_row.ss,gap_row.se,gap_row.jn,gap_row.ps,gap_row.pe,gap_row.cs,gap_row.ce,gap_row.nx,gap_row.sw);
         if(sample_each_frame)cpu_samples.dump_window(f+1);
-        if(f%report_every==report_every-1){
+#ifndef MODEL2_ORIGINAL
+        const auto report_frame=stock_fixed_pacing?f-first_frame:f;
+#else
+        const auto report_frame=f;
+#endif
+        if(report_frame%report_every==report_every-1){
             auto now=clock::now();rusage usage{};getrusage(RUSAGE_SELF,&usage);
-            double elapsed=std::chrono::duration<double>(now-began).count(),window=std::chrono::duration<double>(now-window_began).count();
-            std::fprintf(stderr,"Frame %llu; %.2f fps average, %.2f recent; peak RSS %ld KiB; ms/frame CPU %.2f render %.2f sync %.2f composite %.2f swap %.2f audio/input/pace %.2f\n",(unsigned long long)(f+1),(f+1)/elapsed,report_every/window,usage.ru_maxrss,phase_ms[0]/report_every,phase_ms[1]/report_every,phase_ms[2]/report_every,phase_ms[3]/report_every,phase_ms[4]/report_every,phase_ms[5]/report_every);
+#ifndef MODEL2_ORIGINAL
+            const auto report_start=stock_fixed_pacing?stock_clock_began:began;
+#else
+            const auto report_start=began;
+#endif
+            double elapsed=std::chrono::duration<double>(now-report_start).count(),window=std::chrono::duration<double>(now-window_began).count();
+            std::fprintf(stderr,"Frame %llu; %.2f fps average, %.2f recent; peak RSS %ld KiB; ms/frame CPU %.2f render %.2f sync %.2f composite %.2f swap %.2f audio/input/pace %.2f",(unsigned long long)(f+1),(f-first_frame+1)/elapsed,report_every/window,usage.ru_maxrss,phase_ms[0]/report_every,phase_ms[1]/report_every,phase_ms[2]/report_every,phase_ms[3]/report_every,phase_ms[4]/report_every,phase_ms[5]/report_every);
+#ifndef MODEL2_ORIGINAL
+            if(stock_fixed_pacing){
+                const auto ms=[](auto t){return std::chrono::duration<double,std::milli>(t).count();};
+                std::fprintf(stderr,"; lag_ms %.2f worst_lag_ms %.2f skipped %u max_consecutive %u rebases %u worst_sim_ms %.2f target %dx%d",
+                    std::max(0.0,ms(now-next_tick)),ms(frame_deadline.worst_lag),frame_deadline.skipped,
+                    frame_deadline.max_consecutive,frame_deadline.rebases,ms(frame_deadline.worst_sim),
+                    vf2_render_target_size().w,vf2_render_target_size().h);
+                frame_deadline.reset_window();
+            }
+#endif
+            std::fputc('\n',stderr);
             std::fill(phase_ms,phase_ms+6,0);window_began=now;
             cpu_samples.dump(f+1);
             if(g_rom_residency)machine.rom_residency_report();
@@ -2151,7 +2506,23 @@ if(frames&&machine.sound_scsp_updates())std::fprintf(stderr,"Sound board: 68000 
             if(!captured)std::fprintf(stderr,"Capture failed: %s\n",capture.c_str());
             std::vector<uint32_t>().swap(capture_pixels);
         }
-        std::string error;if(!acm_checkpoint::save(machine,save_state_path,error)){std::fprintf(stderr,"%s\n",error.c_str());return 1;}
+        std::string error;
+        std::string output=save_state_path;
+        if(slot_record){
+            output+=".tmp.XXXXXX";
+            const int fd=mkstemp(output.data());
+            if(fd<0){std::perror("Create temporary slot checkpoint");return 1;}
+            close(fd);
+        }
+        const bool saved=slot_record?
+            acm_slot_checkpoint::save(machine,detached->sound_board(),output,error):
+            acm_checkpoint::save(machine,output,error);
+        if(!saved||
+                (slot_record&&std::rename(output.c_str(),save_state_path.c_str())!=0)){
+            if(slot_record)std::remove(output.c_str());
+            std::fprintf(stderr,"%s\n",error.empty()?"Checkpoint publish failed":error.c_str());
+            return 1;
+        }
         std::fprintf(stderr,"Checkpoint saved: %s (game frame %llu)\n",save_state_path.c_str(),(unsigned long long)machine.frame_number());
     }
     if(!capture_pixels.empty()){captured=write_png(capture.c_str(),capture_pixels.data(),egl.width,egl.height);if(!captured)std::fprintf(stderr,"Capture failed: %s\n",capture.c_str());}

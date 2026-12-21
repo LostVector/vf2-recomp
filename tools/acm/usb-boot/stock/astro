@@ -13,9 +13,8 @@
 # stops the menu (and its heartbeat/overcurrent watchers) before it starts VF2,
 # then restarts the stock menu when VF2 exits.
 #
-# The request carries the stock argv minus `-d <fd>`: that descriptor belongs to
-# this process and is meaningless once the menu is gone. The supervisor starts
-# VF2 at the standalone settings that worked.
+# The request carries the overlay title and optional zero-based resume slot.
+# The stock display descriptor belongs to the menu and is never forwarded.
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin:$PATH
 export PATH
@@ -41,59 +40,36 @@ say() {
 say "dispatcher start argv=$*"
 
 rom=
+slot=
 prev=
 for a in "$@"; do
     [ "$prev" = "-b" ] && rom=$a
+    [ "$prev" = "-s" ] && slot=$a
     prev=$a
 done
 
 say "launch rom=${rom:-?} argv=$*"
 
-case "$rom" in
-[Vv][Ff]2)
-    # Drop -d and its value. Keep everything else; the supervisor passes the
-    # line back to the frontend unquoted, so this assumes the stock values
-    # (lcd/hdmi, none, numbers) contain no whitespace.
-    req_args=
-    skip=
-    for a in "$@"; do
-        if [ "$skip" = 1 ]; then
-            skip=
-            continue
-        fi
-        case "$a" in
-        -d) skip=1 ;;
-        *) req_args="$req_args $a" ;;
-        esac
-    done
-    req_args=${req_args# }
-
+if [ -r /usr/astro/vf2/overlay-games.sh ] &&
+        . /usr/astro/vf2/overlay-games.sh && overlay_game "$rom"; then
+    case "$slot" in
+        ''|0|1) ;;
+        *) say "invalid save slot $slot, starting New Game"; slot= ;;
+    esac
     tmp="$st/.vf2-request.$$"
-    if printf '%s\n' "$req_args" >"$tmp" 2>/dev/null &&
-            mv "$tmp" "$req" 2>/dev/null; then
-        say "request written argv=$req_args"
+    if printf '%s %s\n' "$overlay_name" "$slot" >"$tmp" && mv "$tmp" "$req"; then
+        say "request $overlay_name slot=${slot:-new}"
     else
-        rm -f "$tmp" 2>/dev/null
-        say "request write FAILED; leaving the menu in place"
+        rm -f "$tmp"
+        say "request write failed"
         exit 0
     fi
-
-    # The supervisor acknowledges only after the menu is dead, so this script
-    # can stay alive (as an orphan) long enough for the screen to be handed
-    # over without the menu drawing over VF2. Give up after 5 s; the supervisor
-    # owns the launch either way.
     i=0
     while [ ! -e "$ack" ] && [ "$i" -lt 50 ]; do
         sleep 0.1
         i=$((i + 1))
     done
-    if [ -e "$ack" ]; then
-        say "supervisor acknowledged; dispatcher done"
-    else
-        say "no supervisor acknowledgement after 5 s"
-    fi
     exit 0
-    ;;
-esac
+fi
 
 exec /usr/astro/astro.real "$@"

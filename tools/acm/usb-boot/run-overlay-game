@@ -21,7 +21,7 @@ shift
 savedir="/mnt/vf2/vf2/savedata/$overlay_name"
 slot_dir=
 if [ "$(readlink "/usr/astro/savedata/$overlay_name")" = "$savedir" ] &&
-        [ -d "$savedir" ] && [ -w "$savedir" ]; then
+        [ -d "$savedir" ] && [ -n "$(overlay_usb_device)" ]; then
     slot_dir=$savedir
 fi
 case "${ACM_DE_RETRY:-0}:${ACM_RESUME_SLOT:-}" in

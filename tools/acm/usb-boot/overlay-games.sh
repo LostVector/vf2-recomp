@@ -32,15 +32,91 @@ overlay_menu_gain() {
 }
 
 
+# The FAT filesystem is shared by both games and mounted read-only while idle.
+# Match the game's flock and the bridge init's remount/write/sync/remount order.
+overlay_usb_device() {
+    awk '$2 == "/mnt/vf2" && $3 == "vfat" { print $1; exit }' /proc/mounts
+}
+
+overlay_usb_is_ro() {
+    awk '$2 == "/mnt/vf2" && $3 == "vfat" && $4 ~ /(^|,)ro(,|$)/ { found=1 }
+         END { exit !found }' /proc/mounts
+}
+
+overlay_usb_remount() {
+    local mode="$1" device="$2" flags
+    flags=$(awk '$2 == "/mnt/vf2" && $3 == "vfat" {
+        n=split($4,opts,",")
+        for(i=1;i<=n;i++)
+            if(opts[i] ~ /^(nosuid|nodev|noexec|sync|dirsync|noatime|nodiratime|relatime|strictatime)$/)
+                printf ",%s", opts[i]
+        exit
+    }' /proc/mounts)
+    mount -o "remount,$mode$flags" "$device" /mnt/vf2
+}
+
+overlay_usb_restore_ro() {
+    local device="$1" attempt synced=0
+    overlay_usb_is_ro && return 0
+    sync || synced=1
+    for attempt in 1 2 3; do
+        if overlay_usb_remount ro "$device" && overlay_usb_is_ro; then return "$synced"; fi
+    done
+    return 1
+}
+
+overlay_usb_log() {
+    awk -v begin="$1" -v end="$2" -v op="$3" -v rc="$4" \
+        'BEGIN { printf "USB_WRITE operation=%s duration_ms=%.0f rc=%s\n", op, (end-begin)*1000, rc }' >&2
+}
+
+overlay_usb_write() (
+    local device operation="$1" started ended status=0
+    shift
+    device=$(overlay_usb_device)
+    [ -n "$device" ] || return 1
+    flock -n -x 9 || return 1
+    read -r started _ </proc/uptime || started=0
+    trap 'status=$?; trap "" HUP INT TERM
+        overlay_usb_restore_ro "$device" || status=1
+        read -r ended _ </proc/uptime || ended="$started"
+        overlay_usb_log "$started" "$ended" "$operation" "$status"
+        exit "$status"' EXIT
+    trap 'exit 143' HUP INT TERM
+    overlay_usb_remount rw "$device" || return 1
+    overlay_usb_is_ro && return 1
+    "$@"
+) 9>/tmp/vf2-usb-write.lock
+
+overlay_usb_close_interrupted_write() (
+    local device
+    device=$(overlay_usb_device)
+    [ -n "$device" ] || return 0
+    flock -n -x 9 || return 1
+    overlay_usb_restore_ro "$device"
+) 9>/tmp/vf2-usb-write.lock
+
 # A game can die between publishing the thumbnail and replacing the BIN.
 # Recover while no one is running the title or displaying its stock cards.
 overlay_recover_slots() {
+    local dir="$1" slot
+    [ -d "$dir" ] || return 0
+    for slot in 0 1; do
+        if [ -e "$dir/000$slot.transaction" ] || [ -e "$dir/000$slot.next.bin" ] ||
+                [ -e "$dir/000$slot.next.png" ] || [ -e "$dir/000$slot.prev.png" ] ||
+                [ -e "$dir/000$slot.old-png" ]; then
+            overlay_usb_write recovery overlay_recover_pending_slots "$dir"
+            return $?
+        fi
+    done
+}
+
+overlay_recover_pending_slots() {
     local dir="$1" slot stem
     [ -d "$dir" ] || return 0
     for slot in 0 1; do
         stem="$dir/000$slot"
-        [ -e "$stem.transaction" ] || continue
-        if [ -e "$stem.next.bin" ]; then
+        if [ -e "$stem.transaction" ] && [ -e "$stem.next.bin" ]; then
             if [ -e "$stem.prev.png" ]; then
                 mv -f "$stem.prev.png" "$stem.png" || return 1
             elif [ ! -e "$stem.old-png" ]; then

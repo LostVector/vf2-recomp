@@ -15,6 +15,7 @@
 #include "acm_slot_checkpoint.h"
 #include "acm_pause_screen.h"
 #include "acm_save_pair.h"
+#include "acm_usb_save.h"
 #ifndef MODEL2_ORIGINAL
 #include "acm_frame_deadline.h"
 #endif
@@ -2524,14 +2525,16 @@ int main(int argc,char **argv){
                         const auto action=menu.update(input.menu_buttons);
                         if(action==acm_pause_screen::action::resume)break;
                         if(action==acm_pause_screen::action::save){
-                            const bool saved=!save_dir.empty()&&acm_save_pair::publish(save_dir,stem(menu.slot),
-                                [&](const std::string &path){return write_png(path.c_str(),thumbnail.data(),thumb_w,thumb_h);},
-                                [&](const std::string &path){
-                                    std::string error;
-                                    const bool ok=acm_slot_checkpoint::save(machine,detached->sound_board(),path,error);
-                                    if(!ok)std::fprintf(stderr,"Pause slot save: %s\n",error.c_str());
-                                    return ok;
-                                });
+                            const bool saved=!save_dir.empty()&&!stopping&&acm_usb_save::publish(save_dir,[&]{
+                                return acm_save_pair::publish(save_dir,stem(menu.slot),
+                                    [&](const std::string &path){return write_png(path.c_str(),thumbnail.data(),thumb_w,thumb_h);},
+                                    [&](const std::string &path){
+                                        std::string error;
+                                        const bool ok=acm_slot_checkpoint::save(machine,detached->sound_board(),path,error);
+                                        if(!ok)std::fprintf(stderr,"Pause slot save: %s\n",error.c_str());
+                                        return ok;
+                                    });
+                            });
                             if(saved)menu.slots[menu.slot]=true;
                             menu.message=saved?"GAME SAVED":"SAVE FAILED";
                         }

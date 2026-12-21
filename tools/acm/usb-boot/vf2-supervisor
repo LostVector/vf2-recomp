@@ -86,43 +86,26 @@ mark() {
     printf '' >"$1" 2>/dev/null
 }
 
-# One appended line on the stick, the same /boot-first form the bridge init
-# uses. /boot is normally rw in the stock root; remount only if a write fails.
-flush_to_stick() {
-    for target in /boot /mnt/vf2; do
-        [ -d "$target" ] || continue
-        if echo "$1" >>"$target/vf2-boot.log" 2>/dev/null; then
-            sync
-            return 0
-        fi
-        mount -o remount,rw /dev/sda1 "$target" 2>/dev/null
-        if echo "$1" >>"$target/vf2-boot.log" 2>/dev/null; then
-            sync
-            mount -o remount,ro /dev/sda1 "$target" 2>/dev/null
-            return 0
-        fi
-    done
-    return 1
+# Both paths name the same stick on a USB boot. Serialize supervisor logs
+# with save publication so their remounts cannot interrupt a transaction.
+append_stick_log() {
+    printf '%s\n' "$1" >>/mnt/vf2/vf2-boot.log
 }
 
-# Copy the whole supervisor log to the stick. The one-line transition records
-# stay in vf2-boot.log; this file is overwritten at each snapshot so it always
-# holds the latest state.
+flush_to_stick() {
+    if [ -n "$(overlay_usb_device)" ]; then
+        overlay_usb_write log append_stick_log "$1"
+    else
+        printf '%s\n' "$1" >>/boot/vf2-boot.log 2>/dev/null && sync
+    fi
+}
+
 flush_log_copy() {
-    for target in /boot /mnt/vf2; do
-        [ -d "$target" ] || continue
-        if cp "$log" "$target/vf2-supervisor.log" 2>/dev/null; then
-            sync
-            return 0
-        fi
-        mount -o remount,rw /dev/sda1 "$target" 2>/dev/null
-        if cp "$log" "$target/vf2-supervisor.log" 2>/dev/null; then
-            sync
-            mount -o remount,ro /dev/sda1 "$target" 2>/dev/null
-            return 0
-        fi
-    done
-    return 1
+    if [ -n "$(overlay_usb_device)" ]; then
+        overlay_usb_write log cp "$log" /mnt/vf2/vf2-supervisor.log
+    else
+        cp "$log" /boot/vf2-supervisor.log 2>/dev/null && sync
+    fi
 }
 
 # PIDs of the stock display daemon. Exact match, so disptrans-cli and the
@@ -302,10 +285,11 @@ start_watchers() {
 mount_overlay_saves() {
     local native=/usr/games/save usb=/mnt/vf2/vf2/savedata title added=
     local upper="$st/savedata-native" lower="$st/savedata-usb"
-    if awk '$2 == "/mnt/vf2" { found=1 } END { exit !found }' /proc/mounts &&
-            [ -d /mnt/vf2/vf2/runtime ]; then
-        mkdir -p "$usb/VF2" "$usb/DAYTONA" ||
-            say "USB save directories could not be initialized"
+    if [ -n "$(overlay_usb_device)" ] && [ -d /mnt/vf2/vf2/runtime ]; then
+        if [ ! -d "$usb/VF2" ] || [ ! -d "$usb/DAYTONA" ]; then
+            overlay_usb_write mkdir mkdir -p "$usb/VF2" "$usb/DAYTONA" ||
+                say "USB save directories could not be initialized"
+        fi
     fi
     [ -d "$usb" ] || return 0
     if awk -v path="$native" '$2 == path && $3 == "overlayfs" { found=1 } END { exit !found }' /proc/mounts; then
@@ -466,6 +450,7 @@ power_check() {
         GAME|SWITCH|BOOT|RESTORE)
             say "power in $state: supervisor owns the shutdown"
             stop_overlay || say "restore verification failed before shutdown"
+            overlay_usb_close_interrupted_write || say "USB read-only restore failed before shutdown"
             vf2_pid=
             state=SHUTDOWN
             /usr/bin/astro-shutdown
@@ -496,7 +481,11 @@ start_power
 
 # The menu is the reason this process exists; start it even if the power
 # watcher could not be set up.
-mount_overlay_saves
+if overlay_usb_close_interrupted_write; then
+    mount_overlay_saves
+else
+    say "Could not restore read-only USB at supervisor start"
+fi
 start_menu
 
 while :; do
@@ -546,6 +535,11 @@ while :; do
             wait "$vf2_pid" 2>/dev/null
             rc=$?
             vf2_pid=
+            if ! overlay_usb_close_interrupted_write; then
+                say "Could not restore read-only USB after game exit; menu restart deferred"
+                state=RESTORE
+                continue
+            fi
             if [ "$rc" -ge 74 ] && [ "$rc" -le 76 ] &&
                     [ ! -e "$st/overlay-power" ] && wait_restore &&
                     overlay_recover_slots "/mnt/vf2/vf2/savedata/$overlay_name"; then

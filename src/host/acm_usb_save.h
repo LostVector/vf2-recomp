@@ -69,6 +69,11 @@ class write_window {
     }
 
 public:
+    static bool read_only() {
+        struct statvfs state{};
+        return mount_info(state)&&(state.f_flag&ST_RDONLY);
+    }
+
     write_window()=default;
     write_window(const write_window &)=delete;
     write_window &operator=(const write_window &)=delete;

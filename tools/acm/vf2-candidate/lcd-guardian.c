@@ -23,8 +23,8 @@ static int64_t ns(void){
 }
 static unsigned line(void){return dsi[0x2e0/4]&0x1fff;}
 static void pause_scan(void){const struct timespec t={0,50000};nanosleep(&t,0);}
-static int blank(uint32_t expected){
-    int64_t until=ns()+120000000;
+static int blank(uint32_t expected,int64_t budget){
+    int64_t until=ns()+budget;
     while(ns()<until && dsi[TIMING]==expected){
         unsigned l=line();
         // Raw DSI scan counter; lines 805..809 are beyond active video
@@ -96,26 +96,61 @@ static void protect_from_oom(void){
 }
 int main(int argc,char **argv){
     const int verify=argc==2&&!strcmp(argv[1],"verify");
-    if(!verify&&argc!=5)return 2;
+    const int session=argc==7&&!strcmp(argv[1],"on-session");
+    if(!verify&&!session&&argc!=5)return 2;
     if(!verify)protect_from_oom();
     setvbuf(stdout,0,_IONBF,0);
     signal(SIGPIPE,SIG_IGN);
     signal(SIGHUP,finish);signal(SIGINT,finish);signal(SIGTERM,finish);
-    if(!map(!verify)||!check())return 3;
+    if(!map(!verify)){perror("LCD guardian register map");return 3;}
+    if(!check()){fputs("LCD guardian found non-stock display registers\n",stderr);return 3;}
     if(verify)return 0;
-    pid_t pid=(pid_t)strtol(argv[1],0,10);
-    int ready=(int)strtol(argv[2],0,10);
+    pid_t pid=(pid_t)strtol(argv[session?2:1],0,10);
+    int ready=session?-1:(int)strtol(argv[2],0,10);
     struct stat lease;
-    if(pid<=1||ready<3||!alive(pid)||stat(argv[3],&lease))return 4;
-    if(!freopen(argv[4],"w",stdout))return 5;
-    if(stop||!blank(SAVED)||!alive(pid)||stop||dsi[TIMING]!=SAVED)return 6;
+    if(pid<=1||(!session&&ready<3)||!alive(pid)){
+        fputs("LCD guardian has no live game or valid acknowledgement fd\n",stderr);
+        return 4;
+    }
+    if(stat(argv[3],&lease)){perror("LCD guardian lease");return 4;}
+    if(!freopen(argv[4],"w",stdout)){perror("LCD guardian receipt");return 5;}
+    if(session){
+        const int64_t deadline=ns()+30000000000ll;
+        const struct timespec interval={0,2000000};
+        while(access(argv[5],F_OK)!=0){
+            if(stop||!alive(pid))return 0;
+            if(ns()>=deadline){
+                fputs("LCD guardian timed out waiting for the first swap\n",stderr);
+                return 6;
+            }
+            nanosleep(&interval,NULL);
+        }
+        if(!check()){
+            fputs("LCD guardian found non-stock registers at the first swap\n",stderr);
+            return 6;
+        }
+    }
+    if(stop||!blank(SAVED,500000000)||!alive(pid)||stop||dsi[TIMING]!=SAVED){
+        fprintf(stderr,"LCD guardian could not switch in stock blank: line=%u timing=%08x stop=%d live=%d\n",
+            line(),dsi[TIMING],(int)stop,alive(pid));
+        return 6;
+    }
     int64_t start=ns(),last=start;
     dsi[TIMING]=TRIAL;
     __sync_synchronize();
     int good=dsi[TIMING]==TRIAL;
     printf("APPLY %08x at %lld pid %ld\n",dsi[TIMING],(long long)start,(long)pid);
-    if(good)good=write(ready,"1",1)==1;
-    close(ready);
+    if(session){
+        if(good){
+            int fd=open(argv[6],O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+            good=fd>=0;
+            if(!good)perror("LCD guardian acknowledgement");
+            else close(fd);
+        }
+    }else{
+        if(good)good=write(ready,"1",1)==1;
+        close(ready);
+    }
     const struct timespec poll_interval={0,100000000};
     const char *reason="fault";
     while(good){
@@ -130,7 +165,7 @@ int main(int argc,char **argv){
         if(ns()-last>=30000000000ll){reason="lease timeout";break;}
         nanosleep(&poll_interval,0);
     }
-    int vblank=blank(TRIAL);
+    int vblank=blank(TRIAL,120000000);
     if(dsi[TIMING]==TRIAL)dsi[TIMING]=SAVED;
     __sync_synchronize();
     printf("RESTORE %08x at %lld blank=%d reason=%s\n",dsi[TIMING],(long long)ns(),vblank,reason);

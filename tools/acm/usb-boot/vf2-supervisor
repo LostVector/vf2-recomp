@@ -355,7 +355,7 @@ start_power() {
 
 start_overlay() {
     game_log_start=$(wc -l </tmp/.game.log 2>/dev/null) || game_log_start=0
-    rm -f "$st/overlay-exit" "$st/overlay-power" "$st/daytona-steering.log" "$st/audio-dropouts.log"
+    rm -f "$st/overlay-exit" "$st/overlay-power" "$st/daytona-steering.log" "$st/audio-dropouts.log" "$st/lcd-timing-retry"
     ACM_RESUME_SLOT="$resume_slot" ACM_STOCK_GAIN="$menu_gain" ACM_STEER_RECEIPT="$st/daytona-steering.log" "$rt/run-overlay-game" "$overlay_name" >>/tmp/.game.log 2>&1 &
     vf2_pid=$!
     state=GAME
@@ -404,7 +404,10 @@ log_overlay_exit() {
         [ "$1" -le 128 ] || signal=$(("$1" - 128))
         say "$overlay_name exit rc=$1 signal=$signal cause=launcher-failure"
     fi
-    if [ "$overlay_name" = VF2 ]; then
+    if [ "$1" -ne 0 ]; then
+        say "--- failed launch log ---"
+        tail -n "+$((game_log_start + 1))" /tmp/.game.log >>"$log"
+    elif [ "$overlay_name" = VF2 ]; then
         tail -n "+$((game_log_start + 1))" /tmp/.game.log |
             grep '^Frame .*; lag_ms ' >>"$log" && flush_log_copy
     fi
@@ -531,6 +534,10 @@ while :; do
         fi
         ;;
     GAME)
+        if [ -s "$st/lcd-timing-retry" ]; then
+            read -r lcd_retry <"$st/lcd-timing-retry" && say "$lcd_retry"
+            rm -f "$st/lcd-timing-retry"
+        fi
         if ! alive "$vf2_pid"; then
             wait "$vf2_pid" 2>/dev/null
             rc=$?

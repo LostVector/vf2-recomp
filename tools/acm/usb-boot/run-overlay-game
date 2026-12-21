@@ -24,8 +24,8 @@ if [ "$(readlink "/usr/astro/savedata/$overlay_name")" = "$savedir" ] &&
         [ -d "$savedir" ] && [ -n "$(overlay_usb_device)" ]; then
     slot_dir=$savedir
 fi
-case "${ACM_DE_RETRY:-0}:${ACM_RESUME_SLOT:-}" in
-    0:0|0:1)
+case "${ACM_LCD_RETRY:-0}:${ACM_DE_RETRY:-0}:${ACM_RESUME_SLOT:-}" in
+    0:0:0|0:0:1)
         checkpoint="$savedir/000${ACM_RESUME_SLOT}.bin"
         if [ -n "$slot_dir" ] && [ -s "$checkpoint" ]; then
             set -- --resume-slot "$checkpoint" "$@"
@@ -36,6 +36,10 @@ case "${ACM_DE_RETRY:-0}:${ACM_RESUME_SLOT:-}" in
 esac
 presentation=57.52
 interval=0
+if [ "${ACM_LCD_RETRY:-0}" = 1 ] && [ "$overlay_name" = VF2 ]; then
+    presentation=60
+    interval=1
+fi
 [ -r "$roms/$overlay_rom" ] || { echo "Missing ROM: $roms/$overlay_rom" >&2; exit 64; }
 "$bb" mkdir -p "$st"
 for arg in "$@"; do
@@ -60,6 +64,7 @@ qos_rc=0
 game=
 watch=
 qos=
+lcd=
 bw=
 bw_receipts=
 de_guard=
@@ -194,8 +199,11 @@ cleanup() {
         done
     fi
     if [ -n "$qos" ]; then wait "$qos" || { qos_rc=$?; cleanup_failure mbus-guardian "$qos_rc"; }; fi
+    if [ -n "$lcd" ]; then
+        wait "$lcd" || echo "VF2 LCD guardian exited with status $?" >&2
+    fi
     if [ -n "$job" ]; then
-        # The LCD guardian is a child of the game and restores after game death.
+        # Wait for the guardian to finish restoring before handing off the panel.
         for attempt in 1 2 3 4 5 6 7 8 9 10; do
             if "$base/lcd-guardian" verify && "$base/mbus-guardian" verify; then break; fi
             "$bb" sleep 0.2
@@ -227,7 +235,7 @@ cleanup() {
                 "$bb" tail -n 4 "$job/$receipt" >&2 || :
             fi
         done
-        "$bb" rm -f "$job/thermal" "$job/mbus.log" "$job/lcd.log" "$job/lease" "$job/done" "$job/pid" "$job/go" "$job/exit" "$job/audio.log" "$job/bw.csv" "$job/bw-frames.csv" "$job/bw.snapshot" "$job/bw-restore.log" "$job/de.snapshot" "$job/de-scale.log" "$job/de.active"
+        "$bb" rm -f "$job/thermal" "$job/mbus.log" "$job/lcd.log" "$job/lcd.request" "$job/lcd.ready" "$job/lease" "$job/done" "$job/pid" "$job/go" "$job/exit" "$job/audio.log" "$job/bw.csv" "$job/bw-frames.csv" "$job/bw.snapshot" "$job/bw-restore.log" "$job/de.snapshot" "$job/de-scale.log" "$job/de.active"
         "$bb" rmdir "$job" || cleanup_failure job-rmdir "$?"
     fi
     verify || cleanup_failure stock-verify "$?"
@@ -239,6 +247,8 @@ cleanup() {
             "$bb" dmesg | "$bb" grep -Ei "kill(ed)? process $game_pid([[:space:]]|$)" >&2; then
             exit_cause=oom
         fi
+    elif [ "${game_status:-0}" -eq 77 ]; then
+        exit_cause=lcd-startup-failure
     elif [ "${game_status:-0}" -ne 0 ]; then
         exit_cause=game-error
     fi
@@ -257,6 +267,14 @@ cleanup() {
     if [ -n "$ab_logs" ]; then
         printf '%s\n' "$line" >"$ab_logs/$receipt_id-session.log" || :
     fi
+    if [ "$result" -eq 77 ] && [ "$overlay_name" = VF2 ] &&
+        [ "$watch_rc" -eq 0 ] && [ "$qos_rc" -eq 0 ] &&
+        [ ! -e "$st/overlay-power" ] && [ "${ACM_LCD_RETRY:-0}" = 0 ]; then
+        message="VF2 LCD failed to start; retrying with verified stock timing (60 Hz panel)"
+        echo "$message" >&2
+        printf '%s\n' "$message" >"$st/lcd-timing-retry" || :
+        ACM_LCD_RETRY=1 exec "$0" "$overlay_name" "$@"
+    fi
     if [ "$result" -eq 76 ] && [ -n "$de_guard" ] &&
         [ ! -e "$st/overlay-power" ] && [ "${ACM_DE_RETRY:-0}" = 0 ]; then
         ACM_DE_RETRY=1 ACM_DE_RETRY_INDEX="$ab_index" exec "$0" "$overlay_name" "$@"
@@ -269,6 +287,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 "$base/mbus-guardian" verify
+if ! overlay_usb_close_interrupted_write; then
+    echo "$overlay_name cannot start: USB read-only verification failed" >&2
+    exit 67
+fi
 "$base/lcd-guardian" verify
 job=$("$bb" mktemp -d "$st/clock-job.XXXXXX")
 echo "$overlay_name run directory $job" >&2
@@ -366,7 +388,7 @@ done
     export LD_PRELOAD="$base/sim-affinity.so"
     if [ "$interval" = 0 ]; then
         export LD_PRELOAD="$LD_PRELOAD:$base/lcd-pace.so"
-        export R274_GUARDIAN="$base/lcd-guardian" R274_LEASE="$job/lease" R274_RECEIPT="$job/lcd.log"
+        export R274_REQUEST="$job/lcd.request" R274_READY="$job/lcd.ready"
         export R270_EDGE_MONITOR=1 R270_EXPECTED_PRESENTS=0
     fi
     exec "$base/ld-linux-armhf.so.3" --library-path "$libs" \
@@ -375,6 +397,11 @@ done
 game=$!
 game_pid=$game
 printf '%s\n' "$game" > "$job/pid"
+if [ "$overlay_name" = VF2 ] && [ "$interval" = 0 ]; then
+    "$base/lcd-guardian" on-session "$game" "$job/lease" "$job/lcd.log" \
+        "$job/lcd.request" "$job/lcd.ready" &
+    lcd=$!
+fi
 if [ "$overlay_name" = VF2 ]; then
     "$base/mbus-guardian" on-session "$game" "$job/lease" "$job/mbus.log" &
     qos=$!

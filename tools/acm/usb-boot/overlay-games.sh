@@ -67,23 +67,24 @@ overlay_usb_restore_ro() {
 
 overlay_usb_log() {
     awk -v begin="$1" -v end="$2" -v op="$3" -v rc="$4" \
-        'BEGIN { printf "USB_WRITE operation=%s duration_ms=%.0f rc=%s\n", op, (end-begin)*1000, rc }' >&2
+        'BEGIN { printf "USB_WRITE operation=%s duration_ms=%s rc=%s\n", op, (begin!="" && end!="" ? sprintf("%.0f", (end-begin)*1000) : "unknown"), rc }' >&2
 }
 
 overlay_usb_write() (
-    local device operation="$1" started ended status=0
+    # BusyBox ash unwinds function locals before running this subshell's EXIT trap.
+    usb_operation=$1
     shift
-    device=$(overlay_usb_device)
-    [ -n "$device" ] || return 1
+    usb_device=$(overlay_usb_device)
+    [ -n "$usb_device" ] || return 1
     flock -n -x 9 || return 1
-    read -r started _ </proc/uptime || started=0
-    trap 'status=$?; trap "" HUP INT TERM
-        overlay_usb_restore_ro "$device" || status=1
-        read -r ended _ </proc/uptime || ended="$started"
-        overlay_usb_log "$started" "$ended" "$operation" "$status"
-        exit "$status"' EXIT
+    read -r usb_started _ </proc/uptime || usb_started=
+    trap 'usb_status=$?; trap "" HUP INT TERM
+        overlay_usb_restore_ro "$usb_device" || usb_status=1
+        read -r usb_ended _ </proc/uptime || usb_ended=
+        overlay_usb_log "$usb_started" "$usb_ended" "$usb_operation" "$usb_status"
+        exit "$usb_status"' EXIT
     trap 'exit 143' HUP INT TERM
-    overlay_usb_remount rw "$device" || return 1
+    overlay_usb_remount rw "$usb_device" || return 1
     overlay_usb_is_ro && return 1
     "$@"
 ) 9>/tmp/vf2-usb-write.lock

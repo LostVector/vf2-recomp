@@ -194,12 +194,36 @@ static void *monitor_vblank(void *unused){
 }
 
 #include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
+
+static void lcd_start_failed(const char *reason){
+    fprintf(stderr,"R274 display guardian did not arm: %s\n",reason);
+    // The launcher verifies hardware restore before retrying with stock timing.
+    _exit(77);
+}
+
 static void arm_lcd(void){
+    const char *request=getenv("R274_REQUEST"),*ready=getenv("R274_READY");
+    if(request||ready){
+        if(!request||!ready)lcd_start_failed("missing session handshake path");
+        const int fd=open(request,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+        if(fd<0){perror("R274 request LCD timing");lcd_start_failed("cannot request timing");}
+        close(fd);
+        const uint64_t deadline=time_ns(CLOCK_MONOTONIC)+2000000000ull;
+        const struct timespec interval={0,2000000};
+        do {
+            if(access(ready,F_OK)==0)return;
+            nanosleep(&interval,NULL);
+        } while(time_ns(CLOCK_MONOTONIC)<deadline);
+        lcd_start_failed("session did not acknowledge");
+    }
     const char *guardian=getenv("R274_GUARDIAN");
     if(!guardian)return;
     const char *lease=getenv("R274_LEASE"),*receipt=getenv("R274_RECEIPT");
+    if(!lease||!receipt)lcd_start_failed("missing lease or receipt path");
     int gate[2];
-    if(!lease||!receipt||pipe(gate))abort();
+    if(pipe(gate)){perror("R274 acknowledgement pipe");lcd_start_failed("pipe failed");}
     char pid[32],fd[32];
     snprintf(pid,sizeof(pid),"%ld",(long)getpid());
     snprintf(fd,sizeof(fd),"%d",gate[1]);
@@ -207,17 +231,39 @@ static void arm_lcd(void){
     if(child==0){
         close(gate[0]);
         execl(guardian,guardian,pid,fd,lease,receipt,(char*)0);
+        perror("R274 exec guardian");
         _exit(127);
     }
     close(gate[1]);
+    if(child<0){perror("R274 fork guardian");lcd_start_failed("fork failed");}
     struct pollfd p={gate[0],POLLIN,0};
+    const uint64_t deadline=time_ns(CLOCK_MONOTONIC)+2000000000ull;
+    int result;
+    do {
+        const uint64_t now=time_ns(CLOCK_MONOTONIC);
+        const int remaining=now<deadline?(int)((deadline-now+999999)/1000000):0;
+        result=poll(&p,1,remaining);
+    } while(result<0&&errno==EINTR&&time_ns(CLOCK_MONOTONIC)<deadline);
     char ok=0;
-    if(child<0||poll(&p,1,2000)<=0||read(gate[0],&ok,1)!=1||ok!='1'){
-        fprintf(stderr,"R274 display guardian did not arm\n");
-        abort();
-    }
+    ssize_t count=0;
+    if(result>0)do { count=read(gate[0],&ok,1); } while(count<0&&errno==EINTR);
+    if(result<0)perror("R274 poll guardian");
     close(gate[0]);
+    if(result>0&&count==1&&ok=='1')return;
+    // The independent guardian restores registers and releases its lease when
+    // this process exits. The launcher waits for stock verification.
+    if(result==0)lcd_start_failed("acknowledgement timed out");
+    if(result<0)lcd_start_failed("acknowledgement poll failed");
+    if(count==0){
+        int status;
+        const pid_t waited=waitpid(child,&status,WNOHANG);
+        if(waited==child&&WIFEXITED(status))
+            fprintf(stderr,"R274 display guardian exit status %d\n",WEXITSTATUS(status));
+        lcd_start_failed("guardian closed the acknowledgement pipe");
+    }
+    lcd_start_failed("invalid acknowledgement");
 }
+
 int vf2_display_pace_period_ns(void){
     pace_period_ns=atomic_load_explicit(&lcd_period_ns,memory_order_relaxed);
     pace_error_ns=atomic_exchange_explicit(&pan_phase_ns,INT_MAX,memory_order_relaxed);
@@ -239,7 +285,7 @@ unsigned eglSwapBuffers(void *display,void *surface){
     }
     if(monitor_error){
         fprintf(stderr,"R276 passive scanline monitor failed: %d\n",monitor_error);
-        abort();
+        lcd_start_failed("scanline monitor failed");
     }
     pending.pace_period=pace_period_ns;
     pending.pace_error=pace_error_ns;

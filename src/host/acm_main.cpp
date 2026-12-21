@@ -282,7 +282,7 @@ public:
             }
         }
         fds.push_back({fd});}}}
-    bool pause_enabled=false, menu_poll=false, pause_request=false, pause_rearm=false;
+    bool pause_enabled=false, menu_poll=false, pause_request=false;
     // Keys still held when the pause menu closed; each is ignored until released.
     bool rearm_held[KEY_MAX+1]={};
     unsigned menu_buttons=0;
@@ -317,7 +317,7 @@ public:
                 if(event.type!=EV_KEY||event.code>KEY_MAX)continue;
                 (stick?device.down:keys)[event.code]=event.value!=0;
                 pressed[event.code]|=event.value==1;
-                if(stick&&!menu_poll&&!pause_rearm){
+                if(stick&&!menu_poll&&!rearm_held[event.code]){
                     if(event.code==KEY_F2)volume.select(event.value);
                     if(event.code==KEY_C||event.code==KEY_Z)volume.button(event.code==KEY_C,event.value);
                 }
@@ -331,15 +331,16 @@ public:
             }
             for(unsigned key=0;key<=KEY_MAX;++key)keys[key]|=device.down[key];
         }
-        if(pause_rearm){
-            for(unsigned key=0;key<=KEY_MAX;++key)rearm_held[key]=keys[key]||pressed[key];
-            pause_rearm=false;
+        if(menu_poll){
+            // Retain the physical snapshot from the menu's closing poll.
+            std::copy_n(keys,KEY_MAX+1,rearm_held);
+        }else{
+            for(unsigned key=0;key<=KEY_MAX;++key)
+                if(rearm_held[key]){
+                    if(keys[key])keys[key]=pressed[key]=false;
+                    else rearm_held[key]=false;
+                }
         }
-        for(unsigned key=0;key<=KEY_MAX;++key)
-            if(rearm_held[key]){
-                if(keys[key])keys[key]=pressed[key]=false;
-                else rearm_held[key]=false;
-            }
         auto active=[&](int key){return keys[key]||pressed[key];};
         for(int i=0;i<4;i++)ports[i]=255;
         if(pause_enabled){
@@ -352,6 +353,7 @@ public:
             if(active(KEY_ESC)){stop_cause=game_stop::escape;stopping=1;return;}
             if(menu_poll)return;
             if(active(KEY_F1)&&active(KEY_F2)){
+                std::copy_n(keys,KEY_MAX+1,rearm_held);
                 pause_request=true;
                 volume={};
                 return;
@@ -1830,6 +1832,7 @@ int main(int argc,char **argv){
     const bool repeat_enabled=std::getenv("VF2_SKIP_REPEAT_FRAMES")!=nullptr;
     const bool repeat_trace=std::getenv("VF2_TRACE_REPEAT")!=nullptr;
     const bool trace_input_time=std::getenv("VF2_TRACE_INPUT_TIME")!=nullptr;
+    const bool trace_panel_ports=std::getenv("VF2_TRACE_PANEL_PORTS")!=nullptr;
     const bool z80_slice_stats=std::getenv("VF2_Z80_SLICE_STATS")!=nullptr;
 #if defined(VF2_SCHED_DIAGNOSTICS)
     const bool sched_tick_stats=std::getenv("VF2_SCHED_PER_TICK")!=nullptr;
@@ -1983,6 +1986,8 @@ int main(int argc,char **argv){
 #endif
         script.apply(frame,scripted);
         machine.m_in0=held[0]&scripted[0];machine.m_in1=held[1]&scripted[1];machine.m_in2=held[2]&scripted[2];machine.m_sw=held[3]&scripted[3];
+        if(trace_panel_ports)std::fprintf(stderr,"ACM_PANEL frame=%llu ports=%02x,%02x,%02x,%02x\n",
+            (unsigned long long)frame,machine.m_in0,machine.m_in1,machine.m_in2,machine.m_sw);
 #ifdef MODEL2_ORIGINAL
         const int direction=bool(machine.m_in2&1)-bool(machine.m_in2&2);
         if(cabinet_steering){
@@ -2542,6 +2547,10 @@ int main(int argc,char **argv){
                                         return ok;
                                     });
                             });
+                            if(acm_usb_save::on_stick(save_dir)&&!acm_usb_save::write_window::read_only()){
+                                std::fputs("Pause slot save: USB read-only verification failed\n",stderr);
+                                return 1;
+                            }
                             if(saved)menu.slots[menu.slot]=true;
                             menu.message=saved?"GAME SAVED":"SAVE FAILED";
                         }
@@ -2575,10 +2584,8 @@ int main(int argc,char **argv){
                 }
                 pause_receipt("closed",machine.frame_number());
                 input.menu_poll=false;
-                input.pause_rearm=true;
                 if(!stopping&&!detached->resume())return 1;
             }else {
-                input.pause_rearm=true;
                 std::fprintf(stderr,"Pause: detached sound could not park\n");
             }
             input.pause_request=false;

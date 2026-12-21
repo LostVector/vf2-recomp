@@ -1,6 +1,7 @@
 #!/bin/sh
 # A changed machine/render source needs fresh GCC profiles.
 set -eu
+recipes=$(cd "$(dirname "$0")" && pwd)
 tree=$(cd "$1" && pwd)
 out=$(cd "$2" && pwd)
 cd "$tree"
@@ -47,12 +48,17 @@ build() {
 
 if [ "${VF2_REUSE_PROFILE:-0}" != 1 ]; then
     build generate
-    cp tools/acm/check-daytona-evdev.c "$out/evdev.c"
-    printf '%s\n' 'unsigned eglSwapBuffers(ptr d,ptr s){return 1;}' >>"$out/evdev.c"
-    arm-linux-gnueabihf-gcc -O2 -shared -fPIC -o "$out/evdev.so" "$out/evdev.c" -ldl
     : >"$out/empty.events"
     export PANEL_EVENTS="$out/empty.events" VF2_PIPELINE_RENDER=1 VF2_CAMERA_PACKETS=1 VF2_GPU_CANVAS=1
     export VF2_SOUND_FAST_RAM=1 VF2_SOUND_FAST_ROM=1 VF2_SOUND_CYCLE_SAMPLE_INDEX=1 VF2_CHECK_WARMUP=0
+    if [ -f src/host/vf2_mali_worker.h ]; then
+        . "$recipes/arm-a-env.sh"
+        sh "$recipes/build-qualification-fixture.sh" "$tree" "$out"
+    else
+        cp tools/acm/check-daytona-evdev.c "$out/evdev.c"
+        printf '\n%s\n' 'unsigned eglSwapBuffers(ptr d,ptr s){return 1;}' >>"$out/evdev.c"
+        arm-linux-gnueabihf-gcc -O2 -shared -fPIC -o "$out/evdev.so" "$out/evdev.c" -ldl
+    fi
     qemu-arm-static -cpu cortex-a7 -E LD_PRELOAD="$out/evdev.so" "$runtime/ld-linux-armhf.so.3"         --library-path "$runtime:$stock/usr/lib:$stock/lib" "$out/generate/vf2-acm-tgp" "$rom"         --uncapped --no-sound-board --detached-audio muted --load-state "$dural"         --script "$inputs" --frames 5103 >"$out/train.log" 2>&1
 fi
 build use
